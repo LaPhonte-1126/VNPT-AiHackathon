@@ -31,7 +31,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "path": {"type": "string", "description": "Đường dẫn tệp trong container."},
                     "start_line": {"type": "integer", "description": "Dòng bắt đầu (text/CSV/Excel), mặc định 1."},
-                    "max_lines": {"type": "integer", "description": "Số dòng tối đa mỗi lần đọc (tối đa 500), mặc định 200."},
+                    "max_lines": {"type": "integer", "description": "Số dòng tối đa mỗi lần đọc (tối đa 800), mặc định 400."},
                     "sheet": {"type": "string", "description": "Tên sheet (dành cho Excel)."},
                     "page_start": {"type": "integer", "description": "Trang PDF bắt đầu, mặc định 1."},
                     "page_end": {"type": "integer", "description": "Trang PDF kết thúc, mặc định 5."},

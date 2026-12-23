@@ -2357,6 +2357,20 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
             "  info = f'{w}x{h}->{im.size[0]}x{im.size[1]} bytes={len(raw)}'\n"
             "except Exception as e:\n"
             "  info = f'raw {mime} bytes={len(raw)} note={e}'\n"
+            "  if len(raw) > 300000:\n"
+            "    import subprocess, tempfile, os\n"
+            "    tmp = tempfile.mktemp(suffix='.jpg', prefix='vnpt_rsz_')\n"
+            "    try:\n"
+            "      r = subprocess.run(['convert', p, '-resize', f'{md}x{md}>', '-quality', '82', tmp], capture_output=True, timeout=15)\n"
+            "      if r.returncode == 0 and os.path.exists(tmp) and 0 < os.path.getsize(tmp) < len(raw):\n"
+            "        raw = open(tmp, 'rb').read(); mime = 'image/jpeg'\n"
+            "        info = f'convert->{md}px jpeg bytes={len(raw)}'\n"
+            "    except Exception:\n"
+            "      pass\n"
+            "    finally:\n"
+            "      try:\n"
+            "        if os.path.exists(tmp): os.remove(tmp)\n"
+            "      except Exception: pass\n"
             "print('OK|' + mime + '|' + info)\n"
             "print(base64.b64encode(raw).decode('ascii'))\n"
         )
@@ -2600,7 +2614,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         p = str(args.get("path", "")).strip()
         p_l = p.lower()
         sline = max(1, _safe_int(args.get("start_line"), 1))
-        mlines = max(1, min(_safe_int(args.get("max_lines"), 200), 500))
+        mlines = max(1, min(_safe_int(args.get("max_lines"), 400), 800))
         sheet = args.get("sheet")
         query = str(args.get("query") or "").strip() or None
         summarize = bool(args.get("summarize", False))
@@ -2957,6 +2971,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         completed_mutation_fps: set[str] = set()
         uncertain_mutation_fps: set[str] = set()
         summary_cache: dict[tuple[str, int, str, str], str] = {}
+        read_file_counts: dict[str, int] = {}
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
         total_in = 0
@@ -2976,7 +2991,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                         "role": "user",
                         "content": (
                             f"[VÙNG CHỐT KẾT QUẢ — {int(elapsed)}s/{TASK_SOFT_BUDGET_SEC}s, bước {step_idx}/{MAX_STEPS}] "
-                            "Không chạy thêm lệnh khám phá hoặc sửa dài. Chỉ kiểm tra nhẹ (<=10s) nếu thật sự cần rồi gọi `finish` ngay."
+                            "Dừng đọc phân trang hoặc khám phá mới. Chạy script ghi kết quả đã xác minh (không tự bịa tệp rỗng `[]`/`{}`), kiểm tra nhẹ (<=10s) rồi gọi `finish` ngay."
                         ),
                     })
 
@@ -3215,6 +3230,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                         consecutive_errors = 0
 
                     elif fn_name == "read_file":
+                        rp = str(args.get("path", "")).strip()
                         tool_text, imgs, ok, sp, sc = await self._unified_read_file(
                             environment, client, models["swift"], instruction, args, failed_pdf_paths, summary_cache,
                         )
@@ -3224,7 +3240,15 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                             pending_images.append((lbl, du))
                             saw_image_next = True
                         consecutive_errors = 0 if ok else consecutive_errors + 1
-                        if ok and (bool(args.get("summarize")) or any(kw in str(args.get("path", "")).lower() for kw in POLICY_KEYWORDS)):
+                        if ok and rp and not rp.lower().endswith(BINARY_IMAGE_EXTS) and not bool(args.get("summarize")):
+                            read_file_counts[rp] = read_file_counts.get(rp, 0) + 1
+                            if read_file_counts[rp] >= 4:
+                                tool_text += (
+                                    f"\n\n⚠️ ĐÃ ĐỌC `{rp}` {read_file_counts[rp]} LẦN. "
+                                    "Dừng đọc phân trang thủ công — hãy viết 1 script Python ngắn (lọc/regex/tổng hợp bằng `vnpt_kit`) "
+                                    "để xử lý toàn bộ tệp trong 1 lượt."
+                                )
+                        if ok and (bool(args.get("summarize")) or any(kw in rp.lower() for kw in POLICY_KEYWORDS)):
                             pin_this = True
 
                     elif fn_name == "start_job":
