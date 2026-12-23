@@ -122,6 +122,86 @@ def write_csv(
     return path
 
 
+def _col_idx(cell_ref: str) -> int:
+    col = 0
+    for ch in cell_ref:
+        if "A" <= ch <= "Z":
+            col = col * 26 + (ord(ch) - 64)
+        elif "a" <= ch <= "z":
+            col = col * 26 + (ord(ch) - 96)
+        else:
+            break
+    return max(0, col - 1)
+
+
+def _read_xlsx_stdlib(path: str, sheet: str | None = None) -> dict[str, list[list[Any]]]:
+    """Read XLSX sheets via stdlib zipfile + XML (used when openpyxl is absent)."""
+    ns_m = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    out: dict[str, list[list[Any]]] = {}
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall(f"{ns_m}si"):
+                shared.append("".join(t.text or "" for t in si.iter(f"{ns_m}t")))
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rr:
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if not tgt.startswith("xl/"):
+                    tgt = "xl/" + tgt
+                rels_map[rid] = tgt
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheet_items: list[tuple[str, str]] = []
+        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
+            sname = sh.attrib.get("name", f"Sheet{idx}")
+            rid = sh.attrib.get(f"{ns_r}id", "")
+            target = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+            sheet_items.append((sname, target))
+        if sheet:
+            sheet_items = [it for it in sheet_items if it[0] == sheet] or sheet_items[:1]
+        for sname, target in sheet_items:
+            if target not in names:
+                continue
+            ws_root = ET.fromstring(zf.read(target))
+            rows_out: list[list[Any]] = []
+            for row_el in ws_root.iter(f"{ns_m}row"):
+                row_vals: dict[int, Any] = {}
+                max_c = -1
+                for c_el in row_el.findall(f"{ns_m}c"):
+                    ci = _col_idx(c_el.attrib.get("r", "A1"))
+                    max_c = max(max_c, ci)
+                    ctype = c_el.attrib.get("t", "")
+                    if ctype == "inlineStr":
+                        val: Any = "".join(t.text or "" for t in c_el.iter(f"{ns_m}t"))
+                    else:
+                        v_el = c_el.find(f"{ns_m}v")
+                        if v_el is None or v_el.text is None:
+                            val = None
+                        elif ctype == "s":
+                            si_idx = int(v_el.text)
+                            val = shared[si_idx] if 0 <= si_idx < len(shared) else v_el.text
+                        elif ctype == "b":
+                            val = v_el.text == "1"
+                        elif ctype in ("str", "e"):
+                            val = v_el.text
+                        else:
+                            try:
+                                fval = float(v_el.text)
+                                val = int(fval) if fval.is_integer() else fval
+                            except ValueError:
+                                val = v_el.text
+                    row_vals[ci] = val
+                if max_c >= 0:
+                    rows_out.append([row_vals.get(i) for i in range(max_c + 1)])
+            out[sname] = rows_out
+    return out
+
+
 def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
     """Read CSV, JSON, or XLSX into a list of dicts with automatic encoding/delimiter detection."""
     low = path.lower()
@@ -130,16 +210,21 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
             data = json.load(f)
         return data if isinstance(data, list) else [data]
     if low.endswith(".xlsx") or low.endswith(".xls"):
-        import openpyxl
         tmp_dir = None
         target = path
         if low.endswith(".xls"):
             target, tmp_dir = _convert_xls_to_xlsx(path)
         try:
-            wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
-            ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
-            rows = list(ws.iter_rows(values_only=True))
-            wb.close()
+            try:
+                import openpyxl
+            except ModuleNotFoundError:
+                sheets = _read_xlsx_stdlib(target, sheet=sheet)
+                rows = next(iter(sheets.values()), []) if sheets else []
+            else:
+                wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
+                ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
+                rows = list(ws.iter_rows(values_only=True))
+                wb.close()
         finally:
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -166,7 +251,6 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
 
 def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
     """Recalculate XLSX formulas via LibreOffice in an isolated temp dir; replace atomically."""
-    import openpyxl
     prof_dir = tempfile.mkdtemp(prefix="lo_prof_")
     out_tmp = tempfile.mkdtemp(prefix="lo_out_")
     try:
@@ -200,6 +284,15 @@ def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
         shutil.rmtree(out_tmp, ignore_errors=True)
     errs: list[str] = []
     err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+    try:
+        import openpyxl
+    except ModuleNotFoundError:
+        for sname, rows in list(_read_xlsx_stdlib(path).items())[:8]:
+            for ridx, row in enumerate(rows[:1000], 1):
+                for cidx, cv in enumerate(row, 1):
+                    if isinstance(cv, str) and any(t in cv for t in err_tokens):
+                        errs.append(f"{sname}!R{ridx}C{cidx}: {cv}")
+        return errs[:20]
     wb_f = openpyxl.load_workbook(path, read_only=True, data_only=False)
     wb_v = openpyxl.load_workbook(path, read_only=True, data_only=True)
     for name in wb_f.sheetnames[:8]:

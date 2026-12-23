@@ -665,8 +665,18 @@ class VNPTBuilderAgentV2(BaseAgent):
             elif action == "key":
                 cmds.append(f"xdotool key -- {shlex.quote(str(item.get('key', 'Return')))}")
             elif action == "scroll":
-                btn = "4" if item.get("scroll_dir") == "up" else "5"
-                n = max(1, min(int(item.get("scroll_clicks", 3)), 20))
+                sdir = item.get("scroll_dir")
+                dy_raw = item.get("dy")
+                if not sdir and dy_raw is not None:
+                    try:
+                        dy_int = int(float(dy_raw))
+                    except (TypeError, ValueError):
+                        dy_int = -3
+                    btn = "4" if dy_int > 0 else "5"
+                    n = max(1, min(abs(dy_int) or 3, 20))
+                else:
+                    btn = "4" if sdir == "up" else "5"
+                    n = max(1, min(int(item.get("scroll_clicks", 3)), 20))
                 if item.get("x") is not None and item.get("y") is not None:
                     cmds.append(f"xdotool mousemove {int(item['x'])} {int(item['y'])}")
                 cmds.append(f"xdotool click --repeat {n} {btn}")
