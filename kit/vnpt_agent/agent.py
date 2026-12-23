@@ -2528,7 +2528,10 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
             "    sz = os.path.getsize(p)\n"
             "    files.append(f'{p} ({sz}B)')\n"
             "    if p.endswith('.json'):\n"
-            "      try: json.load(open(p, encoding='utf-8'))\n"
+            "      try:\n"
+            "        _obj = json.load(open(p, encoding='utf-8'))\n"
+            "        if _obj in ([], {}) or (isinstance(_obj, dict) and _obj and all(isinstance(v, (list, dict)) and not v for v in _obj.values())):\n"
+            "          issues.append(f'{p}: JSON rỗng hoặc mọi danh sách đều rỗng (kiểm tra lại phân trang API total/page/offset và quy chế nguồn trước khi chốt)')\n"
             "      except Exception as e: issues.append(f'{p}: JSON lỗi ({e})')\n"
             "    elif p.endswith('.csv'):\n"
             "      try:\n"
@@ -3096,6 +3099,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         saw_image_next = False
         pro_cooldown = 0
         finish_audit_used = False
+        pro_finish_bounces = 0
         step_warn_sent = False
         finalize_mode_sent = False
         failed_pdf_paths: set[str] = set()
@@ -3658,13 +3662,13 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
 
                     elif fn_name == "finish":
                         summary = str(args.get("summary", ""))
+                        remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
                         if not finish_audit_used:
                             finish_audit_used = True
                             still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
                             now_hashes = await self._snapshot_hashes(environment)
                             changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
                             out_check = await self._validate_outputs(environment)
-                            remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
                             if (still_running and not finalize_mode) or changed or "ISSUES:" in out_check:
                                 tool_text = (
                                     f"CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
@@ -3674,13 +3678,28 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                                     "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
                                 )
                                 escalate_next = True
-                            elif active_model != models["pro"] and step_idx <= MAX_STEPS - 8 and remaining >= 75:
+                                pro_cooldown = 4
+                            elif active_model != models["pro"] and step_idx <= MAX_STEPS - 4 and remaining >= 45:
+                                pro_finish_bounces += 1
                                 tool_text = f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối trước khi chốt."
                                 escalate_next = True
-                                pro_cooldown = 2
+                                pro_cooldown = 4
                             else:
                                 tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}"
                                 should_finish = True
+                        elif (
+                            active_model != models["pro"]
+                            and pro_finish_bounces < 2
+                            and step_idx <= MAX_STEPS - 4
+                            and remaining >= 45
+                        ):
+                            pro_finish_bounces += 1
+                            out_check = await self._validate_outputs(environment)
+                            tool_text = (
+                                f"Chưa thể chốt từ `{active_model}`. Chuyển sang `v-pro` kiểm tra phân trang/quy chế và `/app/output` ({out_check}) trước khi chấp nhận `finish`."
+                            )
+                            escalate_next = True
+                            pro_cooldown = 4
                         else:
                             tool_text = f"Đã chấp nhận kết thúc: {summary}"
                             should_finish = True

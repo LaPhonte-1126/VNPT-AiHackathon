@@ -293,7 +293,7 @@ Nguyên tắc cốt lõi:
    - Dùng `run_parallel` khi cần chạy đồng thời 2–4 lệnh đọc/kiểm tra độc lập.
    - Dùng `start_job` cho việc tốn thời gian (OCR nhiều trang, LibreOffice recalc, tải dữ liệu nặng) rồi tiếp tục làm bước khác; kết quả tự được báo lại khi xong. Kiểm soát thêm qua `check_jobs` / `kill_job`.
 7. **Thao tác web/API và giao diện:**
-   - Kiểm tra form thật bằng `http_forms()` trước khi gửi `POST`. Khi đọc file JS/HTML tìm API, trích trọn khối hàm liên quan trong 1 lệnh thay vì `sed`/`grep` từng đoạn nhỏ nhiều lần. Không đoán mò endpoint hay lặp lại lệnh ghi đã thành công. Nếu lệnh `POST` bị timeout, bắt buộc `GET` kiểm tra trạng thái trước khi thử lại.
+   - Kiểm tra form thật bằng `http_forms()` trước khi gửi `POST`. Khi gọi `GET /api/...`, kiểm tra phân trang (`total`, `page`, `next`, `offset`) — không mặc định `?limit=1000` trả đủ dữ liệu khi số phần tử đúng bằng 20/50/100. Khi đọc file JS/HTML tìm API, trích trọn khối hàm liên quan trong 1 lệnh thay vì `sed`/`grep` từng đoạn nhỏ nhiều lần. Không đoán mò endpoint hay lặp lại lệnh ghi đã thành công. Nếu lệnh `POST` bị timeout, bắt buộc `GET` kiểm tra trạng thái trước khi thử lại.
    - Với giao diện `gui_desktop` (`gui.local:8000`) và `x11_gui` (`DISPLAY=:99`), quan sát ảnh mới nhất trước khi thao tác; khi đã biết sẵn tọa độ/form, gom chuỗi `click`/`type`/`key`/`scroll` vào mảng `actions` để chạy trong 1 lượt (1 ảnh chụp cuối) thay vì gửi rời từng bước. Nếu màn hình không đổi thì đổi hướng thay vì click lặp.
 8. **Kiểm tra trước khi gọi `finish`:** xác nhận đúng định dạng tệp, tên sheet, giá trị tính sẵn (không để ô công thức cache `None`), không dư dòng trống, và không viết comment suy luận dài trong mã Python.
 
