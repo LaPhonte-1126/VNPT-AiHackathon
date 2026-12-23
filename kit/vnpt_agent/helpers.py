@@ -490,6 +490,20 @@ class HttpSession:
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", "replace")
 
+    def post(
+        self,
+        url: str,
+        data: dict[str, Any] | None = None,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        """Dispatch POST like requests.Session.post (json -> post_json, data -> post_form)."""
+        if json is not None:
+            return self.post_json(url, json, headers=headers, timeout=timeout)
+        return self.post_form(url, data or {}, referer=referer, timeout=timeout)
+
     def get_json(self, url: str, timeout: int = 20) -> tuple[int, Any]:
         status, body = self.get(url, timeout=timeout)
         try:

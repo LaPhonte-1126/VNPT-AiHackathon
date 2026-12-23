@@ -275,15 +275,15 @@ Nguyên tắc cốt lõi:
    - `write_csv(path, rows, fieldnames=None, delimiter=',')` (UTF-8 không BOM, tự bỏ dòng trống cuối)
    - `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`
    - `http_forms(html)` (bóc `<form>`, method, input ẩn/CSRF), `extract_tables(html)` (bóc bảng HTML thành list dict)
-   - `HttpSession(cookie=None)` (giữ `CookieJar` qua các bước đăng nhập/CSRF; `get`/`post_form` trả `(status, text)`, `get_json`/`post_json` trả `(status, data)`), `http_get(url, cookie)` trả `(status, text)`
-4. **Ghim quy chế bằng `pin_fact(key, fact)`:** sau khi đọc yêu cầu/quy chế, ghim các ràng buộc quan trọng kèm khóa ngắn (vd: `key="thue"`, `key="gui_state"`). Nếu phát hiện quy định cập nhật thì ghim lại cùng `key` để thay bản cũ.
+   - `HttpSession(cookie=None)` (giữ `CookieJar` qua các bước đăng nhập/CSRF; `get`/`post_form` trả `(status, text)`, `get_json`/`post_json` trả `(status, data)`, `post(url, data=None, json=None)` tự phân nhánh), `http_get(url, cookie)` trả `(status, text)`
+4. **Ghim quy chế bằng `pin_fact(key, fact)`:** ngay sau khi đọc yêu cầu, quy chế hoặc bảng số liệu nguồn (biên bản, danh sách mã, mức thuế), ghim trọn cả điều kiện lẫn các dòng số liệu kèm khóa ngắn (vd: `key="thue"`, `key="bien_ban"`) để không phải đọc lại sau khi lịch sử được nén. Nếu có cập nhật thì ghim lại cùng `key` để thay bản cũ.
 5. **Sửa cục bộ bằng `edit_file`:** khi chỉ cần chỉnh một đoạn nhỏ trong script dài, ưu tiên `edit_file` thay vì ghi đè toàn bộ tệp bằng `write_file`.
 6. **Tối ưu tốc độ (mục tiêu dưới 3 phút/bài):**
    - Gọi nhiều `read_file` độc lập trong cùng một lượt và gom bước đọc/tính toán/kiểm tra vào một script Python gọn thay vì chạy từng lệnh lẻ.
    - Dùng `run_parallel` khi cần chạy đồng thời 2–4 lệnh đọc/kiểm tra độc lập.
    - Dùng `start_job` cho việc tốn thời gian (OCR nhiều trang, LibreOffice recalc, tải dữ liệu nặng) rồi tiếp tục làm bước khác; kết quả tự được báo lại khi xong. Kiểm soát thêm qua `check_jobs` / `kill_job`.
 7. **Thao tác web/API và giao diện:**
-   - Kiểm tra form thật bằng `http_forms()` trước khi gửi `POST`. Không đoán mò endpoint hay lặp lại lệnh ghi đã thành công. Nếu lệnh `POST` bị timeout, bắt buộc `GET` kiểm tra trạng thái trước khi thử lại.
+   - Kiểm tra form thật bằng `http_forms()` trước khi gửi `POST`. Khi đọc file JS/HTML tìm API, trích trọn khối hàm liên quan trong 1 lệnh thay vì `sed`/`grep` từng đoạn nhỏ nhiều lần. Không đoán mò endpoint hay lặp lại lệnh ghi đã thành công. Nếu lệnh `POST` bị timeout, bắt buộc `GET` kiểm tra trạng thái trước khi thử lại.
    - Với giao diện `gui_desktop` (`gui.local:8000`) và `x11_gui` (`DISPLAY=:99`), quan sát ảnh mới nhất trước mỗi cú click; nếu màn hình không đổi thì đổi hướng thay vì click lặp.
 8. **Kiểm tra trước khi gọi `finish`:** xác nhận đúng định dạng tệp, tên sheet, giá trị tính sẵn (không để ô công thức cache `None`), không dư dòng trống, và không viết comment suy luận dài trong mã Python.
 

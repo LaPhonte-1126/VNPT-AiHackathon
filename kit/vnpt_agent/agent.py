@@ -300,11 +300,80 @@ def _compact_messages(
             if idx in noise:
                 cap, tier = 240, "noise"
             elif idx in pinned:
-                cap, tier = (650 if aggressive else 1400), "pinned"
+                cap, tier = (1200 if aggressive else 1800), "pinned"
             else:
                 cap, tier = (260 if aggressive else 480), "normal"
             if len(content) > cap:
                 msg["content"] = _compact_tool_output(content, cap, tier)
+
+
+def _build_windowed_messages(
+    messages: list[dict[str, Any]],
+    *,
+    immutable_indices: set[int],
+    pinned_indices: set[int],
+    max_messages: int = 18,
+    keep_recent_turns: int = 5,
+    max_pinned_tool_msgs: int = 4,
+) -> list[dict[str, Any]]:
+    """Build a bounded-size view of `messages` keeping tool_call/tool pairs intact.
+
+    Never mutates `messages`, so index sets stay valid across steps.
+    """
+    n = len(messages)
+    if n <= max_messages:
+        return messages
+
+    groups: list[list[int]] = []
+    i = 0
+    while i < n:
+        msg = messages[i]
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            grp = [i]
+            j = i + 1
+            while j < n and messages[j].get("role") == "tool":
+                grp.append(j)
+                j += 1
+            groups.append(grp)
+            i = j
+        else:
+            groups.append([i])
+            i += 1
+
+    keep_group_idxs: set[int] = set()
+    for gi, grp in enumerate(groups):
+        if any(idx < 2 for idx in grp):
+            keep_group_idxs.add(gi)
+    for gi in range(max(0, len(groups) - keep_recent_turns), len(groups)):
+        keep_group_idxs.add(gi)
+    for gi, grp in enumerate(groups):
+        if any(idx in immutable_indices for idx in grp):
+            keep_group_idxs.add(gi)
+    pinned_kept = 0
+    for gi in range(len(groups) - 1, -1, -1):
+        if gi in keep_group_idxs:
+            continue
+        if any(idx in pinned_indices for idx in groups[gi]):
+            keep_group_idxs.add(gi)
+            pinned_kept += 1
+            if pinned_kept >= max_pinned_tool_msgs:
+                break
+
+    out: list[dict[str, Any]] = []
+    dropped = 0
+    for gi, grp in enumerate(groups):
+        if gi in keep_group_idxs:
+            for idx in grp:
+                out.append(messages[idx])
+        else:
+            dropped += len(grp)
+    if dropped > 0 and len(out) >= 2:
+        marker = {
+            "role": "user",
+            "content": f"[Đã rút gọn {dropped} tin nhắn cũ để giữ ngữ cảnh gọn dưới 12K token; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]",
+        }
+        out.insert(2, marker)
+    return out
 
 
 def _strip_last_image(messages: list[dict[str, Any]]) -> bool:
@@ -1325,6 +1394,26 @@ class WorkspaceIndex:
             oldest = next(iter(self.files))
             self.files.pop(oldest, None)
 
+    def sync_real_files(self, paths: list[str], step_idx: int) -> None:
+        """Replace bash-discovered files with ground-truth directory snapshot."""
+        cleaned: list[str] = []
+        for raw in paths:
+            p = raw.strip()
+            if not p or p.endswith("/"):
+                continue
+            base = p.rsplit("/", 1)[-1]
+            if base in ("vnpt_kit.py",) or base.startswith("cmd_out_"):
+                continue
+            cleaned.append(p)
+        for p in cleaned[:10]:
+            self.record_file(p, f"b{step_idx}")
+
+    def file_hint(self) -> str:
+        if not self.files:
+            return ""
+        recent = ", ".join(list(self.files.keys())[-10:])
+        return f"\nGỢI Ý TỆP ĐANG CÓ: {recent}"
+
     def record_overflow(self, path: str, chars: int) -> None:
         entry = f"{path} (~{chars}B)"
         if entry not in self.overflows:
@@ -1932,6 +2021,17 @@ class VNPTBuilderAgentV3(VNPTBuilderAgentV2):
                             tool_text = f"exit_code={rc}\n{combined.strip() or '(empty output)'}"
                             soft_api_err = _is_soft_html_or_api_error(rc, combined)
                             cmd_l = cmd.lower()
+                            is_fnf = "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower()
+                            if (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf:
+                                _, ls_out, _ = await self._exec(
+                                    environment,
+                                    "find /tmp /app/output -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 16 | cut -d' ' -f2-",
+                                    timeout_sec=5,
+                                )
+                                real_paths = [ln for ln in (ls_out or "").splitlines() if ln.strip()]
+                                ws_index.sync_real_files(real_paths, step_idx)
+                                if is_fnf:
+                                    tool_text += ws_index.file_hint()
                             tool_text += _timeout_hint(cmd_l, rc)
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
                                 ws_index.record_mutation(step_idx, cmd, rc, combined)
@@ -2957,6 +3057,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         consecutive_errors = 0
         recent_sigs: list[str] = []
         recent_err_outs: list[str] = []
+        ok_cmd_steps: dict[str, int] = {}
         last_gui_sig: str | None = None
         last_gui_img_sig: str | None = None
         gui_stuck_count = 0
@@ -3069,7 +3170,12 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                 idx_block = ws_index.render()
                 if idx_block:
                     transient_parts.append(idx_block)
-                send_messages = _attach_index_block(messages, "\n\n".join(transient_parts))
+                view_messages = _build_windowed_messages(
+                    messages,
+                    immutable_indices=immutable_indices,
+                    pinned_indices=pinned_indices,
+                )
+                send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
 
                 rem_llm = max(15.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                 llm_cap = min(55.0, rem_llm)
@@ -3346,6 +3452,17 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                             tool_text = f"exit_code={rc}\n{combined.strip() or '(empty output)'}"
                             soft_api_err = _is_soft_html_or_api_error(rc, combined)
                             cmd_l = cmd.lower()
+                            is_fnf = "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower()
+                            if (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf:
+                                _, ls_out, _ = await self._exec(
+                                    environment,
+                                    "find /tmp /app/output -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 16 | cut -d' ' -f2-",
+                                    timeout_sec=5,
+                                )
+                                real_paths = [ln for ln in (ls_out or "").splitlines() if ln.strip()]
+                                ws_index.sync_real_files(real_paths, step_idx)
+                                if is_fnf:
+                                    tool_text += ws_index.file_hint()
                             tool_text += _timeout_hint(cmd_l, rc)
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
                                 ws_index.record_mutation(step_idx, cmd, rc, combined)
@@ -3368,6 +3485,17 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                                     pro_cooldown = 1
                                     noise_this = True
                             else:
+                                norm_cmd = re.sub(r"\s+", " ", cmd.strip())
+                                is_mut = any(kw in cmd_l for kw in MUTATION_KEYWORDS)
+                                is_http_read = bool(HTTP_READ_RE.search(cmd))
+                                if not is_mut and not is_http_read and len(norm_cmd) >= 12:
+                                    prev_step = ok_cmd_steps.get(norm_cmd)
+                                    if prev_step is not None:
+                                        tool_text += f"\nCẢNH BÁO LẶP LỆNH: bạn đã chạy lệnh giống hệt này ở bước {prev_step} (exit_code=0). KHÔNG lặp lại — chuyển sang bước tính toán/ghi kết quả."
+                                    else:
+                                        ok_cmd_steps[norm_cmd] = step_idx
+                                        if len(ok_cmd_steps) > 40:
+                                            ok_cmd_steps.pop(next(iter(ok_cmd_steps)))
                                 consecutive_errors = 0
                                 recent_err_outs.clear()
                             if rc != 0 or soft_api_err or cmd_l.lstrip().startswith(NOISE_CMD_PREFIXES):
