@@ -1,0 +1,661 @@
+"""Reusable in-container toolkit and resource-aware helpers for VNPT harness v4."""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+# Uploaded once per container to /tmp/vnpt_kit.py (0 LLM tokens).
+# Pure Python stdlib (openpyxl optional) so it runs in every d1..d6 container.
+VNPT_KIT_PY = r'''"""Lightweight helper toolkit for VNPT Track 2 tasks (auto-installed at /tmp/vnpt_kit.py)."""
+from __future__ import annotations
+
+import csv
+import datetime as _dt
+import html as _html
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from html.parser import HTMLParser
+from typing import Any
+
+
+def read_docx(path: str) -> list[str]:
+    """Read paragraphs and tables from a .docx file using Python stdlib only."""
+    lines: list[str] = []
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(path, "r") as zf:
+        raw = zf.read("word/document.xml")
+    root = ET.fromstring(raw)
+    body = root.find(f"{ns}body")
+    if body is None:
+        return lines
+    for child in body:
+        tag = child.tag
+        if tag == f"{ns}p":
+            txt = "".join(t.text or "" for t in child.iter(f"{ns}t")).strip()
+            if txt:
+                lines.append(txt)
+        elif tag == f"{ns}tbl":
+            for tr in child.findall(f"{ns}tr"):
+                cells = []
+                for tc in tr.findall(f"{ns}tc"):
+                    ctxt = " ".join(
+                        "".join(t.text or "" for t in p.iter(f"{ns}t")).strip()
+                        for p in tc.findall(f"{ns}p")
+                    ).strip()
+                    cells.append(ctxt)
+                if any(cells):
+                    lines.append(" | ".join(cells))
+    return lines
+
+
+def _convert_xls_to_xlsx(path: str, timeout: int = 25) -> tuple[str, str]:
+    """Convert legacy .xls to a temporary .xlsx via LibreOffice. Returns (xlsx_path, tmp_dir)."""
+    tmp_dir = tempfile.mkdtemp(prefix="lo_xls_")
+    try:
+        subprocess.run(
+            ["libreoffice", "--headless", "--convert-to", "xlsx", "--outdir", tmp_dir, path],
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise RuntimeError(f"Cannot convert .xls via LibreOffice: {e}") from e
+    base = os.path.splitext(os.path.basename(path))[0] + ".xlsx"
+    out_p = os.path.join(tmp_dir, base)
+    if not os.path.isfile(out_p) or os.path.getsize(out_p) == 0:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise RuntimeError(f"LibreOffice did not produce converted .xlsx for {path}")
+    return out_p, tmp_dir
+
+
+def write_csv(
+    path: str,
+    rows: list[dict[str, Any]] | list[list[Any]],
+    fieldnames: list[str] | None = None,
+    delimiter: str = ",",
+) -> str:
+    """Write CSV cleanly (UTF-8 no BOM, no trailing blank rows)."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        if rows and isinstance(rows[0], dict):
+            cols = fieldnames or list(rows[0].keys())
+            w = csv.DictWriter(f, fieldnames=cols, delimiter=delimiter, extrasaction="ignore")
+            w.writeheader()
+            for r in rows:
+                if any(v is not None and str(v).strip() != "" for v in r.values()):
+                    w.writerow(r)
+        else:
+            w2 = csv.writer(f, delimiter=delimiter)
+            if fieldnames:
+                w2.writerow(fieldnames)
+            for r in rows:
+                if any(v is not None and str(v).strip() != "" for v in r):
+                    w2.writerow(r)
+    return path
+
+
+def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
+    """Read CSV, JSON, or XLSX into a list of dicts with automatic encoding/delimiter detection."""
+    low = path.lower()
+    if low.endswith(".json"):
+        with open(path, "r", encoding="utf-8-sig") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else [data]
+    if low.endswith(".xlsx") or low.endswith(".xls"):
+        import openpyxl
+        tmp_dir = None
+        target = path
+        if low.endswith(".xls"):
+            target, tmp_dir = _convert_xls_to_xlsx(path)
+        try:
+            wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
+            ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
+            rows = list(ws.iter_rows(values_only=True))
+            wb.close()
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        if not rows:
+            return []
+        headers = [str(c).strip() if c is not None else f"col_{i}" for i, c in enumerate(rows[0])]
+        return [
+            {headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers))}
+            for r in rows[1:]
+            if any(v is not None and str(v).strip() != "" for v in r)
+        ]
+    for enc in ("utf-8-sig", "utf-8", "cp1258", "cp1252"):
+        try:
+            with open(path, "r", encoding=enc, errors="strict", newline="") as f:
+                raw_all = f.read()
+            sample = raw_all[:4096]
+            delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
+            reader = csv.DictReader(raw_all.splitlines(), delimiter=delim)
+            return [dict(r) for r in reader]
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"Cannot decode table file: {path}")
+
+
+def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
+    """Recalculate XLSX formulas via LibreOffice in an isolated temp dir; replace atomically."""
+    import openpyxl
+    prof_dir = tempfile.mkdtemp(prefix="lo_prof_")
+    out_tmp = tempfile.mkdtemp(prefix="lo_out_")
+    try:
+        subprocess.run(
+            [
+                "libreoffice",
+                "--headless",
+                f"-env:UserInstallation=file://{prof_dir}",
+                "--convert-to",
+                "xlsx",
+                "--outdir",
+                out_tmp,
+                path,
+            ],
+            check=False,
+            timeout=timeout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        converted = os.path.join(out_tmp, os.path.splitext(os.path.basename(path))[0] + ".xlsx")
+        if os.path.isfile(converted) and os.path.getsize(converted) > 0:
+            stage = path + ".recalc.tmp"
+            shutil.copy2(converted, stage)
+            os.replace(stage, path)
+        else:
+            return [f"recalc_xlsx: LibreOffice did not output recalculated file for {path}"]
+    except (subprocess.TimeoutExpired, FileNotFoundError) as e:
+        return [f"recalc_xlsx: {e}"]
+    finally:
+        shutil.rmtree(prof_dir, ignore_errors=True)
+        shutil.rmtree(out_tmp, ignore_errors=True)
+    errs: list[str] = []
+    err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
+    wb_f = openpyxl.load_workbook(path, read_only=True, data_only=False)
+    wb_v = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    for name in wb_f.sheetnames[:8]:
+        for ridx, (rf, rv) in enumerate(zip(wb_f[name].iter_rows(max_row=1000, values_only=True), wb_v[name].iter_rows(max_row=1000, values_only=True)), 1):
+            for cidx, (cf, cv) in enumerate(zip(rf, rv), 1):
+                if isinstance(cf, str) and cf.startswith("=") and cv is None:
+                    errs.append(f"{name}!R{ridx}C{cidx}: uncached formula {cf[:40]}")
+                elif isinstance(cv, str) and any(t in cv for t in err_tokens):
+                    errs.append(f"{name}!R{ridx}C{cidx}: {cv}")
+    wb_f.close()
+    wb_v.close()
+    return errs[:20]
+
+
+def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = False) -> str:
+    """Write dict of {sheet_name: rows} to XLSX; optionally run isolated LibreOffice recalc."""
+    import openpyxl
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    wb = openpyxl.Workbook()
+    first = True
+    for name, rows in sheets.items():
+        ws = wb.active if first else wb.create_sheet(title=name[:31])
+        ws.title = name[:31]
+        first = False
+        for row in rows:
+            ws.append(list(row))
+    wb.save(path)
+    if recalc:
+        recalc_xlsx(path)
+    return path
+
+
+def parse_vn_date(val: Any) -> _dt.date | None:
+    """Parse common Vietnamese/ISO dates or Excel serial numbers."""
+    if val is None:
+        return None
+    if isinstance(val, _dt.datetime):
+        return val.date()
+    if isinstance(val, _dt.date):
+        return val
+    if isinstance(val, (int, float)) and 20000 < val < 80000:
+        return (_dt.datetime(1899, 12, 30) + _dt.timedelta(days=int(val))).date()
+    s = str(val).strip()
+    for pat, order in (
+        (r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", ("y", "m", "d")),
+        (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", ("d", "m", "y")),
+        (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$", ("d", "m", "y2")),
+    ):
+        m = re.match(pat, s)
+        if m:
+            nums = [int(x) for x in m.groups()]
+            d = dict(zip(order, nums))
+            y = d.get("y", 2000 + d.get("y2", 0))
+            try:
+                return _dt.date(y, d["m"], d["d"])
+            except ValueError:
+                return None
+    return None
+
+
+def parse_vn_number(val: Any) -> float | None:
+    """Parse Vietnamese formatted numbers (e.g. '1.234.567,5', '500k', '1,2tr')."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip().lower().replace("vnd", "").replace("đ", "").replace(" ", "")
+    if not s:
+        return None
+    mult = 1.0
+    if s.endswith("tr"):
+        mult, s = 1_000_000.0, s[:-2]
+    elif s.endswith("k"):
+        mult, s = 1_000.0, s[:-1]
+    if "," in s and "." in s:
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif s.count(".") >= 2 or (s.count(".") == 1 and len(s.split(".")[1]) == 3):
+        s = s.replace(".", "")
+    elif s.count(",") >= 2 or (s.count(",") == 1 and len(s.split(",")[1]) == 3):
+        s = s.replace(",", "")
+    elif "," in s:
+        s = s.replace(",", ".")
+    try:
+        return float(s) * mult
+    except ValueError:
+        return None
+
+
+def normalize_nfc(text: str) -> str:
+    """Normalize Vietnamese Unicode to NFC and collapse redundant spaces."""
+    return re.sub(r"[ \t]+", " ", unicodedata.normalize("NFC", text or "")).strip()
+
+
+class _FormExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.forms: list[dict[str, Any]] = []
+        self._cur: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        ad = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "form":
+            self._cur = {"action": ad.get("action", ""), "method": ad.get("method", "GET").upper(), "fields": []}
+        elif self._cur is not None and tag in ("input", "select", "textarea"):
+            self._cur["fields"].append({
+                "tag": tag,
+                "name": ad.get("name", ""),
+                "type": ad.get("type", ""),
+                "value": ad.get("value", ""),
+            })
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form" and self._cur is not None:
+            self.forms.append(self._cur)
+            self._cur = None
+
+
+def http_forms(html_text: str) -> list[dict[str, Any]]:
+    """Extract all HTML forms (action, method, fields including hidden CSRF tokens)."""
+    p = _FormExtractor()
+    p.feed(_html.unescape(html_text or ""))
+    return p.forms
+
+
+class _TableExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self._cur_table: list[list[str]] | None = None
+        self._cur_row: list[str] | None = None
+        self._cur_cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "table":
+            self._cur_table = []
+        elif tag == "tr" and self._cur_table is not None:
+            self._cur_row = []
+        elif tag in ("td", "th") and self._cur_row is not None:
+            self._cur_cell = []
+
+    def handle_data(self, data: str) -> None:
+        if self._cur_cell is not None:
+            self._cur_cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in ("td", "th") and self._cur_cell is not None and self._cur_row is not None:
+            self._cur_row.append(re.sub(r"\s+", " ", "".join(self._cur_cell)).strip())
+            self._cur_cell = None
+        elif tag == "tr" and self._cur_row is not None and self._cur_table is not None:
+            if any(self._cur_row):
+                self._cur_table.append(self._cur_row)
+            self._cur_row = None
+        elif tag == "table" and self._cur_table is not None:
+            if self._cur_table:
+                self.tables.append(self._cur_table)
+            self._cur_table = None
+
+
+def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
+    """Extract HTML tables as lists of dicts (first row as header)."""
+    p = _TableExtractor()
+    p.feed(_html.unescape(html_text or ""))
+    out: list[list[dict[str, str]]] = []
+    for tbl in p.tables:
+        if len(tbl) < 2:
+            continue
+        hdr = [h or f"col_{i}" for i, h in enumerate(tbl[0])]
+        out.append([{hdr[i]: (r[i] if i < len(r) else "") for i in range(len(hdr))} for r in tbl[1:]])
+    return out
+
+
+class HttpSession:
+    """Stateful HTTP client keeping CookieJar across login/CSRF/POST steps."""
+
+    def __init__(self, cookie: str | None = None) -> None:
+        self.cj = http.cookiejar.CookieJar()
+        self.default_cookie = cookie
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+
+    def _base_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdr: dict[str, str] = {}
+        if self.default_cookie:
+            hdr["Cookie"] = self.default_cookie
+        if extra:
+            hdr.update(extra)
+        return hdr
+
+    def get(self, url: str, timeout: int = 20) -> tuple[int, str]:
+        req = urllib.request.Request(url, headers=self._base_headers(), method="GET")
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
+    def post_form(self, url: str, data: dict[str, Any], referer: str | None = None, timeout: int = 20) -> tuple[int, str]:
+        body = urllib.parse.urlencode(data).encode("utf-8")
+        extra = {"Content-Type": "application/x-www-form-urlencoded"}
+        if referer:
+            extra["Referer"] = referer
+        req = urllib.request.Request(url, data=body, headers=self._base_headers(extra), method="POST")
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                return resp.status, resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            return e.code, e.read().decode("utf-8", "replace")
+
+    def get_json(self, url: str, timeout: int = 20) -> tuple[int, Any]:
+        status, body = self.get(url, timeout=timeout)
+        try:
+            return status, json.loads(body)
+        except ValueError:
+            return status, body
+
+    def post_json(self, url: str, payload: Any, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        extra = {"Content-Type": "application/json"}
+        if headers:
+            extra.update(headers)
+        req = urllib.request.Request(url, data=body, headers=self._base_headers(extra), method="POST")
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                txt = resp.read().decode("utf-8", "replace")
+                try:
+                    return resp.status, json.loads(txt)
+                except ValueError:
+                    return resp.status, txt
+        except urllib.error.HTTPError as e:
+            txt = e.read().decode("utf-8", "replace")
+            try:
+                return e.code, json.loads(txt)
+            except ValueError:
+                return e.code, txt
+
+
+def http_get(url: str, cookie: str | None = None, timeout: int = 20) -> tuple[int, str]:
+    """Perform a simple HTTP GET returning (status_code, body_text)."""
+    hdr = {"Cookie": cookie} if cookie else {}
+    req = urllib.request.Request(url, headers=hdr, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "replace")
+'''
+
+
+def parse_resource_probe(text: str) -> dict[str, Any]:
+    """Parse CPU/RAM probe output from container (/proc/meminfo + nproc)."""
+    info = {"cpu_count": 2, "mem_total_mb": 2048, "mem_avail_mb": 1024, "load_1m": 0.0}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if line.startswith("CPU="):
+            try:
+                info["cpu_count"] = max(1, int(line[4:]))
+            except ValueError:
+                pass
+        elif line.startswith("MEM_TOTAL_KB="):
+            try:
+                info["mem_total_mb"] = max(1, int(line[13:]) // 1024)
+            except ValueError:
+                pass
+        elif line.startswith("MEM_AVAIL_KB="):
+            try:
+                info["mem_avail_mb"] = max(0, int(line[13:]) // 1024)
+            except ValueError:
+                pass
+        elif line.startswith("LOAD1="):
+            try:
+                info["load_1m"] = float(line[6:])
+            except ValueError:
+                pass
+    return info
+
+
+def can_spawn_job(
+    probe: dict[str, Any],
+    running_count: int,
+    *,
+    mem_mb_est: int = 256,
+    hard_max_jobs: int = 4,
+) -> tuple[bool, str]:
+    """Resource gate deciding whether it is safe to spawn another background process."""
+    cpu = max(1, int(probe.get("cpu_count", 2)))
+    max_jobs = min(hard_max_jobs, max(2, cpu))
+    if running_count >= max_jobs:
+        return False, f"Đang chạy {running_count}/{max_jobs} tác vụ nền (chạm giới hạn CPU)."
+    avail = int(probe.get("mem_avail_mb", 1024))
+    need = max(256, int(mem_mb_est))
+    # Keep at least 256 MB safety headroom for container OS + verifier
+    if avail < need + 256:
+        return False, f"RAM trống chỉ còn {avail} MB, không đủ an toàn cho tác vụ ước tính {need} MB (+256 MB dự phòng)."
+    return True, f"OK (running={running_count}/{max_jobs}, mem_avail={avail}MB, cpu={cpu})"
+
+
+def format_job_notifications(events: list[dict[str, Any]]) -> str:
+    """Format newly finished background jobs for transient prompt injection."""
+    if not events:
+        return ""
+    lines = ["[KẾT QUẢ TÁC VỤ NỀN VỪA HOÀN TẤT]"]
+    for ev in events[:4]:
+        jid = ev.get("id", "?")
+        label = ev.get("label") or ""
+        rc = ev.get("rc", "?")
+        dur = ev.get("duration_s", 0.0)
+        tail = (ev.get("tail") or "").strip().replace("\n", " | ")[:260]
+        lbl = f" ({label})" if label else ""
+        lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s: {tail or '(không có output)'}")
+    return "\n".join(lines)
+
+
+def build_excel_inspect_py(path: str, sheet: str | None, start_row: int, max_rows: int, query: str | None) -> str:
+    """Return a self-contained Python snippet for rich XLSX/XLS inspection (schema + sample + formula check)."""
+    cfg = json.dumps(
+        {"path": path, "sheet": sheet, "start_row": max(1, start_row), "max_rows": max(1, min(max_rows, 200)), "query": query},
+        ensure_ascii=False,
+    )
+    return (
+        "import itertools, json, os, shutil, subprocess, sys, tempfile\n"
+        f"cfg = json.loads({cfg!r})\n"
+        "p, sh, sr, mr, q = cfg['path'], cfg['sheet'], cfg['start_row'], cfg['max_rows'], cfg['query']\n"
+        "try:\n"
+        "  import openpyxl\n"
+        "except ImportError:\n"
+        "  print('ERR:Thiếu openpyxl trong container.'); sys.exit(1)\n"
+        "tmp_dir = None\n"
+        "target = p\n"
+        "if p.lower().endswith('.xls'):\n"
+        "  tmp_dir = tempfile.mkdtemp(prefix='lo_xls_')\n"
+        "  try:\n"
+        "    subprocess.run(['libreoffice','--headless','--convert-to','xlsx','--outdir',tmp_dir,p], check=False, timeout=20, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "    conv = os.path.join(tmp_dir, os.path.splitext(os.path.basename(p))[0] + '.xlsx')\n"
+        "    if not os.path.isfile(conv): print('ERR:Không chuyển được tệp .xls sang .xlsx'); sys.exit(1)\n"
+        "    target = conv\n"
+        "  except Exception as e:\n"
+        "    shutil.rmtree(tmp_dir, ignore_errors=True); print(f'ERR:{e}'); sys.exit(1)\n"
+        "try:\n"
+        "  wb_f = openpyxl.load_workbook(target, read_only=True, data_only=False)\n"
+        "  wb_v = openpyxl.load_workbook(target, read_only=True, data_only=True)\n"
+        "  print('SHEETS:', ', '.join(f'{n} ({wb_f[n].max_row}r x {wb_f[n].max_column}c)' for n in wb_f.sheetnames))\n"
+        "  target_sheets = [sh] if (sh and sh in wb_f.sheetnames) else wb_f.sheetnames[:3]\n"
+        "  if q:\n"
+        "    ql = q.lower(); hits = 0\n"
+        "    print(f'QUERY={q!r}:')\n"
+        "    for n in wb_v.sheetnames:\n"
+        "      for ridx, row in enumerate(wb_v[n].iter_rows(max_row=2000, values_only=True), 1):\n"
+        "        txt = ' | '.join('' if c is None else str(c) for c in row)\n"
+        "        if ql in txt.lower():\n"
+        "          print(f'  [{n} R{ridx}] {txt[:220]}')\n"
+        "          hits += 1\n"
+        "          if hits >= 40: break\n"
+        "      if hits >= 40: break\n"
+        "    print(f'TOTAL_HITS={hits}')\n"
+        "  else:\n"
+        "    for n in target_sheets:\n"
+        "      ws_f, ws_v = wb_f[n], wb_v[n]\n"
+        "      print(f'\\n--- Sheet: {n} (rows {sr}..{sr + mr - 1}) ---')\n"
+        "      uncached = 0\n"
+        "      for ridx, (rf, rv) in enumerate(itertools.zip_longest(ws_f.iter_rows(values_only=True), ws_v.iter_rows(values_only=True), fillvalue=()), 1):\n"
+        "        for cf, cv in itertools.zip_longest(rf, rv, fillvalue=None):\n"
+        "          if isinstance(cf, str) and cf.startswith('=') and cv is None:\n"
+        "            uncached += 1\n"
+        "        if ridx == 1 or (sr <= ridx < sr + mr):\n"
+        "          if any(c is not None and str(c).strip() != '' for c in rv) or ridx == 1:\n"
+        "            vals = [c if c is not None else '' for c in rv[:14]]\n"
+        "            extra = f' ... (+{len(rv) - 14} more cols)' if len(rv) > 14 else ''\n"
+        "            print(f'R{ridx}: {vals}{extra}')\n"
+        "        if ridx > max(sr + mr + 5, 500):\n"
+        "          break\n"
+        "      if uncached:\n"
+        "        print(f'NOTE: Phát hiện {uncached} ô công thức chưa có giá trị tính sẵn (data_only=True là None).')\n"
+        "  wb_f.close(); wb_v.close()\n"
+        "finally:\n"
+        "  if tmp_dir: shutil.rmtree(tmp_dir, ignore_errors=True)\n"
+    )
+
+
+def build_text_read_py(path: str, start_line: int, max_lines: int) -> str:
+    """Return a Python snippet reading text with strict Vietnamese encoding fallback."""
+    cfg = json.dumps({"path": path, "start_line": max(1, start_line), "max_lines": max(1, min(max_lines, 500))}, ensure_ascii=False)
+    return (
+        "import json\n"
+        f"cfg = json.loads({cfg!r})\n"
+        "p, s, m = cfg['path'], cfg['start_line'], cfg['max_lines']\n"
+        "raw = open(p, 'rb').read()\n"
+        "txt, used = None, 'utf-8'\n"
+        "for enc in ('utf-8-sig', 'utf-8', 'cp1258', 'cp1252'):\n"
+        "  try:\n"
+        "    txt = raw.decode(enc, errors='strict'); used = enc; break\n"
+        "  except UnicodeDecodeError:\n"
+        "    continue\n"
+        "if txt is None:\n"
+        "  txt = raw.decode('utf-8', errors='replace'); used = 'utf-8(replace)'\n"
+        "lines = txt.splitlines(keepends=True)\n"
+        "end = min(len(lines), s - 1 + m)\n"
+        "print(f'TOTAL_LINES={len(lines)} SHOWING={s}-{end} ENCODING={used}')\n"
+        "for i in range(s - 1, end): print(f'{i+1}: {lines[i]}', end='' if lines[i].endswith('\\n') else '\\n')\n"
+    )
+
+
+def build_docx_inspect_py(path: str, start_line: int, max_lines: int, query: str | None) -> str:
+    """Return a stdlib-only Python snippet extracting paragraphs and tables from a .docx file."""
+    cfg = json.dumps(
+        {"path": path, "start_line": max(1, start_line), "max_lines": max(1, min(max_lines, 500)), "query": query},
+        ensure_ascii=False,
+    )
+    return (
+        "import json, zipfile, xml.etree.ElementTree as ET\n"
+        f"cfg = json.loads({cfg!r})\n"
+        "p, s, m, q = cfg['path'], cfg['start_line'], cfg['max_lines'], cfg['query']\n"
+        "ns = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'\n"
+        "lines = []\n"
+        "with zipfile.ZipFile(p, 'r') as zf:\n"
+        "  root = ET.fromstring(zf.read('word/document.xml'))\n"
+        "body = root.find(f'{ns}body')\n"
+        "if body is not None:\n"
+        "  for child in body:\n"
+        "    if child.tag == f'{ns}p':\n"
+        "      t = ''.join(x.text or '' for x in child.iter(f'{ns}t')).strip()\n"
+        "      if t: lines.append(t)\n"
+        "    elif child.tag == f'{ns}tbl':\n"
+        "      for tr in child.findall(f'{ns}tr'):\n"
+        "        cells = [' '.join(''.join(x.text or '' for x in pr.iter(f'{ns}t')).strip() for pr in tc.findall(f'{ns}p')).strip() for tc in tr.findall(f'{ns}tc')]\n"
+        "        if any(cells): lines.append(' | '.join(cells))\n"
+        "if q:\n"
+        "  ql = q.lower(); hits = 0\n"
+        "  print(f'DOCX TOTAL_LINES={len(lines)} QUERY={q!r}')\n"
+        "  for i, ln in enumerate(lines):\n"
+        "    if ql in ln.lower():\n"
+        "      print(f'>{i+1}: {ln[:300]}')\n"
+        "      hits += 1\n"
+        "      if hits >= 40: break\n"
+        "  print(f'TOTAL_HITS={hits}')\n"
+        "else:\n"
+        "  end = min(len(lines), s - 1 + m)\n"
+        "  print(f'DOCX TOTAL_LINES={len(lines)} SHOWING={s}-{end}')\n"
+        "  for i in range(s - 1, end): print(f'{i+1}: {lines[i]}')\n"
+    )
+
+
+def build_text_query_py(path: str, query: str, max_hits: int = 40) -> str:
+    """Return a Python snippet searching a text/code/log file with encoding detection and ±1 context line."""
+    cfg = json.dumps({"path": path, "query": query, "max_hits": max_hits}, ensure_ascii=False)
+    return (
+        "import json\n"
+        f"cfg = json.loads({cfg!r})\n"
+        "p, ql, mh = cfg['path'], cfg['query'].lower(), cfg['max_hits']\n"
+        "raw = open(p, 'rb').read()\n"
+        "txt = None\n"
+        "for enc in ('utf-8-sig', 'utf-8', 'cp1258', 'cp1252'):\n"
+        "  try:\n"
+        "    txt = raw.decode(enc, errors='strict'); break\n"
+        "  except UnicodeDecodeError:\n"
+        "    continue\n"
+        "if txt is None:\n"
+        "  txt = raw.decode('utf-8', errors='replace')\n"
+        "lines = txt.splitlines(keepends=True)\n"
+        "print(f'TOTAL_LINES={len(lines)} QUERY={cfg[\"query\"]!r}')\n"
+        "hits = 0\n"
+        "for i, ln in enumerate(lines):\n"
+        "  if ql in ln.lower():\n"
+        "    lo, hi = max(0, i - 1), min(len(lines), i + 2)\n"
+        "    for j in range(lo, hi):\n"
+        "      mark = '>' if j == i else ' '\n"
+        "      print(f'{mark}{j+1}: {lines[j]}', end='' if lines[j].endswith('\\n') else '\\n')\n"
+        "    print('---')\n"
+        "    hits += 1\n"
+        "    if hits >= mh: break\n"
+        "print(f'TOTAL_HITS={hits}')\n"
+    )

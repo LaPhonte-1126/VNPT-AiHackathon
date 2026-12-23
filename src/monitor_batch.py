@@ -1,0 +1,300 @@
+"""Real-time monitor and analyzer for Track 2 Harbor job directories.
+
+Usage:
+    python src/monitor_batch.py kit/jobs/exp_terminus2_examples
+    python src/monitor_batch.py kit/jobs/b0001 --json-out src/last_report.json
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import json
+import pathlib
+import sys
+from typing import Any
+
+QUOTA_TOKENS = 150_000_000
+
+
+def parse_iso(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def read_json(path: pathlib.Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
+def extract_trajectory_metrics(trial_dir: pathlib.Path) -> dict[str, Any]:
+    """Pull step count, token usage, model calls, and errors from trajectory.json."""
+    traj_candidates = [
+        trial_dir / "agent" / "trajectory.json",
+        trial_dir / "agent" / "trajectory.jsonl",
+    ]
+    steps = 0
+    prompt_tokens = 0
+    completion_tokens = 0
+    total_tokens = 0
+    models: collections.Counter[str] = collections.Counter()
+    last_error = None
+    last_msg = ""
+
+    tpath = next((p for p in traj_candidates if p.is_file()), None)
+    if tpath is None:
+        return {
+            "has_trajectory": False,
+            "steps": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "total_tokens": 0,
+            "models": {},
+            "last_error": None,
+            "last_msg": "",
+        }
+
+    data = read_json(tpath)
+    if isinstance(data, dict):
+        step_list = data.get("steps") or []
+        if isinstance(step_list, list):
+            steps = len(step_list)
+            for s in step_list:
+                if not isinstance(s, dict):
+                    continue
+                m = s.get("metrics") or {}
+                if isinstance(m, dict):
+                    pt = m.get("prompt_tokens") or m.get("input_tokens") or 0
+                    ct = m.get("completion_tokens") or m.get("output_tokens") or 0
+                    prompt_tokens += int(pt) if isinstance(pt, (int, float)) else 0
+                    completion_tokens += int(ct) if isinstance(ct, (int, float)) else 0
+                    tt = m.get("total_tokens")
+                    if isinstance(tt, (int, float)):
+                        total_tokens += int(tt)
+                model = s.get("model_name") or s.get("model")
+                if model:
+                    models[str(model)] += 1
+            if step_list and isinstance(step_list[-1], dict):
+                last_msg = str(step_list[-1].get("message") or "")[:200]
+        final = data.get("final_metrics") or {}
+        if isinstance(final, dict):
+            if prompt_tokens == 0:
+                prompt_tokens = int(final.get("total_prompt_tokens") or 0)
+            if completion_tokens == 0:
+                completion_tokens = int(final.get("total_completion_tokens") or 0)
+            if total_tokens == 0:
+                total_tokens = int(final.get("total_tokens") or 0)
+
+    if total_tokens == 0:
+        total_tokens = prompt_tokens + completion_tokens
+
+    return {
+        "has_trajectory": True,
+        "steps": steps,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "models": dict(models),
+        "last_error": last_error,
+        "last_msg": last_msg.replace("\n", " "),
+    }
+
+
+def analyze_job(job_dir: pathlib.Path) -> dict[str, Any]:
+    job_res = read_json(job_dir / "result.json") or {}
+    job_cfg = read_json(job_dir / "config.json") or {}
+    n_total = job_res.get("n_total_trials") or len(
+        [p for p in job_dir.iterdir() if p.is_dir() and "__" in p.name]
+    )
+
+    trials: list[dict[str, Any]] = []
+    for entry in sorted(job_dir.iterdir()):
+        if not entry.is_dir() or "__" not in entry.name:
+            continue
+        task_name = entry.name.split("__")[0]
+        domain = task_name.split(".")[0]
+        res = read_json(entry / "result.json")
+        reward_json = read_json(entry / "verifier" / "reward.json")
+        checks_json = read_json(entry / "verifier" / "checks.json")
+        traj = extract_trajectory_metrics(entry)
+
+        started = parse_iso((res or {}).get("started_at"))
+        finished = parse_iso((res or {}).get("finished_at"))
+        elapsed_s = (finished - started).total_seconds() if (started and finished) else None
+
+        status = "running"
+        exc_type = None
+        exc_msg = None
+        rewards: dict[str, Any] = {}
+        if res is not None:
+            ei = res.get("exception_info")
+            if ei:
+                status = "error"
+                exc_type = ei.get("exception_type") if isinstance(ei, dict) else str(ei)
+                exc_msg = (ei.get("exception_message") if isinstance(ei, dict) else "") or ""
+            elif res.get("finished_at"):
+                status = "done"
+            vr = res.get("verifier_result") or {}
+            if isinstance(vr, dict) and isinstance(vr.get("rewards"), dict):
+                rewards = vr["rewards"]
+        if not rewards and isinstance(reward_json, dict):
+            rewards = reward_json
+
+        # Fallback token info from result.json agent_result
+        ar = (res or {}).get("agent_result") or {}
+        if traj["total_tokens"] == 0 and isinstance(ar, dict):
+            pt = ar.get("n_input_tokens") or 0
+            ct = ar.get("n_output_tokens") or 0
+            if isinstance(pt, (int, float)):
+                traj["prompt_tokens"] = int(pt)
+            if isinstance(ct, (int, float)):
+                traj["completion_tokens"] = int(ct)
+            traj["total_tokens"] = traj["prompt_tokens"] + traj["completion_tokens"]
+
+        failed_checks: list[str] = []
+        if isinstance(checks_json, dict):
+            for k, v in checks_json.items():
+                if isinstance(v, dict) and v.get("passed") is False:
+                    failed_checks.append(f"{k}: {str(v.get('detail') or v.get('message') or '')[:80]}")
+        elif isinstance(checks_json, list):
+            for item in checks_json:
+                if isinstance(item, dict) and item.get("passed") is False:
+                    failed_checks.append(
+                        f"{item.get('id') or item.get('name')}: {str(item.get('detail') or item.get('message') or '')[:80]}"
+                    )
+
+        trials.append({
+            "trial_dir": entry.name,
+            "task": task_name,
+            "domain": domain,
+            "status": status,
+            "elapsed_s": round(elapsed_s, 1) if elapsed_s is not None else None,
+            "rewards": rewards,
+            "exception_type": exc_type,
+            "exception_msg": str(exc_msg)[:200] if exc_msg else None,
+            "steps": traj["steps"],
+            "prompt_tokens": traj["prompt_tokens"],
+            "completion_tokens": traj["completion_tokens"],
+            "total_tokens": traj["total_tokens"],
+            "models": traj["models"],
+            "has_trajectory": traj["has_trajectory"],
+            "failed_checks": failed_checks[:6],
+            "last_msg": traj["last_msg"],
+        })
+
+    done_trials = [t for t in trials if t["status"] in ("done", "error")]
+    times = [t["elapsed_s"] for t in done_trials if t["elapsed_s"] is not None]
+    total_tok = sum(t["total_tokens"] for t in trials)
+    avg_tok = (total_tok / len(done_trials)) if done_trials else 0
+    avg_time = (sum(times) / len(times)) if times else 0
+    projected_100_tok = avg_tok * 100
+
+    by_domain: dict[str, dict[str, Any]] = collections.defaultdict(
+        lambda: {"done": 0, "err": 0, "running": 0, "rewards": [], "tokens": 0, "times": []}
+    )
+    exc_counts: collections.Counter[str] = collections.Counter()
+    for t in trials:
+        d = by_domain[t["domain"]]
+        if t["status"] == "done":
+            d["done"] += 1
+        elif t["status"] == "error":
+            d["err"] += 1
+            if t["exception_type"]:
+                exc_counts[t["exception_type"]] += 1
+        else:
+            d["running"] += 1
+        if "reward" in t["rewards"] and isinstance(t["rewards"]["reward"], (int, float)):
+            d["rewards"].append(float(t["rewards"]["reward"]))
+        d["tokens"] += t["total_tokens"]
+        if t["elapsed_s"] is not None:
+            d["times"].append(t["elapsed_s"])
+
+    return {
+        "job_dir": str(job_dir),
+        "agent": (job_cfg.get("agents") or [{}])[0].get("name") or (job_cfg.get("agents") or [{}])[0].get("import_path"),
+        "n_total": n_total,
+        "n_seen": len(trials),
+        "n_done": sum(1 for t in trials if t["status"] == "done"),
+        "n_error": sum(1 for t in trials if t["status"] == "error"),
+        "n_running": sum(1 for t in trials if t["status"] == "running"),
+        "avg_elapsed_s": round(avg_time, 1),
+        "total_tokens": total_tok,
+        "avg_tokens_per_done": round(avg_tok),
+        "projected_100_tokens": round(projected_100_tok),
+        "projected_100_pct_quota": round(projected_100_tok / QUOTA_TOKENS * 100, 1),
+        "exceptions": dict(exc_counts),
+        "by_domain": {
+            k: {
+                "done": v["done"],
+                "err": v["err"],
+                "running": v["running"],
+                "avg_reward": round(sum(v["rewards"]) / len(v["rewards"]), 3) if v["rewards"] else None,
+                "tokens": v["tokens"],
+                "avg_s": round(sum(v["times"]) / len(v["times"]), 1) if v["times"] else None,
+            }
+            for k, v in sorted(by_domain.items())
+        },
+        "trials": trials,
+    }
+
+
+def print_report(rep: dict[str, Any]) -> None:
+    print(f"JOB: {rep['job_dir']} | agent={rep['agent']}")
+    print(
+        f"PROGRESS: done={rep['n_done']} err={rep['n_error']} running={rep['n_running']} "
+        f"/ seen={rep['n_seen']} (total={rep['n_total']})"
+    )
+    print(
+        f"SPEED & TOKENS: avg_s={rep['avg_elapsed_s']}s | total_tok={rep['total_tokens']:,} | "
+        f"avg_tok={rep['avg_tokens_per_done']:,} | proj_100={rep['projected_100_tokens']:,} "
+        f"({rep['projected_100_pct_quota']}% of 150M quota)"
+    )
+    if rep["exceptions"]:
+        print(f"EXCEPTIONS: {rep['exceptions']}")
+    print("DOMAINS:")
+    for dom, d in rep["by_domain"].items():
+        print(
+            f"  {dom}: done={d['done']} err={d['err']} run={d['running']} "
+            f"avg_reward={d['avg_reward']} avg_s={d['avg_s']}s tok={d['tokens']:,}"
+        )
+    print("TRIALS:")
+    for t in rep["trials"]:
+        r = t["rewards"].get("reward")
+        f = t["rewards"].get("f")
+        g = t["rewards"].get("g")
+        p = t["rewards"].get("p")
+        score_s = f"R={r} F={f} G={g} P={p}" if r is not None else "no-grade"
+        exc_s = f" EXC={t['exception_type']}" if t["exception_type"] else ""
+        print(
+            f"  [{t['status']:7s}] {t['task']:36s} t={t['elapsed_s']}s steps={t['steps']} "
+            f"tok={t['total_tokens']:,} {score_s}{exc_s}"
+        )
+        for fc in t["failed_checks"][:3]:
+            print(f"      FAIL: {fc}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("job_dir", type=pathlib.Path)
+    parser.add_argument("--json-out", type=pathlib.Path, default=None)
+    args = parser.parse_args()
+    if not args.job_dir.exists():
+        print(f"job_dir not found: {args.job_dir}", file=sys.stderr)
+        return 1
+    rep = analyze_job(args.job_dir)
+    print_report(rep)
+    if args.json_out:
+        args.json_out.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

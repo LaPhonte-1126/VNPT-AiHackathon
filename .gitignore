@@ -1,0 +1,42 @@
+# Secrets & local environment
+.env
+.env.*
+kit/.env.team
+
+# Large kit assets, jobs & virtual env
+*.zip
+kit/.venv/
+kit/build/
+kit/*.egg-info/
+kit/jobs/
+kit/tasks/
+kit/track2/
+kit/CHECKSUMS.json
+kit/IMAGES.txt
+kit/RELEASE
+kit/pyproject.toml
+kit/track2.json
+kit/README.md
+
+# Local working notes, agent rules & extra scripts/tests
+AGENTS.md
+NOTES.md
+ORCHESTRATION_STATE.md
+src/test_*.py
+src/ab_compare.py
+docs/01-*.md
+docs/02-*.md
+docs/03-*.md
+docs/04-*.md
+docs/06-*.md
+docs/README.md
+docs/*.pdf
+
+# Legacy agent v1 (unused by v4)
+kit/vnpt_agent/agent.py
+kit/vnpt_agent/tools.py
+
+# Python caches
+__pycache__/
+*.py[cod]
+*.log
