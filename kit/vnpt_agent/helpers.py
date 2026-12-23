@@ -200,19 +200,113 @@ def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
     return errs[:20]
 
 
+def _col_letter(idx: int) -> str:
+    out = ""
+    n = idx
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
+    """Minimal pure-stdlib XLSX writer used when openpyxl is not installed."""
+    import zipfile as _zf
+    from xml.sax.saxutils import escape as _esc
+
+    items = list(sheets.items()) or [("Sheet1", [])]
+    sheet_names = [str(k)[:31] or f"Sheet{i}" for i, (k, _) in enumerate(items, 1)]
+    ct_overrides = "".join(
+        f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        for i in range(1, len(items) + 1)
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        f"{ct_overrides}</Types>"
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/></Relationships>'
+    )
+    wb_sheets = "".join(
+        f'<sheet name="{_esc(name, {'"': "&quot;"})}" sheetId="{i}" r:id="rId{i}"/>'
+        for i, name in enumerate(sheet_names, 1)
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f"<sheets>{wb_sheets}</sheets></workbook>"
+    )
+    wb_rels_items = "".join(
+        f'<Relationship Id="rId{i}" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        f'Target="worksheets/sheet{i}.xml"/>'
+        for i in range(1, len(items) + 1)
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        f"{wb_rels_items}</Relationships>"
+    )
+    with _zf.ZipFile(path, "w", _zf.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", content_types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("xl/workbook.xml", workbook)
+        zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        for i, (_, rows) in enumerate(items, 1):
+            row_xmls: list[str] = []
+            for r_idx, row in enumerate(rows, 1):
+                cells: list[str] = []
+                for c_idx, val in enumerate(row, 1):
+                    if val is None:
+                        continue
+                    ref = f"{_col_letter(c_idx)}{r_idx}"
+                    if isinstance(val, bool):
+                        cells.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
+                    elif isinstance(val, (int, float)):
+                        cells.append(f'<c r="{ref}"><v>{val}</v></c>')
+                    else:
+                        s = str(val)
+                        if s.startswith("=") and len(s) > 1:
+                            cells.append(f'<c r="{ref}"><f>{_esc(s[1:])}</f></c>')
+                        else:
+                            cells.append(f'<c r="{ref}" t="inlineStr"><is><t xml:space="preserve">{_esc(s)}</t></is></c>')
+                row_xmls.append(f'<row r="{r_idx}">{"".join(cells)}</row>')
+            ws_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xmls)}</sheetData></worksheet>'
+            )
+            zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml)
+
+
 def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = False) -> str:
-    """Write dict of {sheet_name: rows} to XLSX; optionally run isolated LibreOffice recalc."""
-    import openpyxl
+    """Write dict of {sheet_name: rows} to XLSX; falls back to stdlib if openpyxl is missing."""
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    wb = openpyxl.Workbook()
-    first = True
-    for name, rows in sheets.items():
-        ws = wb.active if first else wb.create_sheet(title=name[:31])
-        ws.title = name[:31]
-        first = False
-        for row in rows:
-            ws.append(list(row))
-    wb.save(path)
+    try:
+        import openpyxl
+    except ModuleNotFoundError:
+        _write_xlsx_stdlib(path, sheets)
+    else:
+        wb = openpyxl.Workbook()
+        first = True
+        for name, rows in sheets.items():
+            ws = wb.active if first else wb.create_sheet(title=name[:31])
+            ws.title = name[:31]
+            first = False
+            for row in rows:
+                ws.append(list(row))
+        wb.save(path)
     if recalc:
         recalc_xlsx(path)
     return path

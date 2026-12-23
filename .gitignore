@@ -32,10 +32,6 @@ docs/06-*.md
 docs/README.md
 docs/*.pdf
 
-# Legacy agent v1 (unused by v4)
-kit/vnpt_agent/agent.py
-kit/vnpt_agent/tools.py
-
 # Python caches
 __pycache__/
 *.py[cod]
