@@ -61,7 +61,7 @@ SYSTEM_PROMPT_V3 = SYSTEM_PROMPT
 MAX_TOOL_OUT_CHARS = 8000
 MAX_STEPS = 64
 TASK_SOFT_BUDGET_SEC = 540
-MAX_HISTORY_CHARS = 32000
+MAX_HISTORY_CHARS = 20000
 STEP_WARN_AT = MAX_STEPS - 10
 RATE_LIMIT_BACKOFF_SEC = (3.0, 6.0, 12.0, 20.0, 30.0)
 POLICY_KEYWORDS = ("quy_che", "quy_uoc", "huong_dan", "phu_luc", "dieu_chinh", "yeu_cau", "mau_nhap", ".pdf")
@@ -273,7 +273,7 @@ def _compact_messages(
             for part in content
         ]
 
-    keep_recent = 4 if aggressive else 6
+    keep_recent = 3 if aggressive else 5
     cutoff = max(2, len(messages) - keep_recent)
     arg_cap = 200 if aggressive else 400
     for idx in range(2, cutoff):
