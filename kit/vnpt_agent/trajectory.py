@@ -74,6 +74,18 @@ class TrajectoryWriter:
         self.flush()
 
     def flush(self) -> None:
+        import time
+
+        payload = json.dumps(self.data, ensure_ascii=False, indent=2)
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        tmp.write_text(payload, encoding="utf-8")
+        for attempt in range(5):
+            try:
+                tmp.replace(self.path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    self.path.write_text(payload, encoding="utf-8")
+                    tmp.unlink(missing_ok=True)
+                    return
+                time.sleep(0.05 * (attempt + 1))

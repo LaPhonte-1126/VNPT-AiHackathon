@@ -2389,12 +2389,22 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         elif action == "type":
             payload["text"] = str(item.get("text", ""))
         elif action == "key":
+            key_alias = {
+                "next": "pagedown", "page_down": "pagedown", "pgdn": "pagedown",
+                "prior": "pageup", "page_up": "pageup", "pgup": "pageup",
+                "escape": "esc", "return": "enter", "kp_enter": "enter",
+                "backspace": "backspace", "delete": "delete", "del": "delete",
+                "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl",
+                "alt_l": "alt", "alt_r": "alt", "shift_l": "shift", "shift_r": "shift",
+                "super_l": "super", "super_r": "super", "meta": "super",
+            }
             raw_keys = item.get("keys")
             if isinstance(raw_keys, list) and raw_keys:
-                payload["keys"] = [str(k) for k in raw_keys if str(k).strip()]
+                parts = [str(k).strip() for k in raw_keys if str(k).strip()]
             else:
                 key_str = str(item.get("key") or raw_keys or "").strip()
-                payload["keys"] = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
+                parts = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
+            payload["keys"] = [key_alias.get(p.lower(), p.lower() if len(p) > 1 else p) for p in parts]
         elif action == "scroll":
             dy_val = int(item.get("dy", -3))
             payload.update({
@@ -2416,7 +2426,10 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
         need_shot = take_shot or any(act == "screenshot" for act, _ in payloads)
 
         py = (
-            "import json, time, urllib.error, urllib.request\n"
+            "import json, os, time, urllib.error, urllib.request\n"
+            "if not os.path.exists('/app/.gui_token'):\n"
+            "  print('NO_GUI_TOKEN: Môi trường này không có dịch vụ gui.local:8000 (/app/.gui_token không tồn tại). Hãy dùng run_bash/HTTP API hoặc x11_gui nếu có DISPLAY=:99.')\n"
+            "  raise SystemExit(2)\n"
             "tok = open('/app/.gui_token').read().strip()\n"
             "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
             f"items = {json.dumps(non_shot_payloads)!r}\n"
