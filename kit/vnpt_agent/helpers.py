@@ -30,6 +30,20 @@ from html.parser import HTMLParser
 from typing import Any
 
 
+def read_pdf(path: str, page_start: int | None = None, page_end: int | None = None, timeout: int = 20) -> str:
+    """Extract layout-preserving text from a PDF via pdftotext (no pypdf/fitz needed)."""
+    cmd = ["pdftotext", "-layout"]
+    if page_start is not None:
+        cmd += ["-f", str(int(page_start))]
+    if page_end is not None:
+        cmd += ["-l", str(int(page_end))]
+    cmd += [path, "-"]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"pdftotext rc={res.returncode}: {(res.stderr or res.stdout)[:400]}")
+    return res.stdout
+
+
 def read_docx(path: str) -> list[str]:
     """Read paragraphs and tables from a .docx file using Python stdlib only."""
     lines: list[str] = []

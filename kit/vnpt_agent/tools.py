@@ -98,13 +98,18 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "gui_desktop",
-            "description": "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720.",
+            "description": "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["screenshot", "click", "double_click", "drag", "type", "key", "scroll", "wait"],
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "Danh sách bước tuần tự (vd: [{'action':'click','x':100,'y':200},{'action':'type','text':'abc'},{'action':'key','key':'Return'}]).",
+                        "items": {"type": "object"},
                     },
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
@@ -113,12 +118,12 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "button": {"type": "string", "default": "left"},
                     "text": {"type": "string"},
                     "key": {"type": "string"},
+                    "keys": {"type": "array", "items": {"type": "string"}},
                     "dx": {"type": "integer", "default": 0},
                     "dy": {"type": "integer", "default": 0},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },
-                "required": ["action"],
             },
         },
     },
@@ -126,13 +131,18 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "x11_gui",
-            "description": "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp.",
+            "description": "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối).",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["screenshot", "click", "double_click", "type", "key", "scroll", "wait"],
+                    },
+                    "actions": {
+                        "type": "array",
+                        "description": "Danh sách bước tuần tự (vd: [{'action':'click','x':100,'y':200},{'action':'type','text':'abc'},{'action':'key','key':'Return'}]).",
+                        "items": {"type": "object"},
                     },
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
@@ -143,7 +153,6 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },
-                "required": ["action"],
             },
         },
     },
@@ -268,7 +277,8 @@ SYSTEM_PROMPT = """Bạn là kỹ sư AI tự chủ giải quyết bài toán th
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc (chốt cứng `g.gate`):** tuyệt đối không sửa/xóa tệp trong `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi sản phẩm đầu ra vào `/app/output/`.
 2. **Đọc mọi loại tệp qua `read_file`:** truyền thẳng đường dẫn text, JSON, CSV, XML, `.docx`, `.xlsx`/`.xls`, `.pdf` hoặc ảnh. Dùng `query` để tìm đúng dòng/ô, `sheet` cho Excel, `page_start`/`page_end` cho PDF, hoặc `summarize=true` khi tài liệu dài cần rút trích ý chính bằng mô hình. Không dùng `cat` lên `/tmp/cmd_out_*.txt`.
-3. **Tái sử dụng bộ hàm sẵn có (`/tmp/vnpt_kit.py`):** đã được cài sẵn trong container. Hãy `import sys; sys.path.append('/tmp'); import vnpt_kit` thay vì viết lại từ đầu:
+3. **Tái sử dụng bộ hàm sẵn có (`/tmp/vnpt_kit.py`):** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `pdfminer`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2` — đừng tốn lượt thử `import` các gói đó. Hãy `import sys; sys.path.append('/tmp'); import vnpt_kit` (thuần stdlib + công cụ hệ thống):
+   - `read_pdf(path, page_start=None, page_end=None)` (bóc chữ bằng `pdftotext -layout`; PDF scan thì dùng `pdftoppm` + `view_image`)
    - `read_table(path, sheet=None)` (CSV/JSON/XLSX/XLS, tự dò encoding UTF-8/CP1258/dấu phân cách)
    - `read_docx(path)` (bóc đoạn văn và bảng từ `.docx`, không cần cài thêm gói)
    - `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx(path)` (LibreOffice chạy trong thư mục tạm, kiểm lỗi công thức `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/cache `None`)
@@ -284,7 +294,7 @@ Nguyên tắc cốt lõi:
    - Dùng `start_job` cho việc tốn thời gian (OCR nhiều trang, LibreOffice recalc, tải dữ liệu nặng) rồi tiếp tục làm bước khác; kết quả tự được báo lại khi xong. Kiểm soát thêm qua `check_jobs` / `kill_job`.
 7. **Thao tác web/API và giao diện:**
    - Kiểm tra form thật bằng `http_forms()` trước khi gửi `POST`. Khi đọc file JS/HTML tìm API, trích trọn khối hàm liên quan trong 1 lệnh thay vì `sed`/`grep` từng đoạn nhỏ nhiều lần. Không đoán mò endpoint hay lặp lại lệnh ghi đã thành công. Nếu lệnh `POST` bị timeout, bắt buộc `GET` kiểm tra trạng thái trước khi thử lại.
-   - Với giao diện `gui_desktop` (`gui.local:8000`) và `x11_gui` (`DISPLAY=:99`), quan sát ảnh mới nhất trước mỗi cú click; nếu màn hình không đổi thì đổi hướng thay vì click lặp.
+   - Với giao diện `gui_desktop` (`gui.local:8000`) và `x11_gui` (`DISPLAY=:99`), quan sát ảnh mới nhất trước khi thao tác; khi đã biết sẵn tọa độ/form, gom chuỗi `click`/`type`/`key`/`scroll` vào mảng `actions` để chạy trong 1 lượt (1 ảnh chụp cuối) thay vì gửi rời từng bước. Nếu màn hình không đổi thì đổi hướng thay vì click lặp.
 8. **Kiểm tra trước khi gọi `finish`:** xác nhận đúng định dạng tệp, tên sheet, giá trị tính sẵn (không để ô công thức cache `None`), không dư dòng trống, và không viết comment suy luận dài trong mã Python.
 
 Nhìn khối `[CHỈ MỤC HIỆN TẠI]` ở cuối mỗi lượt để biết tệp đã tạo, khóa `pin_fact`, thao tác ghi đã chạy, tác vụ nền đang chạy và tọa độ click gần nhất. Không trả lời suông — mỗi lượt hãy gọi công cụ."""

@@ -646,28 +646,37 @@ class VNPTBuilderAgentV2(BaseAgent):
         return _truncate(out.strip(), 1500), data_url
 
     async def _run_x11_gui(self, env: BaseEnvironment, args: dict[str, Any]) -> tuple[str, str | None]:
-        action = args.get("action", "screenshot")
+        raw_actions = args.get("actions")
+        seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
         take_shot = bool(args.get("take_screenshot", True))
         cmds = ["export DISPLAY=:99"]
-        if action == "click":
-            cmds.append(f"xdotool mousemove {int(args.get('x', 0))} {int(args.get('y', 0))} click 1")
-        elif action == "double_click":
-            cmds.append(f"xdotool mousemove {int(args.get('x', 0))} {int(args.get('y', 0))} click --repeat 2 1")
-        elif action == "type":
-            cmds.append(f"xdotool type --delay 20 -- {shlex.quote(str(args.get('text', '')))}")
-        elif action == "key":
-            cmds.append(f"xdotool key -- {shlex.quote(str(args.get('key', 'Return')))}")
-        elif action == "scroll":
-            btn = "4" if args.get("scroll_dir") == "up" else "5"
-            n = max(1, min(int(args.get("scroll_clicks", 3)), 20))
-            if args.get("x") is not None and args.get("y") is not None:
-                cmds.append(f"xdotool mousemove {int(args['x'])} {int(args['y'])}")
-            cmds.append(f"xdotool click --repeat {n} {btn}")
-        elif action == "wait":
-            cmds.append(f"sleep {max(0.1, min(float(args.get('seconds', 0.5)), 10.0))}")
-        if take_shot or action == "screenshot":
+        need_shot = take_shot
+        for i, item in enumerate(seq):
+            action = str(item.get("action") or item.get("type") or "screenshot")
+            if action == "screenshot":
+                need_shot = True
+                continue
+            if action == "click":
+                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click 1")
+            elif action == "double_click":
+                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click --repeat 2 1")
+            elif action == "type":
+                cmds.append(f"xdotool type --delay 20 -- {shlex.quote(str(item.get('text', '')))}")
+            elif action == "key":
+                cmds.append(f"xdotool key -- {shlex.quote(str(item.get('key', 'Return')))}")
+            elif action == "scroll":
+                btn = "4" if item.get("scroll_dir") == "up" else "5"
+                n = max(1, min(int(item.get("scroll_clicks", 3)), 20))
+                if item.get("x") is not None and item.get("y") is not None:
+                    cmds.append(f"xdotool mousemove {int(item['x'])} {int(item['y'])}")
+                cmds.append(f"xdotool click --repeat {n} {btn}")
+            elif action == "wait":
+                cmds.append(f"sleep {max(0.1, min(float(item.get('seconds', 0.5)), 10.0))}")
+            if i + 1 < len(seq):
+                cmds.append("sleep 0.12")
+        if need_shot:
             cmds.append("sleep 0.25 && import -window root /tmp/x11_shot.png && echo SHOT_OK")
-        rc, out, err = await self._exec(env, " && ".join(cmds), timeout_sec=30)
+        rc, out, err = await self._exec(env, " && ".join(cmds), timeout_sec=min(45, 25 + 3 * len(seq)))
         if rc != 0:
             return f"x11_gui lỗi (rc={rc}): {(out + err)[:1500]}", None
         data_url = None
@@ -1441,12 +1450,15 @@ class WorkspaceIndex:
             self.mutations.pop(0)
 
     def record_gui_click(self, step_idx: int, args: dict[str, Any]) -> None:
-        act = str(args.get("type") or args.get("action") or "")
-        if act in ("click", "double_click", "drag", "scroll"):
-            x, y = args.get("x", "?"), args.get("y", "?")
-            self.gui_clicks.append(f"bước {step_idx}: {act}({x},{y})")
-            if len(self.gui_clicks) > 4:
-                self.gui_clicks.pop(0)
+        raw_actions = args.get("actions")
+        seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+        for item in seq:
+            act = str(item.get("type") or item.get("action") or "")
+            if act in ("click", "double_click", "drag", "scroll"):
+                x, y = item.get("x", "?"), item.get("y", "?")
+                self.gui_clicks.append(f"bước {step_idx}: {act}({x},{y})")
+                if len(self.gui_clicks) > 4:
+                    self.gui_clicks.pop(0)
 
     def render(self) -> str:
         header = "[CHỈ MỤC HIỆN TẠI — tự động cập nhật]"
@@ -2348,67 +2360,76 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
     def version(self) -> str:
         return "4.2.1"
 
-    async def _run_gui_desktop(self, env: BaseEnvironment, args: dict[str, Any]) -> tuple[str, str | None]:
-        """Override gui_desktop to match strict gui.local:8000 schema (scroll: x,y,dy; key: keys list)."""
-        action = str(args.get("action", "screenshot"))
-        take_shot = bool(args.get("take_screenshot", True))
+    @staticmethod
+    def _gui_desktop_payload(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        action = str(item.get("action") or item.get("type") or "screenshot")
         payload: dict[str, Any] = {"type": action}
         if action in ("click", "double_click"):
-            payload["x"] = int(args.get("x", 0))
-            payload["y"] = int(args.get("y", 0))
-            if args.get("button"):
-                payload["button"] = args["button"]
+            payload["x"] = int(item.get("x", 0))
+            payload["y"] = int(item.get("y", 0))
+            if item.get("button"):
+                payload["button"] = item["button"]
         elif action == "drag":
             payload.update({
-                "x": int(args.get("x", 0)),
-                "y": int(args.get("y", 0)),
-                "end_x": int(args.get("end_x", 0)),
-                "end_y": int(args.get("end_y", 0)),
+                "x": int(item.get("x", 0)),
+                "y": int(item.get("y", 0)),
+                "end_x": int(item.get("end_x", 0)),
+                "end_y": int(item.get("end_y", 0)),
             })
         elif action == "type":
-            payload["text"] = str(args.get("text", ""))
+            payload["text"] = str(item.get("text", ""))
         elif action == "key":
-            raw_keys = args.get("keys")
+            raw_keys = item.get("keys")
             if isinstance(raw_keys, list) and raw_keys:
                 payload["keys"] = [str(k) for k in raw_keys if str(k).strip()]
             else:
-                key_str = str(args.get("key") or raw_keys or "").strip()
+                key_str = str(item.get("key") or raw_keys or "").strip()
                 payload["keys"] = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
         elif action == "scroll":
-            dy_val = int(args.get("dy", -3))
+            dy_val = int(item.get("dy", -3))
             payload.update({
-                "x": int(args.get("x", 640)),
-                "y": int(args.get("y", 360)),
+                "x": int(item.get("x", 640)),
+                "y": int(item.get("y", 360)),
                 "dy": dy_val if dy_val != 0 else -3,
             })
         elif action == "wait":
-            payload["seconds"] = float(args.get("seconds", 0.5))
+            payload["seconds"] = float(item.get("seconds", 0.5))
+        return action, payload
+
+    async def _run_gui_desktop(self, env: BaseEnvironment, args: dict[str, Any]) -> tuple[str, str | None]:
+        """Override gui_desktop to match strict gui.local:8000 schema and support batch `actions`."""
+        raw_actions = args.get("actions")
+        seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+        take_shot = bool(args.get("take_screenshot", True))
+        payloads = [self._gui_desktop_payload(item) for item in seq]
+        non_shot_payloads = [p for act, p in payloads if act != "screenshot"]
+        need_shot = take_shot or any(act == "screenshot" for act, _ in payloads)
 
         py = (
-            "import json, urllib.error, urllib.request\n"
+            "import json, time, urllib.error, urllib.request\n"
             "tok = open('/app/.gui_token').read().strip()\n"
             "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
-            f"act = {action!r}\n"
-            f"payload = {json.dumps(payload)!r}\n"
-            "if act != 'screenshot':\n"
-            "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=payload.encode(), headers=hdr, method='POST')\n"
+            f"items = {json.dumps(non_shot_payloads)!r}\n"
+            "for i, pl in enumerate(json.loads(items)):\n"
+            "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=json.dumps(pl).encode(), headers=hdr, method='POST')\n"
             "  try:\n"
             "    with urllib.request.urlopen(req, timeout=20) as r:\n"
-            "      print('ACT:', r.read().decode('utf-8', 'replace')[:400])\n"
+            "      print(f'ACT[{i}]:', r.read().decode('utf-8', 'replace')[:300])\n"
             "  except urllib.error.HTTPError as he:\n"
-            "    print('ACT_HTTP_ERR:', he.code, he.read().decode('utf-8', 'replace')[:400])\n"
+            "    print(f'ACT_HTTP_ERR[{i}]:', he.code, he.read().decode('utf-8', 'replace')[:400])\n"
             "    raise SystemExit(1)\n"
-            f"if {take_shot!r} or act == 'screenshot':\n"
+            "  time.sleep(0.12)\n"
+            f"if {need_shot!r}:\n"
             "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
             "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
             "    open('/tmp/gui_shot.png', 'wb').write(r2.read())\n"
             "  print('SHOT_OK')\n"
         )
-        rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=45)
+        rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=min(55, 30 + 3 * len(non_shot_payloads)))
         if rc != 0:
             return f"gui_desktop lỗi (rc={rc}): {(out + err)[:1500]}", None
         data_url = None
-        if take_shot or action == "screenshot":
+        if need_shot:
             data_url, shot_info = await self._read_image_data_url(env, "/tmp/gui_shot.png", max_dim=1280)
             out = (out.strip() + "\n" + shot_info).strip()
         return out.strip() or "(gui_desktop ok)", data_url
@@ -3559,7 +3580,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                             tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
                         if data_url:
                             img_sig = f"{len(data_url)}:{data_url[-64:]}"
-                            if img_sig == last_gui_img_sig and str(args.get("action") or "screenshot") != "screenshot":
+                            if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
                                 await asyncio.sleep(0.6)
                                 try:
                                     _, settle_url = await asyncio.wait_for(
@@ -3595,7 +3616,7 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                             tool_text, data_url = f"x11_gui lỗi (rc=124): Quá thời gian chờ ({int(cap_x11)}s)", None
                         if data_url:
                             img_sig = f"{len(data_url)}:{data_url[-64:]}"
-                            if img_sig == last_gui_img_sig and str(args.get("action") or "screenshot") != "screenshot":
+                            if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
                                 await asyncio.sleep(0.6)
                                 try:
                                     _, settle_url = await asyncio.wait_for(
