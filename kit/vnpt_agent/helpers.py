@@ -96,6 +96,95 @@ def _convert_xls_to_xlsx(path: str, timeout: int = 25) -> tuple[str, str]:
     return out_p, tmp_dir
 
 
+def read_xml(path: str, max_items: int = 200) -> list[dict[str, Any]]:
+    """Parse XML into flat list of dicts (leaf tag -> text) for quick inspection/export."""
+    import xml.etree.ElementTree as _ET
+    root = _ET.parse(path).getroot()
+    def _strip_ns(tag: str) -> str:
+        return tag.split("}", 1)[1] if "}" in tag else tag
+    def _flatten(el: Any) -> dict[str, Any]:
+        row: dict[str, Any] = {}
+        for k, v in el.attrib.items():
+            row[f"@{_strip_ns(k)}"] = v
+        children = list(el)
+        if not children:
+            txt = (el.text or "").strip()
+            if txt:
+                row[_strip_ns(el.tag)] = txt
+            return row
+        for ch in children:
+            key = _strip_ns(ch.tag)
+            sub_children = list(ch)
+            val: Any = _flatten(ch) if sub_children else (ch.text or "").strip()
+            if key in row:
+                if not isinstance(row[key], list):
+                    row[key] = [row[key]]
+                row[key].append(val)
+            else:
+                row[key] = val
+        return row
+    items = [_flatten(ch) for ch in list(root)[:max_items]]
+    return items if items else [_flatten(root)]
+
+
+def read_json(path: str) -> Any:
+    """Read UTF-8/UTF-8-SIG JSON file cleanly."""
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        return json.load(f)
+
+
+def write_json(path: str, data: Any, indent: int = 2) -> str:
+    """Write UTF-8 JSON (ensure_ascii=False, creates parent dirs)."""
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=indent)
+    return path
+
+
+def search_files(
+    root: str = "/app",
+    contains: str | None = None,
+    exts: tuple[str, ...] | list[str] | None = None,
+    max_hits: int = 40,
+) -> list[dict[str, Any]]:
+    """Fast stdlib search across nested directories (txt/csv/json/xml/docx/pdf)."""
+    needle = (contains or "").strip().lower()
+    ext_set = {e.lower() if e.startswith(".") else "." + e.lower() for e in (exts or ())}
+    hits: list[dict[str, Any]] = []
+    skip_dirs = {".git", "__pycache__", "node_modules"}
+    for dp, dns, fns in os.walk(root):
+        dns[:] = [d for d in sorted(dns) if d not in skip_dirs and not d.startswith(".")]
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            p = os.path.join(dp, fn)
+            ext = os.path.splitext(fn)[1].lower()
+            if ext_set and ext not in ext_set:
+                continue
+            if not needle:
+                hits.append({"path": p, "match": ""})
+            else:
+                try:
+                    txt = ""
+                    if ext == ".docx":
+                        txt = "\n".join(read_docx(p))
+                    elif ext == ".pdf":
+                        txt = read_pdf(p, page_start=1, page_end=10, timeout=8)
+                    elif ext in (".txt", ".md", ".csv", ".tsv", ".json", ".xml", ".html", ".log", ".py", ".ini", ".yaml", ".yml"):
+                        if os.path.getsize(p) <= 2_000_000:
+                            with open(p, "r", encoding="utf-8-sig", errors="replace") as f:
+                                txt = f.read()
+                    if txt and needle in txt.lower():
+                        idx = txt.lower().find(needle)
+                        snip = txt[max(0, idx - 60): idx + 120].replace("\n", " ").strip()
+                        hits.append({"path": p, "match": snip})
+                except Exception:
+                    continue
+            if len(hits) >= max_hits:
+                return hits
+    return hits
+
+
 def write_csv(
     path: str,
     rows: list[dict[str, Any]] | list[list[Any]],
@@ -753,6 +842,15 @@ class HttpSession:
         self.cj = http.cookiejar.CookieJar()
         self.default_cookie = cookie
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+
+    @classmethod
+    def from_session_file(cls, path: str = "/app/.session") -> "HttpSession":
+        """Create a session pre-loaded with the cookie string from `/app/.session`."""
+        ck = ""
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                ck = f.read().strip()
+        return cls(cookie=ck or None)
 
     def _base_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         hdr: dict[str, str] = {}
