@@ -2002,8 +2002,8 @@ class VNPTBuilderAgent(BaseAgent):
             extra_parts: list[str] = []
             if has_gui_api:
                 extra_parts.append(
-                    "Schema `gui_desktop`: dùng khóa `\"type\"` (không `\"action\"`), `scroll` chỉ nhận `x,y,dy` (`dy!=0`, không `dx`), "
-                    "`key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi)."
+                    "Schema `gui_desktop`: gọi đơn lẻ dùng tham số cấp trên `\"action\"`, bên trong từng phần tử của mảng `\"actions\"` bắt buộc dùng `\"type\"` (không `\"action\"`); "
+                    "`scroll` chỉ nhận `x,y,dy` (`dy!=0`, không `dx`), `key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi)."
                 )
             if has_x11:
                 extra_parts.append(
@@ -2122,6 +2122,8 @@ class VNPTBuilderAgent(BaseAgent):
                     if "action" in d:
                         act_v = d.pop("action")
                         d.setdefault("type", act_v)
+                    if isinstance(d.get("type"), str):
+                        d["type"] = d["type"].strip().lower()
                     return d
 
                 norm_args = _norm_gui_item(g_args)
@@ -2132,7 +2134,8 @@ class VNPTBuilderAgent(BaseAgent):
                         norm_args = norm_acts[0]
                     else:
                         norm_args["actions"] = norm_acts
-                act_sig = json.dumps(norm_args, sort_keys=True, ensure_ascii=False)[:180]
+                act_raw = json.dumps(norm_args, sort_keys=True, ensure_ascii=False)
+                act_sig = hashlib.sha1(act_raw.encode("utf-8", "ignore")).hexdigest()[:16]
                 trans_key = (prev_sid, act_sig, cur_sid)
                 repeated_trans = trans_key in seen_gui_transitions
                 if is_action:
@@ -3071,7 +3074,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 img_changed_g = img_sig not in recent_gui_img_sigs
                                 nav_only_g = all(_is_gui_nav_action(a) for a in seq_g)
                                 last_gui_nav_only = bool(img_changed_g and nav_only_g)
-                                if img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig):
+                                if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1
                                     if gui_stuck_count >= 2:
