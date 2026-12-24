@@ -2142,7 +2142,9 @@ class VNPTBuilderAgent(BaseAgent):
                         try:
                             pa = json.loads(t.function.arguments or "{}")
                             if isinstance(pa, dict) and str(pa.get("path", "")).strip():
-                                read_jobs.append((t.id, pa))
+                                sig = f"read_file:{json.dumps(pa, sort_keys=True, ensure_ascii=False)}"
+                                if recent_sigs.count(sig) < 2:
+                                    read_jobs.append((t.id, pa))
                         except json.JSONDecodeError:
                             pass
                     if len(read_jobs) >= 2:
@@ -2422,7 +2424,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors = 0
                                     vcmd = str(args.get("verify_cmd") or "").strip()
                                     if vcmd:
-                                        blk_v, _ = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        blk_v, vmut_fp = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
                                         if blk_v:
                                             tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
                                         else:
@@ -2431,8 +2433,25 @@ class VNPTBuilderAgent(BaseAgent):
                                             vt = _cap_timeout(vcap, rem_v, default=vcap, hard_cap=vcap)
                                             vrc, vout, verr = await self._exec(environment, vcmd, timeout_sec=vt)
                                             vbody = (vout + (f"\n[STDERR]\n{verr}" if verr else "")).strip() or "(empty output)"
-                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{_error_hint(vbody)}"
-                                            if vrc != 0:
+                                            vsoft = _is_soft_html_or_api_error(vrc, vbody)
+                                            vcmd_l = vcmd.lower()
+                                            if any(kw in vcmd_l for kw in MUTATION_KEYWORDS) and vrc == 0 and not vsoft:
+                                                ws_index.record_mutation(step_idx, vcmd, vrc, vbody)
+                                                if vmut_fp:
+                                                    completed_mutation_fps.add(vmut_fp)
+                                                    uncertain_mutation_fps.discard(vmut_fp)
+                                            elif vmut_fp and vrc == 124:
+                                                uncertain_mutation_fps.add(vmut_fp)
+                                            elif vrc == 0 and not vmut_fp and HTTP_READ_RE.search(vcmd) and uncertain_mutation_fps:
+                                                uncertain_mutation_fps.clear()
+                                            if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
+                                                failed_pdf_paths.update(_extract_pdf_paths(vcmd))
+                                            ws_index.record_action(step_idx, f"verify rc={vrc}: {vcmd[:50]}")
+                                            extra_v = _error_hint(vbody)
+                                            if "filenotfounderror" in vbody.lower() or "no such file or directory" in vbody.lower():
+                                                extra_v += ws_index.suggest_similar_paths(vbody)
+                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{extra_v}"
+                                            if vrc != 0 or vsoft:
                                                 consecutive_errors += 1
                             except Exception as we:
                                 tool_text = f"Lỗi ghi tệp {p}: {we}"
@@ -2472,7 +2491,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors = 0
                                     vcmd = str(args.get("verify_cmd") or "").strip()
                                     if vcmd:
-                                        blk_v, _ = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        blk_v, vmut_fp = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
                                         if blk_v:
                                             tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
                                         else:
@@ -2481,8 +2500,25 @@ class VNPTBuilderAgent(BaseAgent):
                                             vt = _cap_timeout(vcap, rem_v, default=vcap, hard_cap=vcap)
                                             vrc, vout, verr = await self._exec(environment, vcmd, timeout_sec=vt)
                                             vbody = (vout + (f"\n[STDERR]\n{verr}" if verr else "")).strip() or "(empty output)"
-                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{_error_hint(vbody)}"
-                                            if vrc != 0:
+                                            vsoft = _is_soft_html_or_api_error(vrc, vbody)
+                                            vcmd_l = vcmd.lower()
+                                            if any(kw in vcmd_l for kw in MUTATION_KEYWORDS) and vrc == 0 and not vsoft:
+                                                ws_index.record_mutation(step_idx, vcmd, vrc, vbody)
+                                                if vmut_fp:
+                                                    completed_mutation_fps.add(vmut_fp)
+                                                    uncertain_mutation_fps.discard(vmut_fp)
+                                            elif vmut_fp and vrc == 124:
+                                                uncertain_mutation_fps.add(vmut_fp)
+                                            elif vrc == 0 and not vmut_fp and HTTP_READ_RE.search(vcmd) and uncertain_mutation_fps:
+                                                uncertain_mutation_fps.clear()
+                                            if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
+                                                failed_pdf_paths.update(_extract_pdf_paths(vcmd))
+                                            ws_index.record_action(step_idx, f"verify rc={vrc}: {vcmd[:50]}")
+                                            extra_v = _error_hint(vbody)
+                                            if "filenotfounderror" in vbody.lower() or "no such file or directory" in vbody.lower():
+                                                extra_v += ws_index.suggest_similar_paths(vbody)
+                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{extra_v}"
+                                            if vrc != 0 or vsoft:
                                                 consecutive_errors += 1
                             else:
                                 tool_text = f"Lỗi edit_file {p}: {info}"
