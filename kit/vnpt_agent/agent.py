@@ -46,6 +46,7 @@ from .helper import (
     ENV_PROBE_CMD,
     FINALIZE_RESERVE_SEC,
     GUI_FINALIZE_RESERVE_SEC,
+    GUI_PREFER_PRO,
     FINALIZE_STEP_AT,
     HTTP_READ_RE,
     JOB_DIR,
@@ -166,6 +167,152 @@ def _is_gui_nav_action(item: dict[str, Any]) -> bool:
         k_str = str(item.get("key") or raw_keys or "").strip().lower()
         tokens = [p.strip() for p in k_str.split("+") if p.strip()] if k_str else []
     return bool(tokens) and any(t in _NAV_KEYS for t in tokens)
+
+
+def _extract_key_tokens(item: dict[str, Any]) -> list[str]:
+    raw_keys = item.get("keys")
+    if isinstance(raw_keys, list) and raw_keys:
+        return [str(k).strip().lower() for k in raw_keys if str(k).strip()]
+    k_str = str(item.get("key") or raw_keys or "").strip().lower()
+    if not k_str:
+        return []
+    return [p.strip() for p in re.split(r"[\s+]+", k_str) if p.strip()]
+
+
+def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "screenshot").strip().lower()
+        if act in ("screenshot", "wait", "scroll", "move"):
+            continue
+        if act == "key":
+            toks = set(_extract_key_tokens(item))
+            if not toks:
+                continue
+            if toks <= {"ctrl", "control", "f", "tab", "shift", "esc", "escape", "up", "down", "left", "right", "page_up", "page_down", "pageup", "pagedown", "home", "end", "f5", "r"}:
+                continue
+        if act in ("click", "double_click", "triple_click", "type", "key", "drag"):
+            return True
+    return False
+
+
+def _gui_seq_has_reload(seq: list[dict[str, Any]]) -> bool:
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act != "key":
+            continue
+        toks = set(_extract_key_tokens(item))
+        if "f5" in toks or (("ctrl" in toks or "control" in toks) and "r" in toks):
+            return True
+    return False
+
+
+def _gui_seq_has_save(seq: list[dict[str, Any]]) -> bool:
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act != "key":
+            continue
+        toks = set(_extract_key_tokens(item))
+        if ("ctrl" in toks or "control" in toks) and "s" in toks:
+            return True
+    return False
+
+
+def _gui_type_needs_clear_hint(seq: list[dict[str, Any]], prev_had_clear_or_find: bool = False) -> bool:
+    """True when a GUI sequence types into a field without triple_click/ctrl+a/backspace/delete or ctrl+f find."""
+    has_clear = prev_had_clear_or_find
+    in_find = False
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act == "triple_click":
+            has_clear = True
+            in_find = False
+        elif act == "key":
+            toks = set(_extract_key_tokens(item))
+            if ("ctrl" in toks or "control" in toks) and "f" in toks:
+                in_find = True
+            elif (("ctrl" in toks or "control" in toks) and "a" in toks) or "backspace" in toks or "delete" in toks:
+                has_clear = True
+            elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
+                in_find = False
+        elif act == "type":
+            if in_find:
+                continue
+            if not has_clear:
+                return True
+            has_clear = False
+    return False
+
+
+def _gui_seq_ends_with_clear_or_find(seq: list[dict[str, Any]]) -> bool:
+    had_clear = False
+    in_find = False
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act == "triple_click":
+            had_clear = True
+            in_find = False
+        elif act == "key":
+            toks = set(_extract_key_tokens(item))
+            if ("ctrl" in toks or "control" in toks) and "f" in toks:
+                in_find = True
+            elif (("ctrl" in toks or "control" in toks) and "a" in toks) or "backspace" in toks or "delete" in toks:
+                had_clear = True
+            elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
+                in_find = False
+        elif act == "type":
+            had_clear = False
+    return had_clear or in_find
+
+
+def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
+    if fn_name in ("write_file", "edit_file"):
+        p = str(args.get("path", "") or "").replace("\\", "/").lower()
+        return p.endswith("/answer.json") or p == "answer.json"
+    if fn_name == "run_bash":
+        cmd = str(args.get("command", "") or "").lower()
+        if "answer.json" not in cmd:
+            return False
+        return any(tok in cmd for tok in (">", "write_text", "json.dump", ".write(", "tee ", "cp ", "mv ", "write_json"))
+    return False
+
+
+def _warn_suspicious_money_scale(payload_text: str, context_text: str) -> str:
+    """Warn if an answer.json money total looks truncated by 1000x (e.g. 26910 vs millions context)."""
+    if not payload_text or not context_text:
+        return ""
+    ctx = context_text.lower()
+    has_million_ctx = bool(
+        re.search(r"triệu|\b\d{1,3}(?:[.,]\d{3}){2,}\b|\b\d{7,}\b", ctx)
+    )
+    if not has_million_ctx:
+        return ""
+    try:
+        obj = json.loads(payload_text)
+    except Exception:
+        return ""
+    suspects: list[str] = []
+
+    def _walk(node: Any, prefix: str = "") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                kl = str(k).lower()
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    if any(tk in kl for tk in ("tong_tien", "tong_da_duyet", "tong_duyet", "total_amount", "so_tien_duyet")):
+                        if 0 < v < 100_000:
+                            suspects.append(f"{prefix}{k}={v}")
+                else:
+                    _walk(v, f"{prefix}{k}.")
+        elif isinstance(node, list):
+            for idx, item in enumerate(node[:20]):
+                _walk(item, f"{prefix}[{idx}].")
+
+    _walk(obj)
+    if not suspects:
+        return ""
+    return (
+        f"\nCẢNH BÁO ĐƠN VỊ TIỀN: Phát hiện {', '.join(suspects[:3])} có giá trị < 100,000 trong khi ngữ cảnh có số tiền triệu — "
+        "kiểm tra lại xem có bị thiếu `000` (đơn vị đồng) không!"
+    )
 
 
 def _gui_action_kind(seq: list[dict[str, Any]]) -> str:
@@ -2360,6 +2507,11 @@ class VNPTBuilderAgent(BaseAgent):
         )
         finalize_reserve_sec = GUI_FINALIZE_RESERVE_SEC if is_batch_gui_task else FINALIZE_RESERVE_SEC
         last_gui_simple_exec = False
+        gui_mutated_since_verify = False
+        gui_verify_blocked_once = False
+        last_type_step = -10
+        reload_warned_for_type = -10
+        prev_gui_had_clear_or_find = False
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         consec_single_scroll = 0
@@ -2570,7 +2722,8 @@ class VNPTBuilderAgent(BaseAgent):
                             ]
 
                 gui_nav_fast = bool(
-                    last_tool_name in ("gui_desktop", "x11_gui")
+                    not GUI_PREFER_PRO
+                    and last_tool_name in ("gui_desktop", "x11_gui")
                     and (last_gui_nav_only or last_gui_simple_exec)
                     and step_idx > 2
                     and (not is_batch_gui_task or plan_pinned)
@@ -3041,6 +3194,23 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "run_bash":
                         cmd_counter += 1
                         cmd = str(args.get("command", ""))
+                        if (
+                            (has_gui_api or has_x11)
+                            and gui_mutated_since_verify
+                            and not gui_verify_blocked_once
+                            and _is_answer_json_write_call(fn_name, args)
+                        ):
+                            gui_verify_blocked_once = True
+                            tool_text = (
+                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
+                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
+                                "rồi mới ghi `answer.json` (KHÔNG chép từ `pin_fact` cũ)."
+                            )
+                            ws_index.record_action(step_idx, "run_bash answer.json soft-blocked pending GUI verify")
+                            consecutive_errors = 0
+                            traj_obs.append({"content": tool_text})
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                            continue
                         blocked_msg, mut_fp = _check_bash_guards(
                             cmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps,
                         )
@@ -3179,7 +3349,21 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "write_file":
                         p = str(args.get("path", ""))
                         content = str(args.get("content", ""))
-                        if await self._is_protected_in_container(environment, p):
+                        if (
+                            (has_gui_api or has_x11)
+                            and gui_mutated_since_verify
+                            and not gui_verify_blocked_once
+                            and _is_answer_json_write_call(fn_name, args)
+                        ):
+                            gui_verify_blocked_once = True
+                            tool_text = (
+                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
+                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
+                                "rồi mới ghi `answer.json` (KHÔNG chép từ `pin_fact` cũ)."
+                            )
+                            ws_index.record_action(step_idx, "write_file answer.json soft-blocked pending GUI verify")
+                            consecutive_errors = 0
+                        elif await self._is_protected_in_container(environment, p):
                             tool_text = f"CHẶN GHI TỆP GỐC (g.gate): `{p}` nằm trong thư mục dữ liệu gốc được bảo vệ."
                             consecutive_errors += 1
                             noise_this = True
@@ -3192,6 +3376,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if p.lower().endswith("answer.json"):
                                     progress_epoch += 1
                                     last_progress_step = step_idx
+                                    gui_verify_blocked_once = False
                                 _bname = os.path.basename(p)
                                 recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = _check_py_syntax(p, content)
@@ -3200,6 +3385,8 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors += 1
                                 else:
                                     tool_text = f"WROTE {p} {nbytes}B"
+                                    if p.lower().endswith("answer.json"):
+                                        tool_text += _warn_suspicious_money_scale(content, instruction + " " + " ".join(pinned_facts))
                                     consecutive_errors = 0
                                     vcmd = str(args.get("verify_cmd") or "").strip()
                                     if vcmd:
@@ -3369,6 +3556,21 @@ class VNPTBuilderAgent(BaseAgent):
                                 args = {**args, "actions": raw_actions_g[:12]}
                                 raw_actions_g = args["actions"]
                             seq_g = [a for a in raw_actions_g if isinstance(a, dict)] if isinstance(raw_actions_g, list) and raw_actions_g else [args]
+                            if (
+                                _gui_seq_has_reload(seq_g)
+                                and step_idx - last_type_step <= 3
+                                and reload_warned_for_type != last_type_step
+                            ):
+                                reload_warned_for_type = last_type_step
+                                tool_text = (
+                                    "Vừa nhập form — bấm `ctrl+r`/`f5` sẽ mất nội dung chưa lưu. "
+                                    "Xác nhận gửi/lưu trước, hoặc gọi lại nếu thực sự muốn tải lại."
+                                )
+                                ws_index.record_action(step_idx, "gui_desktop reload soft-blocked after type")
+                                consecutive_errors = 0
+                                traj_obs.append({"content": tool_text})
+                                messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                                continue
                             is_action_g = bool(raw_actions_g) or str(args.get("type") or args.get("action") or "screenshot").strip().lower() != "screenshot"
                             is_single_scroll_g = (
                                 not raw_actions_g and str(args.get("type") or args.get("action") or "") == "scroll"
@@ -3532,6 +3734,18 @@ class VNPTBuilderAgent(BaseAgent):
                                 if is_noop_g:
                                     tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
                                 cur_sid_g = screen_id_map.get(img_sig, "")
+                                if _is_gui_mutating_seq(seq_g):
+                                    gui_mutated_since_verify = True
+                                    gui_verify_blocked_once = False
+                                elif (not is_action_g or _gui_seq_has_reload(seq_g)) and gui_mutated_since_verify:
+                                    gui_mutated_since_verify = False
+                                if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g):
+                                    last_type_step = step_idx
+                                if _gui_type_needs_clear_hint(seq_g, prev_gui_had_clear_or_find):
+                                    tool_text += "\n(Lưu ý: Nếu ô này có sẵn giá trị cũ, kiểm tra ảnh xem có bị gõ nối không (vd `CU_MOI`) — nếu có hãy `triple_click` hoặc `ctrl+a` rồi gõ lại.)"
+                                prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_g)
+                                if _gui_seq_has_save(seq_g) and (cur_sid_g in pdf_screen_sids or not policy_pinned):
+                                    tool_text += "\n(Nhắc PDF: PDF đã hiển thị trên trình duyệt thì đọc trực tiếp trên màn hình, KHÔNG tải/lưu file. Nếu đang mở nhầm hộp thoại Save File, nhấn `Escape` ngay.)"
                                 if (
                                     policy_pinned
                                     and cur_sid_g in pdf_screen_sids
@@ -3542,7 +3756,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     tool_text += "\n(Nhắc: quy chế PDF đã ghim ở `key='policy'` — quay lại danh sách và xử lý mục `[ ]` tiếp theo trong `key='plan'`.)"
                                 _save_gui_trace(
                                     gui_trace_dir,
-                                    step=step_idx,
+                                    step=traj.next_step_id(),
                                     surface="gui_desktop",
                                     actions=seq_g,
                                     change_kind=change_kind_g,
@@ -3581,6 +3795,8 @@ class VNPTBuilderAgent(BaseAgent):
                                     if micro_diff_streak >= 2:
                                         gui_stuck_count += 1
                                         escalate_next = True
+                                        if change_kind_g == "none":
+                                            tool_text += "\n(Gợi ý khi màn hình đứng yên 2 lần: kiểm tra lại dấu cộng đỏ so với nút thật, nhấn `Escape` nếu vướng hộp thoại Save File/modal, hoặc dùng thanh địa chỉ URL / ô lọc của trang.)"
                                         hint_g = match_runtime_skill_hint(
                                             is_gui=True,
                                             diff_pct=diff_pct_g,
@@ -3689,6 +3905,21 @@ class VNPTBuilderAgent(BaseAgent):
                             args = {**args, "actions": raw_actions_x[:12]}
                             raw_actions_x = args["actions"]
                         seq_x = [a for a in raw_actions_x if isinstance(a, dict)] if isinstance(raw_actions_x, list) and raw_actions_x else [args]
+                        if (
+                            _gui_seq_has_reload(seq_x)
+                            and step_idx - last_type_step <= 3
+                            and reload_warned_for_type != last_type_step
+                        ):
+                            reload_warned_for_type = last_type_step
+                            tool_text = (
+                                "Vừa nhập form — bấm `ctrl+r`/`f5` sẽ mất nội dung chưa lưu. "
+                                "Xác nhận gửi/lưu trước, hoặc gọi lại nếu thực sự muốn tải lại."
+                            )
+                            ws_index.record_action(step_idx, "x11_gui reload soft-blocked after type")
+                            consecutive_errors = 0
+                            traj_obs.append({"content": tool_text})
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                            continue
                         need_shot_x = bool(args.get("take_screenshot", True)) or any(
                             str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_x
                         )
@@ -3824,9 +4055,21 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x}{diff_note_x})]"
                             if is_noop_x:
                                 tool_text += " — KHÔNG lặp lại thao tác/tọa độ/phím này."
+                            if _is_gui_mutating_seq(seq_x):
+                                gui_mutated_since_verify = True
+                                gui_verify_blocked_once = False
+                            elif (not is_action or _gui_seq_has_reload(seq_x)) and gui_mutated_since_verify:
+                                gui_mutated_since_verify = False
+                            if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x):
+                                last_type_step = step_idx
+                            if _gui_type_needs_clear_hint(seq_x, prev_gui_had_clear_or_find):
+                                tool_text += "\n(Lưu ý: Nếu ô này có sẵn giá trị cũ, kiểm tra ảnh xem có bị gõ nối không (vd `CU_MOI`) — nếu có hãy `triple_click` hoặc `ctrl+a` rồi gõ lại.)"
+                            prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_x)
+                            if _gui_seq_has_save(seq_x) and not policy_pinned:
+                                tool_text += "\n(Nhắc PDF: PDF đã hiển thị trên trình duyệt thì đọc trực tiếp trên màn hình, KHÔNG tải/lưu file. Nếu đang mở nhầm hộp thoại Save File, nhấn `Escape` ngay.)"
                             _save_gui_trace(
                                 gui_trace_dir,
-                                step=step_idx,
+                                step=traj.next_step_id(),
                                 surface="x11_gui",
                                 actions=seq_x,
                                 change_kind=change_kind_x,

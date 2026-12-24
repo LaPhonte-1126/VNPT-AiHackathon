@@ -9,16 +9,15 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Lưới 100px viền ngoài (nhãn vàng) + chữ thập ĐỎ tại click gần nhất. "
-        "Pha 1: đọc quy chế 1 lần → ghim `policy`; chốt `plan` ghi `CẦN LÀM: [ ] ...` & `BỎ QUA: ...`. "
-        "Pha 2: làm `[ ]->[x]`, ghi dần `answer.json` sau mỗi mục, xong hết gọi `finish`. "
-        "Click trượt (`diff<2%`): `Ctrl+F → mã → Esc → Enter`; `scroll` `dy in [-10,10]!=0`, `key` dùng `keys=[...]`, cấm `Ctrl+Plus`/`-`."
+        "[SKILL gui_api] Lưới 100px + chữ thập ĐỎ. PDF trên trình duyệt: đọc trực tiếp, KHÔNG Save File (lỡ mở: Esc). "
+        "Trước Duyệt/Từ chối: kiểm đúng mã+phòng ban, mở trang chi tiết nếu cần; luôn triple_click/ctrl+a trước khi type đè. "
+        "Chậm chuyển tab: gõ URL/ô lọc/Ctrl+F. Mã lý do giữ in hoa không dấu (vd KHONG). "
+        "Trước answer.json: chụp lại danh sách thật trên app, giữ đủ 000 đồng."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Lưới 100px (nhãn vàng gọn) + chữ thập ĐỎ tại click gần nhất. "
-        "Pha 1: đọc yêu cầu → ghim `policy` & `plan` (`CẦN LÀM: [ ] ...` / `BỎ QUA: ...`). "
-        "Pha 2: làm dứt điểm `[ ]->[x]`, ghi tăng dần `answer.json` sau mỗi mục, xong gọi `finish`. "
-        "Gom `actions=[{'action':...}]` kèm `wait`; ưu tiên `Ctrl+F`/`Tab`/`Enter`/`Page_Down`. Cấm `pkill Xvfb` hoặc xóa `/tmp/.X*-lock`."
+        "[SKILL x11_gui] Lưới 100px + chữ thập ĐỎ. PDF trên màn hình: đọc trực tiếp, KHÔNG Save File (Esc nếu mở nhầm). "
+        "Trước khi sửa/duyệt: kiểm đúng mã+phòng ban; luôn triple_click/ctrl+a trước khi type đè; gom actions=[{'action':...}]. "
+        "Mã lý do giữ in hoa không dấu (vd KHONG). Trước answer.json: chụp/đọc lại trạng thái thật, giữ đủ 000 đồng. Cấm pkill Xvfb/xóa .X*-lock."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "

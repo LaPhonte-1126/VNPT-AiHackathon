@@ -29,6 +29,9 @@ class TrajectoryWriter:
         }
         self._step_id = 0
 
+    def next_step_id(self) -> int:
+        return self._step_id + 1
+
     def add_step(
         self,
         *,
