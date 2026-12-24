@@ -885,18 +885,25 @@ def can_spawn_job(
 
 
 def format_job_notifications(events: list[dict[str, Any]]) -> str:
-    """Format newly finished background jobs for transient prompt injection."""
+    """Format newly finished background jobs for transient prompt injection (preserving newlines on error)."""
     if not events:
         return ""
     lines = ["[KẾT QUẢ TÁC VỤ NỀN VỪA HOÀN TẤT]"]
     for ev in events[:4]:
         jid = ev.get("id", "?")
         label = ev.get("label") or ""
-        rc = ev.get("rc", "?")
+        rc = str(ev.get("rc", "?"))
         dur = ev.get("duration_s", 0.0)
-        tail = (ev.get("tail") or "").strip().replace("\n", " | ")[:260]
+        out_path = ev.get("out_path") or ""
+        raw_tail = (ev.get("tail") or "").strip()
         lbl = f" ({label})" if label else ""
-        lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s: {tail or '(không có output)'}")
+        if rc != "0":
+            snippet = raw_tail[-1000:] if raw_tail else "(không có output)"
+            log_note = f" | log={out_path}" if out_path else ""
+            lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s{log_note}\n{snippet}")
+        else:
+            snippet = raw_tail.replace("\n", " | ")[:260]
+            lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s: {snippet or '(không có output)'}")
     return "\n".join(lines)
 
 

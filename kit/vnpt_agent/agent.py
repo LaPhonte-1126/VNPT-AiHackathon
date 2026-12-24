@@ -503,6 +503,34 @@ def _cap_timeout(requested: Any, remaining_sec: float, *, default: int = 45, har
     return max(5, min(req, int(max(5.0, remaining_sec))))
 
 
+_MOD_HINT_MAP: dict[str, str] = {
+    "openpyxl": "dùng `vnpt_kit.read_xlsx_sheets` / `update_xlsx_cells` / `write_xlsx` (thuần stdlib)",
+    "pypdf": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pypdf2": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "fitz": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pdfminer": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pil": "dùng `view_image` trực tiếp trên tệp ảnh (hoặc `convert` CLI nếu cần đổi cỡ)",
+    "pytesseract": "container không có OCR python; dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)",
+    "requests": "dùng `vnpt_kit.HttpSession` (hoặc `urllib.request` / `curl`)",
+    "pandas": "dùng `vnpt_kit.read_table` + `csv`/`json` stdlib",
+}
+_MOD_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
+
+
+def _error_hint(combined: str) -> str:
+    """Return a concise 1-line recovery hint for known missing-package/tool failures."""
+    m = _MOD_NOT_FOUND_RE.search(combined or "")
+    if m:
+        mod = m.group(1).split(".")[0].strip()
+        tip = _MOD_HINT_MAP.get(mod.lower())
+        if tip:
+            return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
+    cl = (combined or "").lower()
+    if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
+        return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
+    return ""
+
+
 def _timeout_hint(cmd: str, rc: int) -> str:
     if rc != 124:
         return ""
@@ -701,9 +729,8 @@ class WorkspaceIndex:
 
     def render(self) -> str:
         header = "[CHỈ MỤC HIỆN TẠI — tự động cập nhật]"
+        env_line = f"- Môi trường: {self.env_hint}" if self.env_hint else ""
         sections: list[tuple[str, list[str], str]] = []
-        if self.env_hint:
-            sections.append(("- Môi trường: ", [self.env_hint], ", "))
         if self.files:
             sections.append((
                 "- Tệp đã tạo/sửa: ",
@@ -726,11 +753,13 @@ class WorkspaceIndex:
             ))
         if self.gui_clicks:
             sections.append(("- Click GUI gần nhất: ", list(self.gui_clicks[-3:]), "; "))
-        if not sections:
+        if not env_line and not sections:
             return ""
 
         def render_lines() -> list[str]:
             lines = [header]
+            if env_line:
+                lines.append(env_line)
             for prefix, items, sep in sections:
                 if items:
                     lines.append(prefix + sep.join(items))
@@ -747,10 +776,8 @@ class WorkspaceIndex:
                 continue
             non_empty = [s for s in sections if s[1]]
             if not non_empty:
-                return ""
+                return text
             non_empty[0][1].clear()
-            if not any(s[1] for s in sections):
-                return ""
 
 
 def _select_route_v3(
@@ -842,8 +869,13 @@ def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, An
     req = REQUIRED_TOOL_ARGS_V4.get(fn_name)
     if req and not str(args.get(req, "")).strip():
         return True
-    if fn_name == "edit_file" and not str(args.get("target", "")):
-        return True
+    if fn_name == "edit_file":
+        raw_edits = args.get("edits")
+        has_edits = isinstance(raw_edits, list) and len(raw_edits) > 0 and all(
+            isinstance(e, dict) and str(e.get("target", "")) for e in raw_edits
+        )
+        if not has_edits and not str(args.get("target", "")):
+            return True
     if fn_name == "run_parallel":
         cmds = args.get("commands")
         if not isinstance(cmds, list) or not cmds:
@@ -933,6 +965,8 @@ class VNPTBuilderAgent(BaseAgent):
                 cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click 1")
             elif action == "double_click":
                 cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click --repeat 2 1")
+            elif action == "move":
+                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))}")
             elif action == "type":
                 cmds.append(f"xdotool type --delay 20 -- {shlex.quote(str(item.get('text', '')))}")
             elif action == "key":
@@ -969,51 +1003,65 @@ class VNPTBuilderAgent(BaseAgent):
         return _truncate(out.strip(), 1500), data_url
 
 
-    async def _edit_file(self, env: BaseEnvironment, path: str, target: str, replacement: str) -> tuple[bool, str]:
-        """Apply exact unique search-and-replace inside container safely via uploaded JSON payload."""
+    async def _edit_file(
+        self,
+        env: BaseEnvironment,
+        path: str,
+        target: str = "",
+        replacement: str = "",
+        *,
+        edits: list[dict[str, Any]] | None = None,
+    ) -> tuple[bool, str]:
+        """Apply one or more exact unique search-and-replace hunks atomically inside container."""
+        hunks: list[dict[str, str]] = []
+        if isinstance(edits, list) and edits:
+            for item in edits:
+                if isinstance(item, dict) and str(item.get("target", "")):
+                    hunks.append({"target": str(item.get("target", "")), "replacement": str(item.get("replacement", ""))})
+        elif target:
+            hunks.append({"target": target, "replacement": replacement})
+        if not hunks:
+            return False, "ERR:Không có đoạn sửa hợp lệ (`target` hoặc `edits`)."
         payload_path = "/tmp/.vnpt_edit_payload.json"
-        payload = json.dumps({"path": path, "target": target, "replacement": replacement}, ensure_ascii=False)
+        payload = json.dumps({"path": path, "edits": hunks}, ensure_ascii=False)
         await self._upload_text(env, payload_path, payload)
         py = (
             "import json, os, sys\n"
             f"d = json.load(open({payload_path!r}, encoding='utf-8'))\n"
-            "p, tgt, rep = d['path'], d['target'], d['replacement']\n"
+            "p, hunks = d['path'], d['edits']\n"
             "if not os.path.isfile(p):\n"
             "  print(f'ERR:Không tìm thấy tệp {p}'); sys.exit(1)\n"
             "with open(p, 'r', encoding='utf-8', errors='replace', newline='') as f:\n"
-            "  txt = f.read()\n"
-            "cnt = txt.count(tgt)\n"
-            "new_txt = None\n"
-            "if cnt == 0:\n"
-            "  crlf = txt.count('\\r\\n')\n"
-            "  lf_only = txt.count('\\n') - crlf\n"
-            "  eol = '\\r\\n' if crlf > 0 and crlf >= lf_only else '\\n'\n"
-            "  ntxt = txt.replace('\\r\\n', '\\n')\n"
-            "  ntgt = tgt.replace('\\r\\n', '\\n')\n"
-            "  ncnt = ntxt.count(ntgt)\n"
-            "  if ncnt > 0:\n"
-            "    cnt = ncnt\n"
+            "  orig = f.read()\n"
+            "txt = orig\n"
+            "crlf = orig.count('\\r\\n')\n"
+            "lf_only = orig.count('\\n') - crlf\n"
+            "eol = '\\r\\n' if crlf > 0 and crlf >= lf_only else '\\n'\n"
+            "for idx, h in enumerate(hunks, 1):\n"
+            "  tgt, rep = h['target'], h['replacement']\n"
+            "  cnt = txt.count(tgt)\n"
+            "  if cnt == 1:\n"
+            "    rep_use = rep.replace('\\r\\n', '\\n')\n"
+            "    if eol == '\\r\\n': rep_use = rep_use.replace('\\n', '\\r\\n')\n"
+            "    txt = txt.replace(tgt, rep_use, 1)\n"
+            "    continue\n"
+            "  if cnt == 0:\n"
+            "    ntxt = txt.replace('\\r\\n', '\\n')\n"
+            "    ntgt = tgt.replace('\\r\\n', '\\n')\n"
+            "    ncnt = ntxt.count(ntgt)\n"
             "    if ncnt == 1:\n"
             "      nrep = rep.replace('\\r\\n', '\\n')\n"
-            "      new_txt = ntxt.replace(ntgt, nrep, 1)\n"
-            "      if eol == '\\r\\n':\n"
-            "        new_txt = new_txt.replace('\\n', '\\r\\n')\n"
-            "if cnt == 1 and new_txt is None:\n"
-            "  crlf = txt.count('\\r\\n')\n"
-            "  lf_only = txt.count('\\n') - crlf\n"
-            "  eol = '\\r\\n' if crlf > 0 and crlf >= lf_only else '\\n'\n"
-            "  rep_use = rep.replace('\\r\\n', '\\n')\n"
-            "  if eol == '\\r\\n':\n"
-            "    rep_use = rep_use.replace('\\n', '\\r\\n')\n"
-            "  new_txt = txt.replace(tgt, rep_use, 1)\n"
-            "if cnt == 0:\n"
-            "  print('ERR:Không tìm thấy đoạn target chính xác (kiểm tra thụt lề/xuống dòng).'); sys.exit(1)\n"
-            "if cnt > 1:\n"
-            "  print(f'ERR:Đoạn target xuất hiện {cnt} lần, hãy gửi kèm thêm dòng xung quanh để khớp đúng 1 lần.'); sys.exit(1)\n"
+            "      txt = ntxt.replace(ntgt, nrep, 1)\n"
+            "      if eol == '\\r\\n': txt = txt.replace('\\n', '\\r\\n')\n"
+            "      continue\n"
+            "    cnt = ncnt\n"
+            "  if cnt == 0:\n"
+            "    print(f'ERR:Hunk #{idx} không tìm thấy đoạn target chính xác (kiểm tra thụt lề/xuống dòng).'); sys.exit(1)\n"
+            "  print(f'ERR:Hunk #{idx} xuất hiện {cnt} lần, hãy gửi kèm thêm dòng xung quanh để khớp đúng 1 lần.'); sys.exit(1)\n"
             "tmp = p + '.vnpt_tmp'\n"
             "try:\n"
             "  with open(tmp, 'w', encoding='utf-8', newline='') as f:\n"
-            "    f.write(new_txt)\n"
+            "    f.write(txt)\n"
             "  os.replace(tmp, p)\n"
             "except Exception:\n"
             "  try:\n"
@@ -1021,7 +1069,7 @@ class VNPTBuilderAgent(BaseAgent):
             "  except OSError:\n"
             "    pass\n"
             "  raise\n"
-            "print(f'OK:{p} ({len(txt)} -> {len(new_txt)} chars)')\n"
+            "print(f'OK:{p} ({len(hunks)} hunk, {len(orig)} -> {len(txt)} chars)')\n"
         )
         rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=20)
         if rc != 0:
@@ -1032,10 +1080,10 @@ class VNPTBuilderAgent(BaseAgent):
     def _gui_desktop_payload(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         action = str(item.get("action") or item.get("type") or "screenshot")
         payload: dict[str, Any] = {"type": action}
-        if action in ("click", "double_click"):
+        if action in ("click", "double_click", "move"):
             payload["x"] = int(item.get("x", 0))
             payload["y"] = int(item.get("y", 0))
-            if item.get("button"):
+            if action != "move" and item.get("button"):
                 payload["button"] = item["button"]
         elif action == "drag":
             payload.update({
@@ -1632,8 +1680,8 @@ class VNPTBuilderAgent(BaseAgent):
         for j in running:
             jid, pid, rcp, outp = j["id"], j["pid"], shlex.quote(j["rc_path"]), shlex.quote(j["out_path"])
             checks.append(
-                f"if [ -f {rcp} ]; then echo 'DONE|{jid}|'$(cat {rcp}); tail -n {tail_lines} {outp} 2>/dev/null | tr '\\n' ' '; echo; "
-                f"elif ! kill -0 {shlex.quote(pid)} 2>/dev/null; then echo 'DONE|{jid}|-1'; tail -n {tail_lines} {outp} 2>/dev/null | tr '\\n' ' '; echo; "
+                f"if [ -f {rcp} ]; then echo 'DONE|{jid}|'$(cat {rcp}); tail -n {tail_lines} {outp} 2>/dev/null; echo '___VNPT_JOB_END___'; "
+                f"elif ! kill -0 {shlex.quote(pid)} 2>/dev/null; then echo 'DONE|{jid}|-1'; tail -n {tail_lines} {outp} 2>/dev/null; echo '___VNPT_JOB_END___'; "
                 f"else echo 'RUN|{jid}'; fi"
             )
         rc, out, _ = await self._exec(env, "\n".join(checks), timeout_sec=10)
@@ -1651,11 +1699,16 @@ class VNPTBuilderAgent(BaseAgent):
                     j["status"] = "done"
                     j["rc"] = parts[2].strip()
                     j["duration_s"] = time.monotonic() - j["started_at"]
-                    tail = lines[i + 1] if (i + 1 < len(lines) and not lines[i + 1].startswith(("DONE|", "RUN|"))) else ""
-                    if tail:
+                    tail_buf: list[str] = []
+                    i += 1
+                    while i < len(lines) and lines[i] != "___VNPT_JOB_END___" and not lines[i].startswith(("DONE|", "RUN|")):
+                        tail_buf.append(lines[i])
                         i += 1
-                    j["tail"] = tail
+                    j["tail"] = "\n".join(tail_buf)
                     finished.append(j)
+                    if i < len(lines) and lines[i] == "___VNPT_JOB_END___":
+                        i += 1
+                    continue
             i += 1
         return finished
 
@@ -2185,6 +2238,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if is_fnf:
                                     tool_text += ws_index.file_hint()
                             tool_text += _timeout_hint(cmd_l, rc)
+                            tool_text += _error_hint(combined)
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
                                 ws_index.record_mutation(step_idx, cmd, rc, combined)
                                 if mut_fp:
@@ -2243,6 +2297,20 @@ class VNPTBuilderAgent(BaseAgent):
                                 else:
                                     tool_text = f"WROTE {p} {nbytes}B"
                                     consecutive_errors = 0
+                                    vcmd = str(args.get("verify_cmd") or "").strip()
+                                    if vcmd:
+                                        blk_v, _ = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        if blk_v:
+                                            tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
+                                        else:
+                                            rem_v = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                                            vcap = 10 if finalize_mode else 20
+                                            vt = _cap_timeout(vcap, rem_v, default=vcap, hard_cap=vcap)
+                                            vrc, vout, verr = await self._exec(environment, vcmd, timeout_sec=vt)
+                                            vbody = (vout + (f"\n[STDERR]\n{verr}" if verr else "")).strip() or "(empty output)"
+                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{_error_hint(vbody)}"
+                                            if vrc != 0:
+                                                consecutive_errors += 1
                             except Exception as we:
                                 tool_text = f"Lỗi ghi tệp {p}: {we}"
                                 consecutive_errors += 1
@@ -2254,7 +2322,13 @@ class VNPTBuilderAgent(BaseAgent):
                             consecutive_errors += 1
                             noise_this = True
                         else:
-                            ok, info = await self._edit_file(environment, p, str(args.get("target", "")), str(args.get("replacement", "")))
+                            ok, info = await self._edit_file(
+                                environment,
+                                p,
+                                str(args.get("target", "")),
+                                str(args.get("replacement", "")),
+                                edits=args.get("edits") if isinstance(args.get("edits"), list) else None,
+                            )
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
                                 syn_err = None
@@ -2272,6 +2346,20 @@ class VNPTBuilderAgent(BaseAgent):
                                 else:
                                     tool_text = f"EDITED {info}"
                                     consecutive_errors = 0
+                                    vcmd = str(args.get("verify_cmd") or "").strip()
+                                    if vcmd:
+                                        blk_v, _ = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        if blk_v:
+                                            tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
+                                        else:
+                                            rem_v = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                                            vcap = 10 if finalize_mode else 20
+                                            vt = _cap_timeout(vcap, rem_v, default=vcap, hard_cap=vcap)
+                                            vrc, vout, verr = await self._exec(environment, vcmd, timeout_sec=vt)
+                                            vbody = (vout + (f"\n[STDERR]\n{verr}" if verr else "")).strip() or "(empty output)"
+                                            tool_text += f"\nVERIFY exit_code={vrc}\n{_truncate(vbody, 1500)}{_error_hint(vbody)}"
+                                            if vrc != 0:
+                                                consecutive_errors += 1
                             else:
                                 tool_text = f"Lỗi edit_file {p}: {info}"
                                 consecutive_errors += 1

@@ -49,12 +49,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Ghi nội dung UTF-8 vào tệp trong container bằng upload_file (không giới hạn độ dài, tránh lỗi escape bash).",
+            "description": "Ghi nội dung UTF-8 vào tệp trong container bằng upload_file (không giới hạn độ dài, tránh lỗi escape bash). Có thể kèm `verify_cmd` để chạy kiểm tra ngay sau khi ghi trong cùng 1 lượt.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
+                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ngắn (tối đa 20s) chạy ngay sau khi ghi nếu không lỗi cú pháp."},
                 },
                 "required": ["path", "content"],
             },
@@ -65,17 +66,31 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "edit_file",
             "description": (
-                "Sửa một đoạn ngắn trong tệp có sẵn bằng tìm-và-thay chính xác (khớp đúng 1 lần). "
-                "Dùng công cụ này thay cho `write_file` khi chỉ cần chỉnh công thức, lọc dòng hoặc sửa lỗi trong script dài."
+                "Sửa một hoặc nhiều đoạn ngắn trong tệp có sẵn bằng tìm-và-thay chính xác (mỗi đoạn khớp đúng 1 lần). "
+                "Truyền `(target, replacement)` hoặc mảng `edits=[{'target':..., 'replacement':...}]` để sửa nhiều chỗ trong 1 lượt. "
+                "Có thể kèm `verify_cmd` để kiểm tra ngay sau khi sửa."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Đường dẫn tệp cần sửa trong container."},
-                    "target": {"type": "string", "description": "Đoạn văn bản gốc cần thay (khớp chính xác, xuất hiện đúng 1 lần)."},
-                    "replacement": {"type": "string", "description": "Đoạn văn bản mới thay thế."},
+                    "target": {"type": "string", "description": "Đoạn văn bản gốc cần thay (khi sửa 1 chỗ)."},
+                    "replacement": {"type": "string", "description": "Đoạn văn bản mới thay thế (khi sửa 1 chỗ)."},
+                    "edits": {
+                        "type": "array",
+                        "description": "Danh sách cặp sửa tuần tự để áp dụng cùng lúc (atomically).",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target": {"type": "string"},
+                                "replacement": {"type": "string"},
+                            },
+                            "required": ["target", "replacement"],
+                        },
+                    },
+                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ngắn (tối đa 20s) chạy ngay sau khi sửa nếu không lỗi cú pháp."},
                 },
-                "required": ["path", "target", "replacement"],
+                "required": ["path"],
             },
         },
     },
@@ -104,7 +119,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "drag", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "move", "drag", "type", "key", "scroll", "wait"],
                     },
                     "actions": {
                         "type": "array",
@@ -137,7 +152,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "move", "type", "key", "scroll", "wait"],
                     },
                     "actions": {
                         "type": "array",
