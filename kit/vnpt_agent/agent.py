@@ -10,6 +10,7 @@ Consolidated single unversioned module containing:
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import hashlib
 import json
@@ -55,10 +56,10 @@ from .trajectory import TrajectoryWriter
 
 # --- Core layer (compaction, routing, guards) ---
 MAX_TOOL_OUT_CHARS = 8000
-MAX_STEPS = 64
+MAX_STEPS = 75
 TASK_SOFT_BUDGET_SEC = 540
 MAX_HISTORY_CHARS = 20000
-STEP_WARN_AT = MAX_STEPS - 10
+STEP_WARN_AT = 55
 RATE_LIMIT_BACKOFF_SEC = (3.0, 6.0, 12.0, 20.0, 30.0)
 POLICY_KEYWORDS = ("quy_che", "quy_uoc", "huong_dan", "phu_luc", "dieu_chinh", "yeu_cau", "mau_nhap", ".pdf")
 MUTATION_KEYWORDS = (
@@ -427,7 +428,67 @@ LOGIN_WALL_RE = re.compile(
     re.IGNORECASE,
 )
 FINALIZE_RESERVE_SEC = 480
-FINALIZE_STEP_AT = 58
+FINALIZE_STEP_AT = 64
+
+ENV_PROBE_CMD = (
+    "ls -la /app && ls -la /app/files 2>/dev/null || true; "
+    "echo '___VNPT_ENV___'; "
+    "python3 - <<'EOF'\n"
+    "import importlib.util, os, shutil\n"
+    "cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if shutil.which(c)]\n"
+    "no_cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if not shutil.which(c)]\n"
+    "pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz') if importlib.util.find_spec(p)]\n"
+    "no_pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz') if not importlib.util.find_spec(p)]\n"
+    "surf = []\n"
+    "if os.path.exists('/app/.session'): surf.append('session=/app/.session')\n"
+    "if os.path.exists('/app/.gui_token'): surf.append('gui_api=/app/.gui_token')\n"
+    "if os.environ.get('DISPLAY'): surf.append('x11=' + os.environ['DISPLAY'])\n"
+    "print('CLI_OK=' + ','.join(cmds or ['none']))\n"
+    "print('CLI_NO=' + ','.join(no_cmds or ['none']))\n"
+    "print('PKG_OK=' + ','.join(pkgs or ['none']))\n"
+    "print('PKG_NO=' + ','.join(no_pkgs or ['none']))\n"
+    "print('SURF=' + ','.join(surf or ['cli_only']))\n"
+    "EOF"
+)
+
+
+def _format_env_probe(raw: str) -> tuple[str, str, str]:
+    """Split ls output and probe block -> (ls_part, intro_block, compact_hint)."""
+    if "___VNPT_ENV___" not in raw:
+        return raw.strip(), "", ""
+    ls_part, probe_part = raw.split("___VNPT_ENV___", 1)
+    kv: dict[str, str] = {}
+    for line in probe_part.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    cli_ok = kv.get("CLI_OK", "?")
+    cli_no = kv.get("CLI_NO", "none")
+    pkg_ok = kv.get("PKG_OK", "?")
+    pkg_no = kv.get("PKG_NO", "none")
+    surf = kv.get("SURF", "?")
+    intro = (
+        f"Môi trường có sẵn: công cụ=[{cli_ok}] | gói Python=[{pkg_ok}] | bề mặt=[{surf}].\n"
+        f"KHÔNG có (đừng gọi thử): công cụ=[{cli_no}] | gói Python=[{pkg_no}]."
+    )
+    hint = f"bề mặt=[{surf}], thiếu=[{cli_no}; {pkg_no}]"
+    return ls_part.strip(), intro, hint
+
+
+def _check_py_syntax(path: str, content: str) -> str | None:
+    """Validate Python source on the host via ast.parse; return concise warning or None."""
+    if not path.lower().endswith(".py"):
+        return None
+    try:
+        ast.parse(content, filename=path)
+        return None
+    except SyntaxError as exc:
+        line_txt = (exc.text or "").strip()[:120]
+        return (
+            f"CẢNH BÁO CÚ PHÁP PYTHON dòng {exc.lineno}, cột {exc.offset}: {exc.msg}"
+            + (f" (`{line_txt}`)" if line_txt else "")
+            + ". Hãy sửa ngay bằng `edit_file`/`write_file` trước khi chạy."
+        )
 
 
 def _safe_int(value: Any, default: int) -> int:
@@ -570,6 +631,7 @@ class WorkspaceIndex:
     pin_keys: list[str] = field(default_factory=list)
     mutations: list[str] = field(default_factory=list)
     gui_clicks: list[str] = field(default_factory=list)
+    env_hint: str = ""
 
     def record_file(self, path: str, note: str) -> None:
         p = path.strip()
@@ -640,6 +702,8 @@ class WorkspaceIndex:
     def render(self) -> str:
         header = "[CHỈ MỤC HIỆN TẠI — tự động cập nhật]"
         sections: list[tuple[str, list[str], str]] = []
+        if self.env_hint:
+            sections.append(("- Môi trường: ", [self.env_hint], ", "))
         if self.files:
             sections.append((
                 "- Tệp đã tạo/sửa: ",
@@ -1669,16 +1733,18 @@ class VNPTBuilderAgent(BaseAgent):
         t0 = time.monotonic()
         initial_hashes = await self._snapshot_hashes(environment)
         await self._upload_text(environment, "/tmp/vnpt_kit.py", VNPT_KIT_PY)
-        _, ls_out, _ = await self._exec(
+        _, probe_raw, _ = await self._exec(
             environment,
-            "ls -la /app && ls -la /app/files 2>/dev/null || true",
+            ENV_PROBE_CMD,
             timeout_sec=15,
         )
+        ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
 
         user_intro = (
             f"### Nhiệm vụ:\n{instruction}\n\n"
-            f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out.strip(), 2500)}\n```\n"
-            "Đã cài sẵn `/tmp/vnpt_kit.py`. Hãy dùng `read_file` cho mọi loại tệp và ghim quy chế bằng `pin_fact`."
+            f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
+            + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
+            + "Đã cài sẵn `/tmp/vnpt_kit.py`. Hãy dùng `read_file` cho mọi loại tệp và ghim quy chế bằng `pin_fact`."
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -1689,7 +1755,7 @@ class VNPTBuilderAgent(BaseAgent):
         noise_indices: set[int] = set()
         pinned_facts: list[str] = []
         pinned_key_to_idx: dict[str, int] = {}
-        ws_index = WorkspaceIndex()
+        ws_index = WorkspaceIndex(env_hint=env_hint)
         traj.add_step(source="user", message=instruction)
 
         cmd_counter = 0
@@ -2170,8 +2236,13 @@ class VNPTBuilderAgent(BaseAgent):
                                 await self._upload_text(environment, p, content)
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
-                                tool_text = f"WROTE {p} {nbytes}B"
-                                consecutive_errors = 0
+                                syn_err = _check_py_syntax(p, content)
+                                if syn_err:
+                                    tool_text = f"WROTE {p} {nbytes}B\n{syn_err}"
+                                    consecutive_errors += 1
+                                else:
+                                    tool_text = f"WROTE {p} {nbytes}B"
+                                    consecutive_errors = 0
                             except Exception as we:
                                 tool_text = f"Lỗi ghi tệp {p}: {we}"
                                 consecutive_errors += 1
@@ -2186,8 +2257,21 @@ class VNPTBuilderAgent(BaseAgent):
                             ok, info = await self._edit_file(environment, p, str(args.get("target", "")), str(args.get("replacement", "")))
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
-                                tool_text = f"EDITED {info}"
-                                consecutive_errors = 0
+                                syn_err = None
+                                if p.lower().endswith(".py"):
+                                    crc, _, cerr = await self._exec(
+                                        environment,
+                                        f"python3 -m py_compile {shlex.quote(p)}",
+                                        timeout_sec=10,
+                                    )
+                                    if crc != 0:
+                                        syn_err = f"CẢNH BÁO CÚ PHÁP PYTHON: {_truncate(cerr.strip(), 300)}. Hãy sửa ngay trước khi chạy."
+                                if syn_err:
+                                    tool_text = f"EDITED {info}\n{syn_err}"
+                                    consecutive_errors += 1
+                                else:
+                                    tool_text = f"EDITED {info}"
+                                    consecutive_errors = 0
                             else:
                                 tool_text = f"Lỗi edit_file {p}: {info}"
                                 consecutive_errors += 1
