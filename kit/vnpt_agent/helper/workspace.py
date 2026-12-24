@@ -18,6 +18,7 @@ class WorkspaceIndex:
     pin_keys: list[str] = field(default_factory=list)
     mutations: list[str] = field(default_factory=list)
     gui_clicks: list[str] = field(default_factory=list)
+    gui_noops: list[str] = field(default_factory=list)
     ocr_files: list[str] = field(default_factory=list)
     blocked_hosts: list[str] = field(default_factory=list)
     env_hint: str = ""
@@ -40,11 +41,11 @@ class WorkspaceIndex:
                 self.blocked_hosts.pop(0)
 
     def record_action(self, step_idx: int, summary: str) -> None:
-        s = re.sub(r"\s+", " ", (summary or "").strip())[:95]
+        s = re.sub(r"\s+", " ", (summary or "").strip())[:115]
         if not s:
             return
         self.ledger.append(f"b{step_idx}: {s}")
-        if len(self.ledger) > 24:
+        if len(self.ledger) > 30:
             self.ledger.pop(0)
 
     def suggest_similar_paths(self, err_text: str) -> str:
@@ -130,16 +131,62 @@ class WorkspaceIndex:
         if len(self.mutations) > 8:
             self.mutations.pop(0)
 
-    def record_gui_click(self, step_idx: int, args: dict[str, Any]) -> None:
+    def record_gui_click(
+        self,
+        step_idx: int,
+        args: dict[str, Any],
+        *,
+        outcome: str = "",
+        is_noop_or_loop: bool = False,
+        state_pair: str = "",
+    ) -> str | None:
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+        act_aliases = {
+            "left_click": "click",
+            "right_click": "right_click",
+            "middle_click": "middle_click",
+            "doubleclick": "double_click",
+        }
+        labels: list[str] = []
         for item in seq:
-            act = str(item.get("type") or item.get("action") or "")
-            if act in ("click", "double_click", "drag", "scroll"):
+            raw_act = str(item.get("type") or item.get("action") or "screenshot").strip().lower()
+            act = act_aliases.get(raw_act, raw_act)
+            if act in ("click", "right_click", "middle_click", "double_click", "move", "drag", "scroll"):
                 x, y = item.get("x", "?"), item.get("y", "?")
-                self.gui_clicks.append(f"bước {step_idx}: {act}({x},{y})")
-                if len(self.gui_clicks) > 4:
-                    self.gui_clicks.pop(0)
+                extra = f",dy={item.get('dy')}" if act == "scroll" and item.get("dy") is not None else ""
+                labels.append(f"{act}({x},{y}{extra})")
+            elif act == "key":
+                ks = item.get("keys")
+                if isinstance(ks, list) and ks:
+                    k_lbl = "+".join(str(k) for k in ks[:3])
+                else:
+                    k_lbl = str(item.get("key") or ks or "?")[:20]
+                labels.append(f"key({k_lbl})")
+            elif act == "type":
+                t_lbl = re.sub(r"\s+", " ", str(item.get("text") or ""))[:16]
+                labels.append(f"type('{t_lbl}')")
+            elif act in ("wait", "screenshot"):
+                labels.append(act)
+            elif act:
+                labels.append(act[:20])
+        if not labels:
+            return None
+        act_desc = labels[0] if len(labels) == 1 else f"[{','.join(labels[:3])}{'…' if len(labels) > 3 else ''}]"
+        suffix = f" => {outcome}" if outcome else ""
+        entry = f"b{step_idx}:{act_desc}{suffix}"
+        self.gui_clicks.append(entry)
+        if len(self.gui_clicks) > 10:
+            self.gui_clicks.pop(0)
+        if is_noop_or_loop:
+            tag = f"[{state_pair}]" if state_pair else f"[{outcome[:16]}]" if outcome else ""
+            noop_entry = f"{act_desc}{tag}"
+            if noop_entry in self.gui_noops:
+                self.gui_noops.remove(noop_entry)
+            self.gui_noops.append(noop_entry)
+            if len(self.gui_noops) > 8:
+                self.gui_noops.pop(0)
+        return entry
 
     def render(self) -> str:
         header = "[CHỈ MỤC HIỆN TẠI — tự động cập nhật]"
@@ -177,8 +224,14 @@ class WorkspaceIndex:
                 list(self.blocked_hosts[-4:]),
                 ", ",
             ))
+        if self.gui_noops:
+            sections.append((
+                "- GUI không đổi/lặp (TRÁNH lặp lại): ",
+                list(self.gui_noops[-6:]),
+                "; ",
+            ))
         if self.gui_clicks:
-            sections.append(("- Click GUI gần nhất: ", list(self.gui_clicks[-3:]), "; "))
+            sections.append(("- Lịch sử GUI gần nhất: ", list(self.gui_clicks[-6:]), "; "))
         if not env_line and not sections:
             return ""
 
@@ -191,19 +244,20 @@ class WorkspaceIndex:
                     lines.append(prefix + sep.join(items))
             return lines
 
-        # Cap dynamic sections while preserving env_line, mutations and files first.
+        # Cap dynamic sections while preserving env_line, mutations, blocked_hosts and GUI state.
         evict_order = [
             "- Output dài đã lưu (dùng read_file/grep/python3, KHÔNG cat): ",
-            "- Click GUI gần nhất: ",
             "- Khóa pin_fact đang giữ: ",
             "- Tệp đã tạo/sửa: ",
             "- Ảnh đã OCR (tra cứu /tmp/vnpt_ocr, KHÔNG OCR lặp): ",
+            "- Lịch sử GUI gần nhất: ",
+            "- GUI không đổi/lặp (TRÁNH lặp lại): ",
             "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
             "- Thao tác ghi đã chạy (không lặp lại): ",
         ]
         while True:
             text = "\n".join(render_lines())
-            if len(text) <= 950:
+            if len(text) <= 1300:
                 return text
             multi = [s for s in sections if len(s[1]) > 1]
             if multi:

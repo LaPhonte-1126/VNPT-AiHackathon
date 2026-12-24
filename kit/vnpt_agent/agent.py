@@ -132,6 +132,28 @@ def _safe_float(value: Any, default: float) -> float:
         return default
 
 
+_NAV_KEYS = {
+    "pagedown", "page_down", "pgdn", "next",
+    "pageup", "page_up", "pgup", "prior",
+    "home", "end", "down", "up",
+}
+
+
+def _is_gui_nav_action(item: dict[str, Any]) -> bool:
+    act = str(item.get("type") or item.get("action") or "").strip().lower()
+    if act in ("scroll", "screenshot"):
+        return True
+    if act != "key":
+        return False
+    raw_keys = item.get("keys")
+    if isinstance(raw_keys, list) and raw_keys:
+        tokens = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
+    else:
+        k_str = str(item.get("key") or raw_keys or "").strip().lower()
+        tokens = [p.strip() for p in k_str.split("+") if p.strip()] if k_str else []
+    return bool(tokens) and any(t in _NAV_KEYS for t in tokens)
+
+
 def _extract_last_click_xy(args: dict[str, Any]) -> tuple[int, int] | None:
     raw_actions = args.get("actions")
     seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
@@ -474,8 +496,28 @@ class VNPTBuilderAgent(BaseAgent):
                 "dy": dy_val if dy_val != 0 else -3,
             })
         elif action == "wait":
-            payload["seconds"] = max(0.05, min(_safe_float(item.get("seconds"), 0.5), 10.0))
+            secs_raw = item.get("seconds")
+            if secs_raw is None and item.get("ms") is not None:
+                secs_raw = _safe_float(item.get("ms"), 500.0) / 1000.0
+            payload["seconds"] = max(0.05, min(_safe_float(secs_raw, 0.5), 10.0))
         return action, payload
+
+    @staticmethod
+    def _normalize_gui_args(args: dict[str, Any]) -> dict[str, Any]:
+        """Coerce common LLM argument slips (JSON-string actions, string bool take_screenshot)."""
+        out = dict(args)
+        raw_actions = out.get("actions")
+        if isinstance(raw_actions, str) and raw_actions.strip().startswith("["):
+            try:
+                parsed = json.loads(raw_actions)
+                if isinstance(parsed, list):
+                    out["actions"] = parsed
+            except ValueError:
+                pass
+        raw_ts = out.get("take_screenshot")
+        if isinstance(raw_ts, str):
+            out["take_screenshot"] = raw_ts.strip().lower() not in ("false", "0", "no", "")
+        return out
 
     async def _run_gui_desktop(
         self,
@@ -1955,6 +1997,26 @@ class VNPTBuilderAgent(BaseAgent):
                     f"trước khi duyệt/từ chối/chỉnh sửa trên GUI — **KHÔNG** suy đoán quy chế từ ảnh chụp màn hình nhỏ.\n"
                 )
 
+        gui_state_hint = ""
+        if has_gui_api or has_x11:
+            extra_parts: list[str] = []
+            if has_gui_api:
+                extra_parts.append(
+                    "Schema `gui_desktop`: dùng khóa `\"type\"` (không `\"action\"`), `scroll` chỉ nhận `x,y,dy` (`dy!=0`, không `dx`), "
+                    "`key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi)."
+                )
+            if has_x11:
+                extra_parts.append(
+                    "Với `x11_gui`: CẤM chạy `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` / `/tmp/.X11-unix`."
+                )
+            gui_state_hint = (
+                "### Ghi nhớ trạng thái GUI:\n"
+                "Ảnh chụp cũ sẽ tự rút gọn còn nhãn `[b#, S#->S#]`. Sau mỗi màn/trang mới, gọi `pin_fact(key='gui_state', ...)` "
+                "ghi lại mã phiếu/số liệu đã đọc và đã xử lý. Luôn kiểm tra `[MÀN HÌNH: S#->S#]` và mục `GUI không đổi/lặp` ở cuối prompt "
+                "— KHÔNG bấm lặp tọa độ/phím báo `(KHÔNG đổi)` hoặc `(LẶP S#)`. "
+                + " ".join(extra_parts) + "\n"
+            )
+
         vision_hint = ""
         if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
             img_preview = ", ".join(probe_imgs[:6]) + (f" (+{len(probe_imgs) - 6})" if len(probe_imgs) > 6 else "")
@@ -1972,6 +2034,7 @@ class VNPTBuilderAgent(BaseAgent):
             + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
             + gui_api_hint
             + gui_policy_hint
+            + gui_state_hint
             + vision_hint
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Ưu tiên `exec_python` cho khám phá/xử lý/ghi kết quả, `extract_vision` cho nhiều ảnh/PDF scan, `read_file` cho từng tệp cụ thể và `pin_fact` để ghim quy chế."
@@ -1999,6 +2062,8 @@ class VNPTBuilderAgent(BaseAgent):
         ok_cmd_steps: dict[str, int] = {}
         last_gui_sig: str | None = None
         last_gui_img_sig: str | None = None
+        screen_id_map: dict[str, str] = {}
+        seen_gui_transitions: set[tuple[str, str, str]] = set()
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         consec_single_scroll = 0
@@ -2034,6 +2099,70 @@ class VNPTBuilderAgent(BaseAgent):
         last_tool_args: dict[str, Any] | None = None
         total_in = 0
         total_out = 0
+
+        def _note_gui_screen(
+            tool_name: str,
+            s_idx: int,
+            g_args: dict[str, Any],
+            img_sig: str,
+            prev_img_sig: str | None,
+            is_action: bool,
+        ) -> tuple[str, str, bool]:
+            existed_before = img_sig in screen_id_map
+            cur_sid = screen_id_map.setdefault(img_sig, f"S{len(screen_id_map)}")
+            if prev_img_sig is None:
+                state_pair = cur_sid
+                status_txt = "màn đầu"
+                is_noop = False
+            else:
+                prev_sid = screen_id_map.setdefault(prev_img_sig, f"S{len(screen_id_map)}")
+                state_pair = f"{prev_sid}->{cur_sid}"
+                def _norm_gui_item(item: dict[str, Any]) -> dict[str, Any]:
+                    d = {k: v for k, v in item.items() if k != "take_screenshot"}
+                    if "action" in d:
+                        act_v = d.pop("action")
+                        d.setdefault("type", act_v)
+                    return d
+
+                norm_args = _norm_gui_item(g_args)
+                raw_acts = norm_args.get("actions")
+                if isinstance(raw_acts, list):
+                    norm_acts = [_norm_gui_item(a) if isinstance(a, dict) else a for a in raw_acts]
+                    if len(norm_acts) == 1 and isinstance(norm_acts[0], dict) and set(norm_args.keys()) == {"actions"}:
+                        norm_args = norm_acts[0]
+                    else:
+                        norm_args["actions"] = norm_acts
+                act_sig = json.dumps(norm_args, sort_keys=True, ensure_ascii=False)[:180]
+                trans_key = (prev_sid, act_sig, cur_sid)
+                repeated_trans = trans_key in seen_gui_transitions
+                if is_action:
+                    seen_gui_transitions.add(trans_key)
+                if is_action and img_sig == prev_img_sig:
+                    status_txt = "KHÔNG đổi"
+                    is_noop = True
+                elif is_action and existed_before and repeated_trans:
+                    status_txt = f"LẶP màn cũ {cur_sid}!"
+                    is_noop = True
+                elif is_action and existed_before:
+                    status_txt = f"quay lại {cur_sid}"
+                    is_noop = False
+                elif not is_action:
+                    status_txt = "chụp màn"
+                    is_noop = False
+                else:
+                    status_txt = "đổi"
+                    is_noop = False
+            entry = ws_index.record_gui_click(
+                s_idx,
+                g_args,
+                outcome=f"{state_pair} ({status_txt})",
+                is_noop_or_loop=is_noop,
+                state_pair=state_pair,
+            )
+            if entry:
+                tail_desc = entry.split(":", 1)[-1]
+                ws_index.record_action(s_idx, f"{tool_name} {tail_desc}")
+            return state_pair, status_txt, is_noop
 
         try:
             for step_idx in range(1, MAX_STEPS + 1):
@@ -2186,8 +2315,8 @@ class VNPTBuilderAgent(BaseAgent):
                 idx_block = ws_index.render()
                 if idx_block:
                     transient_parts.append(idx_block)
-                if ws_index.ledger and len(messages) > 10:
-                    tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-10:])[:900]
+                if ws_index.ledger and len(messages) > 6:
+                    tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-14:])[:1300]
                     transient_parts.append(f"[Tóm tắt đã làm => kết quả gần nhất]:\n{tail_ledger}")
                 view_messages = _build_windowed_messages(
                     messages,
@@ -2855,12 +2984,14 @@ class VNPTBuilderAgent(BaseAgent):
                             consecutive_errors += 1
                             noise_this = True
                         else:
+                            args = self._normalize_gui_args(args)
                             cur_gui_xy = _extract_last_click_xy(args)
                             raw_actions_g = args.get("actions")
                             if isinstance(raw_actions_g, list) and len(raw_actions_g) > 12:
                                 args = {**args, "actions": raw_actions_g[:12]}
                                 raw_actions_g = args["actions"]
                             seq_g = [a for a in raw_actions_g if isinstance(a, dict)] if isinstance(raw_actions_g, list) and raw_actions_g else [args]
+                            is_action_g = bool(raw_actions_g) or str(args.get("type") or args.get("action") or "screenshot").strip().lower() != "screenshot"
                             is_single_scroll_g = (
                                 not raw_actions_g and str(args.get("type") or args.get("action") or "") == "scroll"
                             )
@@ -2882,6 +3013,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {max(same_state_hits_g, pingpong_hits_g)} lần "
                                     "(trùng màn hình hoặc lặp qua lại). Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
                                 )
+                                ws_index.record_gui_click(step_idx, args, outcome="CHẶN LẶP", is_noop_or_loop=True)
                                 ws_index.record_action(step_idx, f"gui_desktop blocked repeat {cur_gui_xy}")
                                 escalate_next = True
                                 pro_cooldown = 3
@@ -2889,7 +3021,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 traj_obs.append({"content": tool_text})
                                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                                 continue
-                            ws_index.record_gui_click(step_idx, args)
                             need_shot_g = bool(args.get("take_screenshot", True)) or any(
                                 str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_g
                             )
@@ -2910,7 +3041,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
                             if data_url:
                                 img_sig = raw_hash_g[0] if raw_hash_g else f"{len(data_url)}:{data_url[-64:]}"
-                                if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
+                                if img_sig == last_gui_img_sig and is_action_g:
                                     await asyncio.sleep(0.6)
                                     settle_hash_g: list[str] = []
                                     try:
@@ -2928,18 +3059,17 @@ class VNPTBuilderAgent(BaseAgent):
                                             img_sig = settle_hash_g[0] if settle_hash_g else f"{len(data_url)}:{data_url[-64:]}"
                                     except asyncio.TimeoutError:
                                         pass
-                                pending_images.append(("gui_desktop_screenshot", data_url))
+                                state_pair_g, status_g, is_noop_g = _note_gui_screen(
+                                    "gui_desktop", step_idx, args, img_sig, last_gui_img_sig, is_action_g,
+                                )
+                                tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g})]"
+                                if is_noop_g:
+                                    tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
+                                pending_images.append((f"gui_desktop_screenshot [b{step_idx}, {state_pair_g}]", data_url))
                                 saw_image_next = True
                                 consecutive_errors = 0
                                 img_changed_g = img_sig not in recent_gui_img_sigs
-                                nav_only_g = all(
-                                    str(a.get("type") or a.get("action") or "") in ("scroll", "screenshot")
-                                    or (
-                                        str(a.get("type") or a.get("action") or "") == "key"
-                                        and any(k.lower() in ("pagedown", "pageup", "home", "end", "down", "up") for k in (a.get("keys") or []))
-                                    )
-                                    for a in seq_g
-                                )
+                                nav_only_g = all(_is_gui_nav_action(a) for a in seq_g)
                                 last_gui_nav_only = bool(img_changed_g and nav_only_g)
                                 if img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig):
                                     unchanged_img_count += 1
@@ -2962,10 +3092,17 @@ class VNPTBuilderAgent(BaseAgent):
                                     last_gui_click_xy = cur_gui_xy
                                 last_gui_sig, last_gui_img_sig = call_sig, img_sig
                             elif not need_shot_g and not tool_text.startswith("gui_desktop lỗi"):
+                                entry_g = ws_index.record_gui_click(step_idx, args, outcome="OK (không chụp)")
+                                if entry_g:
+                                    ws_index.record_action(step_idx, f"gui_desktop {entry_g.split(':', 1)[-1]}")
+                                else:
+                                    ws_index.record_action(step_idx, "gui_desktop OK (không chụp)")
                                 consecutive_errors = 0
                                 if cur_gui_xy is not None:
                                     last_gui_click_xy = cur_gui_xy
                             else:
+                                ws_index.record_gui_click(step_idx, args, outcome="ERR")
+                                ws_index.record_action(step_idx, f"gui_desktop ERR: {_result_gist(tool_text, 40)}")
                                 consecutive_errors += 1
 
                     elif fn_name == "x11_gui":
@@ -2981,6 +3118,7 @@ class VNPTBuilderAgent(BaseAgent):
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             noise_indices.add(len(messages) - 1)
                             continue
+                        args = self._normalize_gui_args(args)
                         cur_xy = _extract_last_click_xy(args)
                         same_state_hits_x = 0
                         pingpong_hits_x = 0
@@ -3009,6 +3147,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 f"CHẶN CLICK LẶP X11: ảnh không đổi hoặc lặp qua lại quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, pingpong_hits_x, unchanged_img_count)}). "
                                 "Hãy dùng phím mũi tên/PageDown/Tab/Enter, cuộn, hoặc kiểm tra cửa sổ đang active (`xdotool getactivewindow`)."
                             )
+                            ws_index.record_gui_click(step_idx, args, outcome="CHẶN LẶP", is_noop_or_loop=True)
                             ws_index.record_action(step_idx, f"x11_gui blocked repeat {cur_xy or last_click_xy}")
                             escalate_next = True
                             pro_cooldown = 3
@@ -3016,7 +3155,6 @@ class VNPTBuilderAgent(BaseAgent):
                             traj_obs.append({"content": tool_text})
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             continue
-                        ws_index.record_gui_click(step_idx, args)
                         raw_actions_x = args.get("actions")
                         if isinstance(raw_actions_x, list) and len(raw_actions_x) > 12:
                             args = {**args, "actions": raw_actions_x[:12]}
@@ -3042,7 +3180,7 @@ class VNPTBuilderAgent(BaseAgent):
                         except asyncio.TimeoutError:
                             tool_text, data_url = f"x11_gui lỗi (rc=124): Quá thời gian chờ ({int(cap_x11)}s)", None
                         if data_url:
-                            is_action = bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"
+                            is_action = bool(args.get("actions")) or str(args.get("action") or args.get("type") or "screenshot").strip().lower() != "screenshot"
                             img_sig = raw_hash_x[0] if raw_hash_x else f"{len(data_url)}:{data_url[-64:]}"
                             if img_sig == last_gui_img_sig and is_action:
                                 await asyncio.sleep(0.6)
@@ -3063,7 +3201,13 @@ class VNPTBuilderAgent(BaseAgent):
                                         img_sig = settle_hash_x[0] if settle_hash_x else f"{len(data_url)}:{data_url[-64:]}"
                                 except asyncio.TimeoutError:
                                     pass
-                            pending_images.append(("x11_screenshot", data_url))
+                            state_pair_x, status_x, is_noop_x = _note_gui_screen(
+                                "x11_gui", step_idx, args, img_sig, last_gui_img_sig, is_action,
+                            )
+                            tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x})]"
+                            if is_noop_x:
+                                tool_text += " — KHÔNG lặp lại thao tác/tọa độ/phím này."
+                            pending_images.append((f"x11_screenshot [b{step_idx}, {state_pair_x}]", data_url))
                             saw_image_next = True
                             consecutive_errors = 0
                             if is_action and img_sig == last_gui_img_sig:
@@ -3079,29 +3223,30 @@ class VNPTBuilderAgent(BaseAgent):
                             else:
                                 unchanged_img_count = 0
                                 gui_stuck_count = 0
+                            img_changed_x = img_sig not in recent_gui_img_sigs
+                            nav_only_x = all(_is_gui_nav_action(a) for a in seq_x)
+                            last_gui_nav_only = bool(img_changed_x and nav_only_x)
                             recent_gui_img_sigs.append(img_sig)
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)
                             recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_xy))
                             if len(recent_gui_states) > 12:
                                 recent_gui_states.pop(0)
-                            nav_only_x = all(
-                                str(a.get("type") or a.get("action") or "") in ("scroll", "screenshot")
-                                or (
-                                    str(a.get("type") or a.get("action") or "") == "key"
-                                    and any(k.lower() in ("pagedown", "pageup", "home", "end", "down", "up") for k in (a.get("keys") or []))
-                                )
-                                for a in seq_x
-                            )
-                            last_gui_nav_only = bool(img_sig != last_gui_img_sig and nav_only_x)
                             if cur_xy is not None:
                                 last_click_xy = cur_xy
                             last_gui_sig, last_gui_img_sig = call_sig, img_sig
                         elif not need_shot_x and not tool_text.startswith("x11_gui lỗi"):
+                            entry_x = ws_index.record_gui_click(step_idx, args, outcome="OK (không chụp)")
+                            if entry_x:
+                                ws_index.record_action(step_idx, f"x11_gui {entry_x.split(':', 1)[-1]}")
+                            else:
+                                ws_index.record_action(step_idx, "x11_gui OK (không chụp)")
                             consecutive_errors = 0
                             if cur_xy is not None:
                                 last_click_xy = cur_xy
                         else:
+                            ws_index.record_gui_click(step_idx, args, outcome="ERR")
+                            ws_index.record_action(step_idx, f"x11_gui ERR: {_result_gist(tool_text, 40)}")
                             consecutive_errors += 1
 
                     elif fn_name == "finish":

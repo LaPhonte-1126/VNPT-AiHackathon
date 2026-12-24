@@ -54,7 +54,7 @@ def _error_hint(combined: str) -> str:
     if "syntaxerror" in cl and 'file "<string>"' in cl:
         return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy dùng `exec_python` hoặc `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
-        return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `write_xlsx`, `search_files`, `http_forms`, `extract_tables`, `HttpSession`, `http_get`, `get_json`, `post_json`, `post_form`."
+        return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx`, `recalc_xlsx`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `search_files`, `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `detect_vn_encoding`, `auto_decode_vn`, `tcvn3_to_unicode`, `vni_to_unicode`, `http_forms`, `extract_tables`, `HttpSession` (`get`/`head`/`post_form`/`get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`/`get_all_pages`), `http_get`, `get_json`, `post_json`, `post_form`."
     return ""
 
 
@@ -144,9 +144,9 @@ def _checkpoint_prompt(
 ) -> str | None:
     if is_gui:
         return (
-            f"[RÀ SOÁT GUI BƯỚC {step_idx}/{MAX_STEPS}] Hãy xem lại ảnh chụp màn hình mới nhất, "
-            "xác nhận trạng thái giao diện hiện tại và lưu các giá trị quan trọng bằng "
-            '`pin_fact(key="gui_state")` trước khi tiếp tục.'
+            f"[RÀ SOÁT GUI BƯỚC {step_idx}/{MAX_STEPS}] Ảnh cũ đã được rút gọn. Hãy xem lại ảnh mới nhất, "
+            "đối chiếu mục `GUI không đổi/lặp` và `[Tóm tắt đã làm]` ở cuối prompt để KHÔNG lặp lại tọa độ/phím cũ; "
+            'lưu ngay các mã phiếu/số liệu đã đọc và trạng thái đã xử lý bằng `pin_fact(key="gui_state", ...)` trước khi tiếp tục.'
         )
     if has_mutations:
         return None
@@ -246,6 +246,15 @@ def _mutation_fingerprint_v4(cmd: str) -> str | None:
     return "py_" + hashlib.sha1(norm_cmd.encode("utf-8", "ignore")).hexdigest()[:13]
 
 
+X11_KILL_RE = re.compile(
+    r"\b(?:pkill|killall)\b[^;\n|&]*\bxvfb\b"
+    r"|\bkill\b[^;\n|&]*(?:pgrep|pidof)[^;\n|&]*\bxvfb\b"
+    r"|\b(?:pgrep|pidof)\b[^;\n|&]*\bxvfb\b[^;\n]*\|\s*xargs\b[^;\n]*\bkill\b"
+    r"|\brm\b[^;\n|&]*(?:/tmp/\.X[\d*\[\]?]*-lock|/tmp/\.X11-unix(?:/|\b))",
+    re.IGNORECASE,
+)
+
+
 def _check_bash_guards(
     cmd: str,
     failed_pdf_paths: set[str],
@@ -254,6 +263,12 @@ def _check_bash_guards(
     uncertain_mutation_fps: set[str],
 ) -> tuple[str | None, str | None]:
     """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
+    if X11_KILL_RE.search(cmd):
+        return (
+            "CHẶN TẮT Xvfb / XÓA LOCK X11: giết `Xvfb` hoặc xóa `/tmp/.X*-lock` sẽ làm chết ứng dụng GUI đang chạy. "
+            "Hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp (hoặc `xdotool getactivewindow`).",
+            None,
+        )
     if OVERFLOW_CAT_RE.search(cmd):
         return "CHẶN LẶP `cat /tmp/cmd_out_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
     if _should_block_pdf_retry(cmd, failed_pdf_paths, global_pdf_tripped):
