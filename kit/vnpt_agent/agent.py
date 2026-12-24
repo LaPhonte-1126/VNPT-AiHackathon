@@ -420,13 +420,25 @@ class VNPTBuilderAgent(BaseAgent):
 
     @staticmethod
     def _gui_desktop_payload(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
-        action = str(item.get("action") or item.get("type") or "screenshot")
+        raw_action = str(item.get("action") or item.get("type") or "screenshot").strip().lower()
+        action_alias = {
+            "left_click": ("click", "left"),
+            "right_click": ("click", "right"),
+            "middle_click": ("click", "middle"),
+            "doubleclick": ("double_click", None),
+        }
+        if raw_action in action_alias:
+            action, alias_btn = action_alias[raw_action]
+        else:
+            action, alias_btn = raw_action, None
         payload: dict[str, Any] = {"type": action}
         if action in ("click", "double_click", "move"):
             payload["x"] = _coord_int(item.get("x"), 0)
             payload["y"] = _coord_int(item.get("y"), 0)
-            if action != "move" and item.get("button"):
-                payload["button"] = item["button"]
+            if action != "move":
+                btn = item.get("button") or alias_btn
+                if btn:
+                    payload["button"] = btn
         elif action == "drag":
             payload.update({
                 "x": _coord_int(item.get("x"), 0),
@@ -445,6 +457,7 @@ class VNPTBuilderAgent(BaseAgent):
                 "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl",
                 "alt_l": "alt", "alt_r": "alt", "shift_l": "shift", "shift_r": "shift",
                 "super_l": "super", "super_r": "super", "meta": "super",
+                "minus": "-", "plus": "+", "equal": "=", "equals": "=",
             }
             raw_keys = item.get("keys")
             if isinstance(raw_keys, list) and raw_keys:
@@ -1013,7 +1026,17 @@ class VNPTBuilderAgent(BaseAgent):
                 ql = query.lower()
                 lines = raw_text.splitlines()
                 hits = [f"L{i+1}: {ln}" for i, ln in enumerate(lines) if ql in ln.lower()][:60]
-                return f"PDF `{p}` (trang {p_start}–{disp_end}{pg_note}{more_pg}) QUERY={query!r} HITS={len(hits)}:\n" + "\n".join(hits), [], True, 0, 0
+                mode_note = ""
+                if not hits:
+                    toks = list(dict.fromkeys(t for t in re.split(r"[\s,;:|]+", ql) if len(t) >= 2))
+                    if len(toks) > 1:
+                        scored = [(sum(1 for t in toks if t in ln.lower()), i, ln) for i, ln in enumerate(lines)]
+                        scored = [x for x in scored if x[0] > 0]
+                        scored.sort(key=lambda x: (-x[0], x[1]))
+                        min_sc = 2 if len(toks) >= 3 and any(x[0] >= 2 for x in scored) else 1
+                        hits = [f"L{i+1} (+{sc}): {ln}" for sc, i, ln in scored if sc >= min_sc][:60]
+                        mode_note = f" MODE=MULTI_TOKEN tokens={toks[:10]}"
+                return f"PDF `{p}` (trang {p_start}–{disp_end}{pg_note}{more_pg}) QUERY={query!r}{mode_note} HITS={len(hits)}:\n" + "\n".join(hits), [], True, 0, 0
             return _truncate(f"PDF `{p}` (trang {p_start}–{disp_end}{pg_note}{more_pg}, {len(raw_text)} ký tự):\n{raw_text}"), [], True, 0, 0
 
         # 5. Text / code / CSV / JSON / XML
@@ -1411,6 +1434,8 @@ class VNPTBuilderAgent(BaseAgent):
         remaining_sec: float,
         vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]],
         ws_index: WorkspaceIndex | None = None,
+        ocr_file_index: dict[tuple[str, int, int], tuple[bool, str, str]] | None = None,
+        reocr_counts: dict[tuple[str, int, int], int] | None = None,
     ) -> tuple[str, bool, int, int]:
         """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/vnpt_ocr/ persistence."""
         raw_paths = args.get("paths")
@@ -1538,15 +1563,45 @@ class VNPTBuilderAgent(BaseAgent):
 
         async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:
             tier_tag = "v-pro" if ckey[3] else "v-swift"
+            f_key = (ckey[0], ckey[1], ckey[2])
+            prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
             if not force_reocr and ckey in vision_cache:
                 cached_txt, saved_p = vision_cache[ckey]
                 preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
                 return (
-                    f"=== {label} (ĐÃ OCR bằng {tier_tag}, lưu tại {saved_p} — dùng exec_python/read_file tra cứu, KHÔNG OCR lặp trừ khi force_reocr=True) ===\n{preview}",
+                    f"=== {label} (ĐÃ OCR bằng {tier_tag}, lưu tại {saved_p} — dùng exec_python/read_file tra cứu, KHÔNG OCR lặp) ===\n{preview}",
                     0,
                     0,
                     True,
                 )
+            if not force_reocr and prev_any is not None and prev_any[0]:
+                cached_txt, saved_p = prev_any[1], prev_any[2]
+                preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
+                return (
+                    f"=== {label} (ĐÃ OCR v-pro trước đó với prompt khác, lưu tại {saved_p} — KHÔNG OCR lặp; đọc tệp bằng exec_python/read_file) ===\n{preview}",
+                    0,
+                    0,
+                    True,
+                )
+            if force_reocr and prev_any is not None and prev_any[0]:
+                prev_txt, saved_p = prev_any[1], prev_any[2]
+                prev_reocr = reocr_counts.get(f_key, 0) if reocr_counts is not None else 0
+                batch_reocr_too_broad = len(paths) > 1 or remaining_sec < 240.0
+                is_clean_full = len(prev_txt.strip()) >= 120 and "[mờ]" not in prev_txt.lower()
+                if prev_reocr >= 1 or (is_clean_full and batch_reocr_too_broad):
+                    preview = prev_txt[:1500] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(prev_txt) > 1500 else "")
+                    if prev_reocr >= 1:
+                        reason = "đã đạt giới hạn re-OCR (1 lần/ảnh)"
+                    elif len(paths) > 1:
+                        reason = "chỉ cho phép force_reocr=True từng ảnh đơn lẻ khi nghi sai số, không re-OCR cả lô"
+                    else:
+                        reason = "không đủ thời gian (<240s) để re-OCR ảnh đã có bản v-pro"
+                    return (
+                        f"=== {label} (CHẶN RE-OCR LẶP: {reason}; dùng bản lưu tại {saved_p}) ===\n{preview}",
+                        0,
+                        0,
+                        True,
+                    )
             async with sem:
                 data_url, info = await self._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
                 if not data_url:
@@ -1592,6 +1647,12 @@ class VNPTBuilderAgent(BaseAgent):
                             except Exception:
                                 saved_p = ""
                             vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
+                            if ocr_file_index is not None:
+                                prev_e = ocr_file_index.get(f_key)
+                                if prev_e is None or ckey[3] or not prev_e[0]:
+                                    ocr_file_index[f_key] = (ckey[3], content, saved_p or "(chưa lưu)")
+                            if force_reocr and reocr_counts is not None:
+                                reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
                             if ws_index is not None and saved_p:
                                 ws_index.record_ocr_file(ckey[0], saved_p)
                             save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
@@ -1801,7 +1862,7 @@ class VNPTBuilderAgent(BaseAgent):
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
-        route_mode = os.environ.get("VNPT_ROUTE_MODE", "pro").strip().lower()
+        route_mode = os.environ.get("VNPT_ROUTE_MODE", "balanced").strip().lower()
 
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
@@ -1875,6 +1936,25 @@ class VNPTBuilderAgent(BaseAgent):
                     "Hãy thao tác 100% qua `gui_desktop` ngay từ bước 1 (và gom nhiều bước chắc chắn vào `actions=[...]`).\n"
                 )
 
+        gui_policy_hint = ""
+        if has_gui_api or has_x11:
+            policy_docs = [
+                pf for pf in probe_files
+                if pf.lower().endswith((".pdf", ".docx"))
+                or (
+                    pf.lower().endswith((".txt", ".md"))
+                    and any(kw in pf.lower() for kw in POLICY_KEYWORDS)
+                )
+            ]
+            if policy_docs:
+                doc_list = ", ".join(policy_docs[:6]) + (f" (+{len(policy_docs) - 6})" if len(policy_docs) > 6 else "")
+                gui_policy_hint = (
+                    f"### QUY TẮC BẮT BUỘC TRƯỚC KHI BẤM GUI:\n"
+                    f"Phát hiện tài liệu quy chế/hướng dẫn trên máy: `{doc_list}`. "
+                    f"Hãy gọi `read_file` đọc đầy đủ tài liệu này và gọi `pin_fact(key='policy', ...)` NGAY Ở BƯỚC 1–2 "
+                    f"trước khi duyệt/từ chối/chỉnh sửa trên GUI — **KHÔNG** suy đoán quy chế từ ảnh chụp màn hình nhỏ.\n"
+                )
+
         vision_hint = ""
         if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
             img_preview = ", ".join(probe_imgs[:6]) + (f" (+{len(probe_imgs) - 6})" if len(probe_imgs) > 6 else "")
@@ -1891,6 +1971,7 @@ class VNPTBuilderAgent(BaseAgent):
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
             + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
             + gui_api_hint
+            + gui_policy_hint
             + vision_hint
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Ưu tiên `exec_python` cho khám phá/xử lý/ghi kết quả, `extract_vision` cho nhiều ảnh/PDF scan, `read_file` cho từng tệp cụ thể và `pin_fact` để ghim quy chế."
@@ -1944,6 +2025,10 @@ class VNPTBuilderAgent(BaseAgent):
         uncertain_mutation_fps: set[str] = set()
         summary_cache: dict[tuple[str, int, str, str], str] = {}
         vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]] = {}
+        ocr_file_index: dict[tuple[str, int, int], tuple[bool, str, str]] = {}
+        reocr_counts: dict[tuple[str, int, int], int] = {}
+        view_image_counts: dict[str, int] = {}
+        read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] = {}
         read_file_counts: dict[str, int] = {}
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
@@ -2003,7 +2088,7 @@ class VNPTBuilderAgent(BaseAgent):
                         "content": f"Lưu ý: còn {MAX_STEPS - step_idx} bước. Hãy ưu tiên ghi kết quả vào `/app/output/`, kiểm tra ngắn gọn và gọi `finish`.",
                     })
 
-                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 44:
+                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 56:
                     _compact_messages(
                         messages,
                         aggressive=False,
@@ -2063,12 +2148,10 @@ class VNPTBuilderAgent(BaseAgent):
                 )
                 last_gui_nav_only = False
                 step_effort = "medium" if (
-                    rem_sec_now >= 180.0
+                    rem_sec_now >= 220.0
                     and (
-                        step_idx == 1
-                        or escalate_next
-                        or pro_cooldown > 0
-                        or consecutive_errors >= 1
+                        escalate_next
+                        or consecutive_errors >= 2
                         or force_medium_next
                     )
                 ) else "low"
@@ -2347,14 +2430,40 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "read_file":
                         rp = str(args.get("path", "")).strip()
-                        if tc.id in prefetched_reads:
+                        is_static_rf = (
+                            bool(rp)
+                            and not rp.lower().endswith(BINARY_IMAGE_EXTS)
+                            and rp != TRANSCRIPT_PATH
+                            and "/tmp/cmd_out_" not in rp
+                            and rp.startswith(("/app/files/", "/app/du_lieu_cu/", "/tmp/vnpt_ocr/"))
+                        )
+                        rf_key = (
+                            rp,
+                            _safe_int(args.get("page_start"), 1),
+                            _safe_int(args.get("page_end"), 0),
+                            _safe_int(args.get("start_line"), 1),
+                            _safe_int(args.get("max_lines"), 400),
+                            str(args.get("sheet") or ""),
+                            str(args.get("query") or "").strip().lower(),
+                            bool(args.get("summarize", False)),
+                        )
+                        if is_static_rf and rf_key in read_file_cache:
+                            prev_step_rf, prev_txt_rf, prev_ok_rf = read_file_cache[rf_key]
+                            short_prev = _head_tail(prev_txt_rf, 3200, head_ratio=0.6) if len(prev_txt_rf) > 3200 else prev_txt_rf
+                            tool_text = f"[ĐÃ ĐỌC `{rp}` Ở BƯỚC {prev_step_rf} — KHÔNG ĐỌC LẶP; dùng lại trích yếu đầu/cuối dưới đây hoặc xử lý bằng `exec_python`]\n{short_prev}"
+                            imgs, ok, sp, sc = [], prev_ok_rf, 0, 0
+                        elif tc.id in prefetched_reads:
                             tool_text, imgs, ok, sp, sc = prefetched_reads[tc.id]
+                            if is_static_rf and ok:
+                                read_file_cache[rf_key] = (step_idx, tool_text, ok)
                         else:
                             rem_rf = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             tool_text, imgs, ok, sp, sc = await self._unified_read_file(
                                 environment, client, models["swift"], instruction, args, failed_pdf_paths, summary_cache,
                                 remaining_sec=rem_rf,
                             )
+                            if is_static_rf and ok:
+                                read_file_cache[rf_key] = (step_idx, tool_text, ok)
                         total_in += sp
                         total_out += sc
                         ws_index.record_action(step_idx, f"read_file {os.path.basename(rp) or rp} => {'OK' if ok else 'ERR'}: {_result_gist(tool_text, 40)}")
@@ -2364,7 +2473,7 @@ class VNPTBuilderAgent(BaseAgent):
                         consecutive_errors = 0 if ok else consecutive_errors + 1
                         if ok and rp and not rp.lower().endswith(BINARY_IMAGE_EXTS) and not bool(args.get("summarize")):
                             read_file_counts[rp] = read_file_counts.get(rp, 0) + 1
-                            if read_file_counts[rp] >= 4:
+                            if read_file_counts[rp] >= 3:
                                 tool_text += (
                                     f"\n\n⚠️ ĐÃ ĐỌC `{rp}` {read_file_counts[rp]} LẦN. "
                                     "Dừng đọc phân trang thủ công — hãy viết 1 script Python ngắn (lọc/regex/tổng hợp bằng `vnpt_kit`) "
@@ -2430,6 +2539,8 @@ class VNPTBuilderAgent(BaseAgent):
                             remaining_sec=rem_vis,
                             vision_cache=vision_cache,
                             ws_index=ws_index,
+                            ocr_file_index=ocr_file_index,
+                            reocr_counts=reocr_counts,
                         )
                         total_in += vpt
                         total_out += vct
@@ -2706,17 +2817,31 @@ class VNPTBuilderAgent(BaseAgent):
                                 noise_this = True
 
                     elif fn_name == "view_image":
-                        p = str(args.get("path", ""))
-                        data_url, info = await self._read_image_data_url(environment, p, max_dim=_safe_int(args.get("max_dim"), 1280))
-                        tool_text = info
-                        if data_url:
-                            pending_images.append((p, data_url))
-                            saw_image_next = True
+                        p = str(args.get("path", "")).strip()
+                        prev_ocr_hp = next((v[2] for k, v in ocr_file_index.items() if k[0] == p and v[0]), None)
+                        vi_cnt = view_image_counts.get(p, 0)
+                        if prev_ocr_hp and vi_cnt >= 1:
+                            tool_text = (
+                                f"CHẶN `view_image` LẶP: `{p}` đã OCR v-pro (lưu tại `{prev_ocr_hp}`) và đã xem trực tiếp {vi_cnt} lần. "
+                                f"Hãy đọc `{prev_ocr_hp}` bằng `exec_python`/`read_file` thay vì mở lại ảnh."
+                            )
+                            ws_index.record_action(step_idx, f"view_image blocked repeat {os.path.basename(p) or p}")
                             consecutive_errors = 0
-                            ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => OK")
+                            noise_this = True
                         else:
-                            consecutive_errors += 1
-                            ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => ERR")
+                            data_url, info = await self._read_image_data_url(environment, p, max_dim=_safe_int(args.get("max_dim"), 1280))
+                            tool_text = info
+                            if data_url:
+                                view_image_counts[p] = vi_cnt + 1
+                                if view_image_counts[p] >= 2:
+                                    tool_text += f"\n(Lưu ý: đã xem `{p}` {view_image_counts[p]} lần — hãy ghi nhận thông tin bằng `pin_fact` để không xem lặp.)"
+                                pending_images.append((p, data_url))
+                                saw_image_next = True
+                                consecutive_errors = 0
+                                ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => OK")
+                            else:
+                                consecutive_errors += 1
+                                ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => ERR")
 
                     elif fn_name == "gui_desktop":
                         if surf_probed and not has_gui_api:

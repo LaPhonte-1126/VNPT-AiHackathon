@@ -197,8 +197,8 @@ def _select_route_v3(
             return models["swift"], False, False
         return models["pro"], True, False
 
-    is_complex_task = any(k in instruction.lower() for k in COMPLEX_KEYWORDS_V3)
-    if escalate_next or consecutive_errors >= 2 or saw_image_next or (step_idx == 1 and is_complex_task):
+    direct_img_read = saw_image_next and last_tool_name not in ("gui_desktop", "x11_gui")
+    if escalate_next or consecutive_errors >= 2 or direct_img_read:
         return models["pro"], True, False
 
     if mode == "balanced" and last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:

@@ -231,7 +231,7 @@ def _compact_messages(
             if idx in noise:
                 cap, tier = 240, "noise"
             elif idx in pinned:
-                cap, tier = (1200 if aggressive else 2800), "pinned"
+                cap, tier = (2800 if aggressive else 4500), "pinned"
             else:
                 cap, tier = (260 if aggressive else 800), "normal"
             if len(content) > cap:
@@ -260,9 +260,9 @@ def _build_windowed_messages(
     immutable_indices: set[int],
     pinned_indices: set[int],
     ledger: list[str] | None = None,
-    max_messages: int = 44,
+    max_messages: int = 56,
     keep_recent_turns: int = 8,
-    max_pinned_tool_msgs: int = 8,
+    max_pinned_tool_msgs: int = 14,
 ) -> list[dict[str, Any]]:
     """Build a bounded-size view of `messages` keeping tool_call/tool pairs intact.
 
