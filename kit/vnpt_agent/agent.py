@@ -796,14 +796,12 @@ class VNPTBuilderAgent(BaseAgent):
     capabilities = AgentCapabilities(base_url=True)
 
     @staticmethod
-    @staticmethod
     def name() -> str:
         return "vnpt-builder"
 
     def version(self) -> str:
         return "4.2.1"
 
-    @staticmethod
     async def setup(self, environment: BaseEnvironment) -> None:
         pass
 
