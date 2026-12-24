@@ -145,6 +145,51 @@ ENV_PROBE_CMD = (
     "      schemas.append(f'{fp}: img {sz_kb}KB')\n"
     "  except Exception: pass\n"
     "if schemas: print('FILE_SCHEMA=' + ' || '.join(_cln(s, 360) for s in schemas))\n"
+    "try:\n"
+    "  import re as _re, urllib.parse as _up, urllib.request as _ur\n"
+    "  _ck = open('/app/.session', encoding='utf-8', errors='replace').read().strip() if os.path.exists('/app/.session') else ''\n"
+    "  _hdr = {'Cookie': _ck} if _ck else {}\n"
+    "  _api_re = _re.compile(r'/(?:api|v\\d)/[A-Za-z0-9_./:-]+')\n"
+    "  _scr_re = _re.compile(r'<script[^>]+src=[\"\\']([^\"\\']+\\.js(?:\\?[^\"\\']*)?)[\"\\']', _re.I)\n"
+    "  _amap, _t_api = [], time.monotonic()\n"
+    "  for _h in [h for h in hosts if h.endswith('.local') and 'gui' not in h.lower()][:4]:\n"
+    "    if (time.monotonic() - _t_api) > 3.5: break\n"
+    "    for _port in (8080, 80, 8000):\n"
+    "      if (time.monotonic() - _t_api) > 3.5: break\n"
+    "      _base = f'http://{_h}:{_port}' if _port != 80 else f'http://{_h}'\n"
+    "      try:\n"
+    "        with _ur.urlopen(_ur.Request(_base + '/', headers=_hdr), timeout=2) as _r:\n"
+    "          if _r.status >= 400: continue\n"
+    "          _html = _r.read(200000).decode('utf-8', 'replace')\n"
+    "        _eps = []\n"
+    "        _seen_ep = set()\n"
+    "        def _add_eps(_txt):\n"
+    "          for _m in _api_re.findall(_txt):\n"
+    "            _ep = _m.rstrip('.:-/')\n"
+    "            if _ep and _ep not in _seen_ep and len(_eps) < 30:\n"
+    "              _seen_ep.add(_ep); _eps.append(_ep)\n"
+    "        _add_eps(_html)\n"
+    "        _origin = _up.urlsplit(_base).netloc\n"
+    "        _js_urls = []\n"
+    "        for _src in _scr_re.findall(_html):\n"
+    "          _ju = _up.urljoin(_base + '/', _src)\n"
+    "          if _up.urlsplit(_ju).netloc == _origin and _ju not in _js_urls:\n"
+    "            _js_urls.append(_ju)\n"
+    "          if len(_js_urls) >= 2: break\n"
+    "        for _ju in _js_urls:\n"
+    "          if (time.monotonic() - _t_api) > 3.5: break\n"
+    "          try:\n"
+    "            with _ur.urlopen(_ur.Request(_ju, headers=_hdr), timeout=2) as _r2:\n"
+    "              _raw = _r2.read(300001)\n"
+    "            if len(_raw) <= 300000:\n"
+    "              _add_eps(_raw.decode('utf-8', 'replace'))\n"
+    "          except Exception: pass\n"
+    "        if _eps:\n"
+    "          _amap.append(f'{_base}: ' + ', '.join(_eps))\n"
+    "          break\n"
+    "      except Exception: continue\n"
+    "  if _amap: print('API_MAP=' + ' || '.join(_amap))\n"
+    "except Exception: pass\n"
     "EOF"
 )
 
@@ -205,6 +250,53 @@ def extract_probe_images(raw: str) -> list[str]:
     return [p for p in _extract_probe_files(raw) if p.lower().endswith(exts)]
 
 
+_API_ROUTE_RE = re.compile(r"/(?:api|v\d)/[A-Za-z0-9_./:-]+")
+_SCRIPT_SRC_RE = re.compile(r"<script[^>]+src=[\"']([^\"']+\.js(?:\?[^\"']*)?)[\"']", re.IGNORECASE)
+
+
+def extract_js_script_urls(html: str, base_url: str, *, max_scripts: int = 2) -> list[str]:
+    """Extract up to `max_scripts` same-origin `.js` script URLs from HTML."""
+    import urllib.parse
+
+    base_norm = base_url if base_url.endswith("/") else base_url + "/"
+    origin = urllib.parse.urlsplit(base_norm).netloc
+    urls: list[str] = []
+    for src in _SCRIPT_SRC_RE.findall(html or ""):
+        full = urllib.parse.urljoin(base_norm, src)
+        if urllib.parse.urlsplit(full).netloc == origin and full not in urls:
+            urls.append(full)
+        if len(urls) >= max_scripts:
+            break
+    return urls
+
+
+def extract_api_routes_from_text(text: str, *, max_routes: int = 30) -> list[str]:
+    """Extract deduplicated `/(api|vN)/...` route paths from HTML or JS bundle text."""
+    seen: set[str] = set()
+    routes: list[str] = []
+    for match in _API_ROUTE_RE.findall(text or ""):
+        ep = match.rstrip(".:-/")
+        if ep and ep not in seen:
+            seen.add(ep)
+            routes.append(ep)
+            if len(routes) >= max_routes:
+                break
+    return routes
+
+
+def _extract_probe_api_map(raw: str) -> str:
+    """Extract compact JS/HTML API route summary from ENV_PROBE_CMD output."""
+    if "___VNPT_ENV___" not in raw:
+        return ""
+    _, probe_part = raw.split("___VNPT_ENV___", 1)
+    for line in probe_part.splitlines():
+        if line.startswith("API_MAP="):
+            val = line.split("=", 1)[1].strip()
+            if val:
+                return "\n".join(s.strip() for s in val.split("||") if s.strip())
+    return ""
+
+
 def extract_probe_dossier(raw: str) -> dict[str, Any]:
     """Parse structured preflight dossier from ENV_PROBE_CMD output."""
     probed, has_gui_api, has_x11 = _extract_probe_surfaces(raw)
@@ -234,6 +326,7 @@ def extract_probe_dossier(raw: str) -> dict[str, Any]:
         "images": images,
         "img_count": img_count,
         "schema": _extract_probe_schema(raw),
+        "api_map": _extract_probe_api_map(raw),
     }
 
 
@@ -266,11 +359,13 @@ def _format_env_probe(raw: str) -> tuple[str, str, str]:
     pkg_no = kv.get("PKG_NO", "none")
     surf = kv.get("SURF", "?")
     hosts = kv.get("HOSTS", "none")
+    api_map = kv.get("API_MAP", "")
     img_count = _safe_int(kv.get("IMG_COUNT"), 0)
     intro = (
         f"Môi trường có sẵn: công cụ=[{cli_ok}] | gói Python=[{pkg_ok}] | bề mặt=[{surf}]"
         + (f" | hosts=[{hosts}]" if hosts and hosts != "none" else "")
         + (f" | ảnh=[{img_count}]" if img_count > 0 else "")
+        + (f" | api_map=[{api_map}]" if api_map else "")
         + ".\n"
         f"KHÔNG có (đừng gọi thử): công cụ=[{cli_no}] | gói Python=[{pkg_no}]."
     )

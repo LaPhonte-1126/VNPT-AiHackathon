@@ -53,6 +53,8 @@ def _error_hint(combined: str) -> str:
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
     if "syntaxerror" in cl and 'file "<string>"' in cl:
         return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy dùng `exec_python` hoặc `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
+    if "extract_vision" in cl and any(k in cl for k in ("importerror", "modulenotfounderror", "cannot import")):
+        return "\nGỢI Ý `extract_vision`: `extract_vision` là **tool gọi trực tiếp của agent** (không phải module Python trong container) — hãy gọi tool `extract_vision(paths=[...])` trực tiếp thay vì import."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
         return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx`, `recalc_xlsx`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `search_files`, `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `detect_vn_encoding`, `auto_decode_vn`, `tcvn3_to_unicode`, `vni_to_unicode`, `http_forms`, `extract_tables`, `HttpSession` (`get`/`head`/`post_form`/`get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`/`get_all_pages`), `http_get`, `get_json`, `post_json`, `post_form`."
     return ""

@@ -1662,6 +1662,16 @@ class HttpSession:
             parse_json=True,
         )
 
+    @staticmethod
+    def http_forms(html_text: str) -> list[dict[str, Any]]:
+        """Delegate to module-level http_forms(html_text)."""
+        return http_forms(html_text)
+
+    @staticmethod
+    def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
+        """Delegate to module-level extract_tables(html_text)."""
+        return extract_tables(html_text)
+
     def get_all_pages(
         self,
         url: str,
@@ -1785,6 +1795,35 @@ def post_form(url: str, data: dict[str, Any], referer: str | None = None, timeou
     return HttpSession.from_session_file("/app/.session").post_form(url, data, referer=referer, timeout=timeout)
 
 
+def get_all_pages(
+    url: str,
+    items_key: str = "items",
+    limit: int = 100,
+    max_pages: int = 100,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    cookie: str | None = None,
+    timeout: int = 20,
+) -> tuple[int, list[Any]]:
+    """Shortcut using /app/.session cookie file (or explicit cookie) to auto-fetch all pages."""
+    sess = HttpSession(cookie=cookie) if cookie is not None else HttpSession.from_session_file("/app/.session")
+    if headers:
+        _orig_get_json = sess.get_json
+
+        def _get_json_hdr(u: str, params: dict[str, Any] | None = None, timeout: int = 20) -> tuple[int, Any]:
+            return _orig_get_json(u, params=params, headers=headers, timeout=timeout)
+
+        sess.get_json = _get_json_hdr  # type: ignore[method-assign]
+    return sess.get_all_pages(
+        url,
+        items_key=items_key,
+        limit=limit,
+        max_pages=max_pages,
+        params=params,
+        timeout=timeout,
+    )
+
+
 def read_file(path: str, sheet: str | None = None) -> Any:
     """Unified stdlib reader for common document/data formats (non-image)."""
     ext = os.path.splitext(path)[1].lower()
@@ -1808,6 +1847,9 @@ def read_file(path: str, sheet: str | None = None) -> Any:
             continue
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.read()
+
+
+read_csv = read_table
 '''
 
 
