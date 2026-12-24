@@ -183,7 +183,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "scroll_stitch", "wait"],
                     },
                     "actions": {
                         "type": "array",
@@ -201,6 +201,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "key": {"type": "string"},
                     "keys": {"type": "array", "items": {"type": "string"}},
                     "dy": {"type": "integer", "default": 0},
+                    "max_scrolls": {"type": "integer", "default": 3, "description": "Số lần cuộn tối đa cho `scroll_stitch` (1..4)."},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },
@@ -221,7 +222,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "type", "key", "scroll", "scroll_stitch", "wait"],
                     },
                     "actions": {
                         "type": "array",
@@ -234,6 +235,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "key": {"type": "string"},
                     "scroll_dir": {"type": "string", "enum": ["up", "down"], "default": "down"},
                     "scroll_clicks": {"type": "integer", "default": 3},
+                    "max_scrolls": {"type": "integer", "default": 3, "description": "Số lần cuộn tối đa cho `scroll_stitch` (1..4)."},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },

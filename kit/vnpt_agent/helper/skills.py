@@ -9,15 +9,15 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Lưới 100px + chữ thập ĐỎ. PDF trên trình duyệt: đọc trực tiếp, KHÔNG Save File (lỡ mở: Esc). "
-        "Trước Duyệt/Từ chối: kiểm đúng mã+phòng ban, mở trang chi tiết nếu cần; luôn triple_click/ctrl+a trước khi type đè. "
-        "Chậm chuyển tab: gõ URL/ô lọc/Ctrl+F. Mã lý do giữ in hoa không dấu (vd KHONG). "
-        "Trước answer.json: chụp lại danh sách thật trên app, giữ đủ 000 đồng."
+        "[SKILL gui_api] Gộp `actions=[...]`: (1) ctrl+l→url→enter; (2) click→ctrl+a→type→tab→type→Lưu; "
+        "(3) Từ chối→lý do→type→Xác nhận (không gộp view_image với nút ghi). "
+        "Ghép `pin_fact`/`answer.json` song song `gui_desktop`. PDF/bảng dài dùng `scroll_stitch` (1 lượt, cấm Save File). "
+        "Kiểm đúng mã+phòng ban, mã lý do in hoa (KHONG), đọc lại app trước answer.json, giữ đủ 000 đồng."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Lưới 100px + chữ thập ĐỎ. PDF trên màn hình: đọc trực tiếp, KHÔNG Save File (Esc nếu mở nhầm). "
-        "Trước khi sửa/duyệt: kiểm đúng mã+phòng ban; luôn triple_click/ctrl+a trước khi type đè; gom actions=[{'action':...}]. "
-        "Mã lý do giữ in hoa không dấu (vd KHONG). Trước answer.json: chụp/đọc lại trạng thái thật, giữ đủ 000 đồng. Cấm pkill Xvfb/xóa .X*-lock."
+        "[SKILL x11_gui] Gộp `actions=[{'action':...}]` (click→ctrl+a→type→tab→Lưu); không tách lượt chỉ để `pin_fact`/screenshot. "
+        "PDF/bảng dài dùng `scroll_stitch` (1 lượt, cấm Save File; Esc nếu mở nhầm). "
+        "Kiểm đúng mã+phòng ban, mã lý do in hoa (KHONG), đọc lại app trước answer.json, giữ đủ 000 đồng. Cấm pkill Xvfb/xóa .X*-lock."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "

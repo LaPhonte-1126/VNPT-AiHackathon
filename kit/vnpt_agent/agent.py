@@ -45,8 +45,11 @@ from .helper import (
     CHECKPOINT_STEPS,
     ENV_PROBE_CMD,
     FINALIZE_RESERVE_SEC,
+    GUI_AMBER_BUDGET_SEC,
     GUI_FINALIZE_RESERVE_SEC,
+    GUI_MAX_WAIT_SEC,
     GUI_PREFER_PRO,
+    GUI_RED_BUDGET_SEC,
     FINALIZE_STEP_AT,
     HTTP_READ_RE,
     JOB_DIR,
@@ -107,6 +110,7 @@ from .helper import (
     build_verifier_messages,
     can_spawn_job,
     HISTORY_MAX,
+    check_batch_surprise,
     classify_screen_change,
     compute_frame_diff_pct,
     compute_screen_metrics,
@@ -124,6 +128,7 @@ from .helper import (
     render_skill_block,
     select_skills,
     should_run_red_team,
+    stitch_scroll_frames,
 )
 from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
@@ -313,6 +318,27 @@ def _warn_suspicious_money_scale(payload_text: str, context_text: str) -> str:
         f"\nCẢNH BÁO ĐƠN VỊ TIỀN: Phát hiện {', '.join(suspects[:3])} có giá trị < 100,000 trong khi ngữ cảnh có số tiền triệu — "
         "kiểm tra lại xem có bị thiếu `000` (đơn vị đồng) không!"
     )
+
+
+def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
+    """Compute dynamic per-call LLM timeout so a late API spike never blows past 540s."""
+    base = 45.0 if "pro" in (active_model or "").lower() else 35.0
+    rem = max(12.0, soft_budget - elapsed)
+    if elapsed >= 400.0:
+        return min(base, max(15.0, (soft_budget - 10.0) - elapsed))
+    return min(base, rem)
+
+
+def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
+    """Compact 3-zone GUI pacing indicator placed at the end of dynamic context."""
+    rem = max(0, int(soft_budget - elapsed))
+    if elapsed >= GUI_RED_BUDGET_SEC:
+        zone = "ĐỎ: dừng mở mục mới — lưu form đang mở, ghi answer.json (từ DB thật) rồi gọi finish ngay!"
+    elif elapsed >= GUI_AMBER_BUDGET_SEC:
+        zone = "VÀNG: chốt nhanh mục còn lại theo batch, bỏ đọc lại PDF/view_image phụ."
+    else:
+        zone = "XANH: ưu tiên gộp actions=[...] & gọi song song pin_fact/answer.json."
+    return f"[NHỊP: S{step_idx}/{target_steps} | {int(elapsed)}s/{int(soft_budget)}s | còn {rem}s] {zone}"
 
 
 def _gui_action_kind(seq: list[dict[str, Any]]) -> str:
@@ -649,12 +675,12 @@ class VNPTBuilderAgent(BaseAgent):
                     cmds.append(f"xdotool mousemove {_coord_int(item.get('x'), 0)} {_coord_int(item.get('y'), 0)}")
                 cmds.append(f"xdotool click --repeat {n} {btn}")
             elif action == "wait":
-                cmds.append(f"sleep {max(0.1, min(_safe_float(item.get('seconds'), 0.5), 10.0))}")
+                cmds.append(f"sleep {max(0.05, min(_safe_float(item.get('seconds'), 0.35), GUI_MAX_WAIT_SEC))}")
             if i + 1 < len(seq):
-                cmds.append("sleep 0.12")
+                cmds.append("sleep 0.08")
         if need_shot:
             cmds.append(
-                "sleep 0.25 && import -window root /tmp/x11_shot.png && "
+                "sleep 0.15 && import -window root /tmp/x11_shot.png && "
                 "sha256sum /tmp/x11_shot.png | awk '{print \"RAW_SHA=\"$1}' && "
                 "WID=$(xdotool getactivewindow 2>/dev/null || xdotool getwindowfocus 2>/dev/null || true) && "
                 "echo \"WIN_ID=$WID\" && "
@@ -849,8 +875,8 @@ class VNPTBuilderAgent(BaseAgent):
         elif action == "wait":
             secs_raw = item.get("seconds")
             if secs_raw is None and item.get("ms") is not None:
-                secs_raw = _safe_float(item.get("ms"), 500.0) / 1000.0
-            payload["seconds"] = max(0.05, min(_safe_float(secs_raw, 0.5), 10.0))
+                secs_raw = _safe_float(item.get("ms"), 350.0) / 1000.0
+            payload["seconds"] = max(0.05, min(_safe_float(secs_raw, 0.35), GUI_MAX_WAIT_SEC))
         return action, payload
 
     @classmethod
@@ -907,12 +933,54 @@ class VNPTBuilderAgent(BaseAgent):
         """Override gui_desktop to match strict gui.local:8000 schema and support batch `actions`."""
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+        if len(seq) == 1 and str(seq[0].get("type") or seq[0].get("action") or "").strip().lower() == "scroll_stitch":
+            max_scrolls = max(1, min(_coord_int(seq[0].get("max_scrolls"), 3), 4))
+            dy_st = _coord_int(seq[0].get("dy"), -8) or -8
+            dy_st = max(-10, min(10, dy_st))
+            sx = _coord_int(seq[0].get("x"), 640)
+            sy = _coord_int(seq[0].get("y"), 360)
+            frames_b: list[bytes] = []
+            prev_raw_st: bytes | None = None
+            for sc_i in range(max_scrolls + 1):
+                if sc_i > 0:
+                    await self._run_gui_desktop(
+                        env,
+                        {"actions": [{"type": "scroll", "x": sx, "y": sy, "dy": dy_st}, {"type": "wait", "seconds": 0.35}], "take_screenshot": False},
+                    )
+                shot_raw_list: list[bytes] = []
+                await self._run_gui_desktop(env, {"action": "screenshot", "take_screenshot": True}, raw_bytes_out=shot_raw_list)
+                cur_b = shot_raw_list[-1] if shot_raw_list else None
+                if not cur_b:
+                    break
+                if prev_raw_st is not None:
+                    ab, _ = check_batch_surprise(prev_raw_st, cur_b, expect_nav=True)
+                    if ab:
+                        break
+                frames_b.append(cur_b)
+                prev_raw_st = cur_b
+            stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
+            if sok and stitched_b:
+                st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
+                return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
+            return "scroll_stitch lỗi: không chụp được khung hình.", None
+
         take_shot = bool(args.get("take_screenshot", True))
         payloads: list[tuple[str, dict[str, Any]]] = []
         for item in seq:
             payloads.extend(self._gui_desktop_payloads(item))
         non_shot_payloads = [p for act, p in payloads if act != "screenshot"]
         need_shot = take_shot or any(act == "screenshot" for act, _ in payloads)
+
+        chk_indices: set[int] = set()
+        if len(non_shot_payloads) >= 3:
+            for idx_p, pl_p in enumerate(non_shot_payloads[:-1]):
+                t_cur = str(pl_p.get("type") or "").lower()
+                nxt_types = {str(x.get("type") or "").lower() for x in non_shot_payloads[idx_p + 1 :]}
+                is_trigger = t_cur in ("click", "double_click") or (
+                    t_cur == "key" and any(str(k).lower() in ("enter", "return") for k in (pl_p.get("keys") or []))
+                )
+                if is_trigger and ("type" in nxt_types or "click" in nxt_types):
+                    chk_indices.add(idx_p)
 
         py = (
             "import hashlib, json, os, time, urllib.error, urllib.request\n"
@@ -930,7 +998,7 @@ class VNPTBuilderAgent(BaseAgent):
             "  except urllib.error.HTTPError as he:\n"
             "    print(f'ACT_HTTP_ERR[{i}]:', he.code, he.read().decode('utf-8', 'replace')[:400])\n"
             "    raise SystemExit(1)\n"
-            "  time.sleep(0.12)\n"
+            "  time.sleep(0.08)\n"
             f"if {need_shot!r}:\n"
             "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
             "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
@@ -939,6 +1007,86 @@ class VNPTBuilderAgent(BaseAgent):
             "    print('RAW_SHA=' + hashlib.sha256(raw_bytes).hexdigest())\n"
             "  print('SHOT_OK')\n"
         )
+        if chk_indices:
+            prev_chk_png = None
+            total_pl = len(non_shot_payloads)
+            start_i = 0
+            while start_i < total_pl:
+                end_i = start_i
+                while end_i < total_pl - 1 and end_i not in chk_indices:
+                    end_i += 1
+                sub_items = non_shot_payloads[start_i : end_i + 1]
+                sub_need_shot = (end_i == total_pl - 1 and need_shot) or (end_i in chk_indices)
+                sub_py = (
+                    "import hashlib, json, os, time, urllib.error, urllib.request\n"
+                    "if not os.path.exists('/app/.gui_token'):\n"
+                    "  print('NO_GUI_TOKEN'); raise SystemExit(2)\n"
+                    "tok = open('/app/.gui_token').read().strip()\n"
+                    "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
+                    f"items = {json.dumps(sub_items)!r}\n"
+                    "for i, pl in enumerate(json.loads(items)):\n"
+                    "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=json.dumps(pl).encode(), headers=hdr, method='POST')\n"
+                    "  with urllib.request.urlopen(req, timeout=20) as r:\n"
+                    "    r.read()\n"
+                    "  time.sleep(0.08)\n"
+                    f"if {sub_need_shot!r}:\n"
+                    "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
+                    "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
+                    "    rb = r2.read()\n"
+                    "    open('/tmp/gui_shot.png', 'wb').write(rb)\n"
+                    "    print('RAW_SHA=' + hashlib.sha256(rb).hexdigest())\n"
+                    "  print('SHOT_OK')\n"
+                )
+                rc_s, out_s, err_s = await self._exec(env, f"python3 -c {shlex.quote(sub_py)}", timeout_sec=min(45, 20 + 3 * len(sub_items)))
+                if rc_s != 0:
+                    return f"gui_desktop lỗi tại {start_i + 1}/{total_pl} (rc={rc_s}): {(out_s + err_s)[:1500]}", None
+                if end_i in chk_indices and "SHOT_OK" in out_s:
+                    cur_raw_l: list[bytes] = []
+                    cur_url, cur_info = await self._overlay_grid_and_read(
+                        env, "/tmp/gui_shot.png", "/tmp/gui_shot_grid.png", click_xy=click_xy, max_dim=1280,
+                        thumb_out=thumb_out if end_i == total_pl - 1 else None,
+                        prev_frame=prev_frame, frame_out=frame_out if end_i == total_pl - 1 else None,
+                        roi_diff_out=roi_diff_out if end_i == total_pl - 1 else None,
+                        roi_stats_out=roi_stats_out if end_i == total_pl - 1 else None,
+                        overlay_ms_out=overlay_ms_out if end_i == total_pl - 1 else None,
+                        raw_bytes_out=cur_raw_l,
+                        grid_bytes_out=grid_bytes_out if end_i == total_pl - 1 else None,
+                    )
+                    cur_png = cur_raw_l[-1] if cur_raw_l else None
+                    if prev_chk_png and cur_png:
+                        trig_act = str(non_shot_payloads[end_i].get("type") or "action")
+                        trig_xy = (
+                            (_coord_int(non_shot_payloads[end_i].get("x"), 0), _coord_int(non_shot_payloads[end_i].get("y"), 0))
+                            if non_shot_payloads[end_i].get("x") is not None and non_shot_payloads[end_i].get("y") is not None
+                            else None
+                        )
+                        nxt_has_type = any(str(x.get("type") or "").lower() == "type" for x in non_shot_payloads[end_i + 1 :])
+                        ab, ab_reason = check_batch_surprise(prev_chk_png, cur_png, trig_xy, expect_nav=not nxt_has_type)
+                        if ab:
+                            aborted_msg = f"DỪNG ở {end_i + 1}/{total_pl}: bất thường sau `{trig_act}` ({ab_reason}) — dừng để tránh gõ mù."
+                            if raw_bytes_out is not None and cur_png:
+                                raw_bytes_out.append(cur_png)
+                            if raw_hash_out is not None:
+                                for ln in out_s.splitlines():
+                                    if ln.startswith("RAW_SHA="):
+                                        raw_hash_out.append(ln.split("=", 1)[1].strip())
+                            return (aborted_msg + "\n" + cur_info).strip(), cur_url
+                    prev_chk_png = cur_png
+                if end_i == total_pl - 1:
+                    if raw_hash_out is not None:
+                        for ln in out_s.splitlines():
+                            if ln.startswith("RAW_SHA="):
+                                raw_hash_out.append(ln.split("=", 1)[1].strip())
+                    if need_shot and "SHOT_OK" in out_s:
+                        data_url, shot_info = await self._overlay_grid_and_read(
+                            env, "/tmp/gui_shot.png", "/tmp/gui_shot_grid.png", click_xy=click_xy, max_dim=1280,
+                            thumb_out=thumb_out, prev_frame=prev_frame, frame_out=frame_out,
+                            roi_diff_out=roi_diff_out, roi_stats_out=roi_stats_out,
+                            overlay_ms_out=overlay_ms_out, raw_bytes_out=raw_bytes_out, grid_bytes_out=grid_bytes_out,
+                        )
+                        return f"EXEC {total_pl}/{total_pl} ok\n{shot_info}", data_url
+                    return f"EXEC {total_pl}/{total_pl} ok", None
+                start_i = end_i + 1
         rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=min(55, 30 + 3 * len(non_shot_payloads)))
         if rc != 0:
             return f"gui_desktop lỗi (rc={rc}): {(out + err)[:1500]}", None
@@ -2512,6 +2660,9 @@ class VNPTBuilderAgent(BaseAgent):
         last_type_step = -10
         reload_warned_for_type = -10
         prev_gui_had_clear_or_find = False
+        solo_non_gui_streak = 0
+        single_gui_click_streak = 0
+        finish_plan_warned = False
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         consec_single_scroll = 0
@@ -2830,7 +2981,15 @@ class VNPTBuilderAgent(BaseAgent):
                         step_tools = _kept
 
                 rem_llm = max(12.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                llm_cap = min(45.0 if "pro" in active_model.lower() else 35.0, rem_llm)
+                llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
+                if (has_gui_api or has_x11) and send_messages and send_messages[-1].get("role") == "user":
+                    budget_ln = _format_gui_budget_line(step_idx, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
+                    last_u = dict(send_messages[-1])
+                    if isinstance(last_u.get("content"), list):
+                        last_u["content"] = [*last_u["content"], {"type": "text", "text": budget_ln}]
+                    else:
+                        last_u["content"] = f"{last_u.get('content') or ''}\n\n{budget_ln}".strip()
+                    send_messages = [*send_messages[:-1], last_u]
                 orig_model = active_model
                 fallback_from: str | None = None
                 try:
@@ -3425,7 +3584,21 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "edit_file":
                         p = str(args.get("path", ""))
-                        if await self._is_protected_in_container(environment, p):
+                        if (
+                            (has_gui_api or has_x11)
+                            and gui_mutated_since_verify
+                            and not gui_verify_blocked_once
+                            and _is_answer_json_write_call(fn_name, args)
+                        ):
+                            gui_verify_blocked_once = True
+                            tool_text = (
+                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI SỬA `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
+                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
+                                "rồi mới cập nhật `answer.json`."
+                            )
+                            ws_index.record_action(step_idx, "edit_file answer.json soft-blocked pending GUI verify")
+                            consecutive_errors = 0
+                        elif await self._is_protected_in_container(environment, p):
                             tool_text = f"CHẶN SỬA TỆP GỐC (g.gate): `{p}` nằm trong thư mục dữ liệu gốc được bảo vệ."
                             consecutive_errors += 1
                             noise_this = True
@@ -4266,6 +4439,23 @@ class VNPTBuilderAgent(BaseAgent):
                             for pi in sorted(pinned_key_to_idx.values())
                             if pi < len(messages)
                         )
+                        if (
+                            is_batch_gui_task
+                            and not finish_plan_warned
+                            and (time.monotonic() - t0) < 470.0
+                            and "plan" in pinned_key_to_idx
+                            and "[ ]" in str(messages[pinned_key_to_idx["plan"]].get("content") or "")
+                        ):
+                            finish_plan_warned = True
+                            tool_text = (
+                                "NHẮC TRƯỚC KHI `finish`: Trong `key='plan'` vẫn còn mục `[ ]` chưa hoàn thành. "
+                                "Hãy kiểm tra lại danh sách thật trên app xem đã xử lý xong hết chưa, cập nhật `[x]` và `answer.json`, rồi gọi `finish` lại."
+                            )
+                            ws_index.record_action(step_idx, "finish soft-warned unfinished [ ] in plan")
+                            consecutive_errors = 0
+                            traj_obs.append({"content": tool_text})
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                            continue
                         surf_lbl = detect_surface_type(
                             f"{'gui_api ' if has_gui_api else ''}{'x11 ' if has_x11 else ''}{' '.join(probe_hosts)}",
                             instruction,

@@ -55,6 +55,7 @@ from .png_grid import (
     THUMB_W,
     TILE_COLS,
     TILE_ROWS,
+    check_batch_surprise,
     classify_screen_change,
     compute_dhash64,
     compute_frame_diff_pct,
@@ -67,6 +68,7 @@ from .png_grid import (
     hamming_distance,
     overlay_data_url_grid,
     overlay_png_grid,
+    stitch_scroll_frames,
 )
 from .skills import (
     SKILLS,

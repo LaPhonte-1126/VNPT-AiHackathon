@@ -1010,3 +1010,117 @@ def overlay_data_url_grid(
         return data_url, w, h, thumb, False
     b64 = base64.b64encode(out_bytes).decode("ascii")
     return prefix + b64, w, h, thumb, True
+
+
+def stitch_scroll_frames(
+    frames: list[bytes],
+    *,
+    max_height: int = 2160,
+    use_pil: bool | None = None,
+) -> tuple[bytes, int, int, bool]:
+    """Stitch 1..4 scroll screenshots into one readable image (no grid overlay).
+
+    - 1 frame: returns the frame as-is.
+    - 2 frames: vertical stack scaled to fit `max_height`.
+    - 3-4 frames: balanced 2x2 grid with crisp P1..P4 corner labels for VLM legibility.
+    Falls back to returning the last frame when Pillow is unavailable.
+    """
+    valid = [f for f in frames if f and f.startswith(_PNG_SIG)]
+    if not valid:
+        return b"", 0, 0, False
+    valid = valid[:4]
+    if len(valid) == 1:
+        if _should_use_pil(use_pil):
+            try:
+                with Image.open(io.BytesIO(valid[0])) as im0:
+                    return valid[0], im0.size[0], im0.size[1], True
+            except Exception:
+                pass
+        return valid[0], 0, 0, True
+
+    if not _should_use_pil(use_pil):
+        return valid[-1], 0, 0, False
+
+    try:
+        imgs: list[Any] = []
+        for raw in valid:
+            with Image.open(io.BytesIO(raw)) as im:
+                imgs.append(im.convert("RGB"))
+        w0, h0 = imgs[0].size
+        n = len(imgs)
+        if n == 2:
+            cols, rows = 1, 2
+            canvas_w = w0
+            canvas_h = h0 * 2
+        else:
+            cols, rows = 2, 2
+            canvas_w = w0 * 2
+            canvas_h = h0 * 2
+
+        scale = 1.0
+        if canvas_h > max_height:
+            scale = min(scale, max_height / float(canvas_h))
+        tw = max(1, int(w0 * scale))
+        th = max(1, int(h0 * scale))
+        out_w = tw * cols
+        out_h = th * rows
+        canvas = Image.new("RGB", (out_w, out_h), (24, 24, 24))
+        draw = ImageDraw.Draw(canvas)
+        font = ImageFont.load_default()
+        for idx, im in enumerate(imgs):
+            r = idx // cols
+            c = idx % cols
+            tile = im if im.size == (tw, th) else im.resize((tw, th), Image.BILINEAR)
+            ox, oy = c * tw, r * th
+            canvas.paste(tile, (ox, oy))
+            lbl = f"P{idx + 1}"
+            draw.rectangle([ox + 2, oy + 2, ox + 26, oy + 16], fill=(0, 0, 0))
+            draw.text((ox + 6, oy + 3), lbl, fill=(255, 235, 0), font=font)
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG", compress_level=1)
+        return buf.getvalue(), out_w, out_h, True
+    except Exception:
+        return valid[-1], 0, 0, False
+
+
+def check_batch_surprise(
+    prev_png: bytes,
+    cur_png: bytes,
+    prev_xy: tuple[int, int] | None = None,
+    *,
+    expect_nav: bool = False,
+    use_pil: bool | None = None,
+) -> tuple[bool, str]:
+    """Detect surprise state during multi-step GUI batch execution (Abort-on-Surprise).
+
+    Returns `(should_abort, reason)`:
+      - `no_change`: screen stayed frozen (`mean_l1 < 0.2` and `roi_changed_frac_full < 0.005`).
+      - `unexpected_modal`: large sudden center change (`diff >= 18%`) when not expecting page nav.
+    """
+    if not prev_png or not cur_png:
+        return False, ""
+    if prev_png == cur_png:
+        return True, "no_change(identical)"
+    d1 = _decode_png_rgb(prev_png, use_pil=use_pil)
+    d2 = _decode_png_rgb(cur_png, use_pil=use_pil)
+    if d1 is None or d2 is None:
+        return False, ""
+    w1, h1, rgb1 = d1
+    w2, h2, rgb2 = d2
+    if (w1, h1) != (w2, h2):
+        return False, ""
+    th1 = _compute_thumb(w1, h1, rgb1)
+    th2 = _compute_thumb(w2, h2, rgb2)
+    mean_l1 = _thumb_mean_l1(th1, th2)
+    diff_pct = compute_frame_diff_pct(th1, th2) or 0.0
+    roi_frac = 0.0
+    if prev_xy is not None:
+        r1 = _extract_roi_bytes(w1, h1, rgb1, prev_xy, radius=ROI_RADIUS)
+        r2 = _extract_roi_bytes(w2, h2, rgb2, prev_xy, radius=ROI_RADIUS)
+        rd, _ = compute_roi_stats(r1, r2, use_pil=use_pil)
+        roi_frac = (rd or 0.0) / 100.0
+    if mean_l1 < 0.2 and roi_frac < 0.005:
+        return True, f"no_change(l1={mean_l1:.2f},roi={roi_frac * 100:.2f}%)"
+    if not expect_nav and diff_pct >= 18.0:
+        return True, f"unexpected_modal(diff={diff_pct:.1f}%)"
+    return False, ""
