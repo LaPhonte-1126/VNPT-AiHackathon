@@ -302,7 +302,7 @@ Nguyên tắc cốt lõi:
    - `http_forms(html)` (bóc `<form>`, method, input ẩn/CSRF), `extract_tables(html)` (bóc bảng HTML thành list dict)
    - `HttpSession(cookie=None)` (giữ `CookieJar` qua các bước đăng nhập/CSRF; `get`/`post_form` trả `(status, text)`, `get_json`/`post_json` trả `(status, data)`, `get_all_pages(url, items_key='items', limit=100)` tự lặp hết mọi trang theo `nextOffset`/`offset`/`page`/`next` trả `(status, list)`, `post(url, data=None, json=None)` tự phân nhánh), `http_get(url, cookie)` trả `(status, text)`
 4. **Ghim quy chế bằng `pin_fact(key, fact)`:** ngay sau khi đọc yêu cầu, quy chế hoặc bảng số liệu nguồn (biên bản, danh sách mã, mức thuế), ghim trọn cả điều kiện lẫn các dòng số liệu kèm khóa ngắn (vd: `key="thue"`, `key="bien_ban"`) để không phải đọc lại sau khi lịch sử được nén. Nếu có cập nhật thì ghim lại cùng `key` để thay bản cũ.
-5. **Sửa cục bộ bằng `edit_file`:** khi chỉ cần chỉnh một đoạn nhỏ trong script dài, ưu tiên `edit_file` thay vì ghi đè toàn bộ tệp bằng `write_file`.
+5. **Ghi/sửa script Python gọn bằng `write_file`/`edit_file` + `verify_cmd`:** khi tạo hoặc sửa `.py`, luôn kèm `verify_cmd="python3 <đường_dẫn>"` để kiểm tra ngay trong cùng 1 lượt (không tách thêm lượt `run_bash` riêng). Tránh viết code nhiều dòng trong `python3 -c "..."` (dễ vỡ dấu ngoặc); khi chỉ cần chỉnh vài dòng, ưu tiên `edit_file` (hỗ trợ mảng `edits`).
 6. **Tối ưu tốc độ (mục tiêu dưới 3 phút/bài):**
    - Gọi nhiều `read_file` độc lập trong cùng một lượt và gom bước đọc/tính toán/kiểm tra vào một script Python gọn thay vì chạy từng lệnh lẻ.
    - Dùng `run_parallel` khi cần chạy đồng thời 2–4 lệnh đọc/kiểm tra độc lập.

@@ -503,6 +503,19 @@ def _extract_probe_surfaces(raw: str) -> tuple[bool, bool, bool]:
     return False, True, True
 
 
+def _extract_probe_hosts(raw: str) -> list[str]:
+    """Extract non-localhost hostnames from ENV_PROBE_CMD output."""
+    if "___VNPT_ENV___" not in raw:
+        return []
+    _, probe_part = raw.split("___VNPT_ENV___", 1)
+    for line in probe_part.splitlines():
+        if line.startswith("HOSTS="):
+            val = line.split("=", 1)[1].strip()
+            if val and val != "none":
+                return [h.strip() for h in val.split(",") if h.strip()]
+    return []
+
+
 _OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s'\"`,;)\]>]+")
 
 
@@ -595,6 +608,8 @@ def _error_hint(combined: str) -> str:
     cl = (combined or "").lower()
     if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
+    if "syntaxerror" in cl and 'file "<string>"' in cl:
+        return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy lưu bằng `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
     return ""
 
 
@@ -899,7 +914,7 @@ def _select_route_v3(
     if escalate_next or consecutive_errors >= 2 or saw_image_next or (step_idx == 1 and is_complex_task):
         return models["pro"], True, False
 
-    if mode == "balanced" and last_tool_name in ("edit_file", "write_file"):
+    if mode == "balanced" and last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
         lp = str((last_tool_args or {}).get("path", "")).lower()
         if lp.endswith(".py"):
             return models["pro"], True, False
@@ -1480,6 +1495,8 @@ class VNPTBuilderAgent(BaseAgent):
         cache: dict[tuple[str, int, str, str], str] | None = None,
     ) -> tuple[str, int, int]:
         """Semantic extraction via chunked LLM calls with retry/backoff and caching."""
+        if len((text or "").strip()) <= 6000:
+            return f"[Toàn văn tệp ngắn ({len(text)} ký tự) — trả nguyên văn để giữ đủ quy định/con số.]\n{text.strip()}", 0, 0
         focus = query.strip() if query else instruction[:400]
         edge_hash = hashlib.sha1((text[:500] + text[-500:]).encode("utf-8", "ignore")).hexdigest()[:12]
         cache_key = (path, len(text), focus, edge_hash)
@@ -1879,6 +1896,52 @@ class VNPTBuilderAgent(BaseAgent):
         results = await asyncio.gather(*(_one(i + 1, c) for i, c in enumerate(cmds)))
         return f"PARALLEL_DONE count={len(cmds)} concurrency={max_c}\n" + "\n".join(results)
 
+    async def _probe_web_apis(self, env: BaseEnvironment, hosts: list[str]) -> str:
+        """One-shot zero-token API discovery for web/biz-app tasks with /app/.session."""
+        local_hosts = [h for h in hosts if h.endswith(".local") and "gui" not in h.lower()][:3]
+        if not local_hosts:
+            return ""
+        hosts_json = json.dumps(local_hosts, ensure_ascii=False)
+        py = (
+            "import json, os, re, urllib.request\n"
+            "if not os.path.exists('/app/.session'): raise SystemExit(0)\n"
+            "ck = open('/app/.session', encoding='utf-8', errors='replace').read().strip()\n"
+            "if not ck: raise SystemExit(0)\n"
+            f"hosts = json.loads({hosts_json!r})\n"
+            "hdr = {'Cookie': ck}\n"
+            "for h in hosts:\n"
+            "  for port in (8080, 80, 8000):\n"
+            "    base = f'http://{h}:{port}' if port != 80 else f'http://{h}'\n"
+            "    try:\n"
+            "      req = urllib.request.Request(base + '/', headers=hdr)\n"
+            "      with urllib.request.urlopen(req, timeout=3) as r:\n"
+            "        html = r.read().decode('utf-8', 'replace')\n"
+            "      if r.status >= 400: continue\n"
+            "      srcs = re.findall(r'src=[\"\']([^\"\']+\\.js[^\"\']*)[\"\']', html)\n"
+            "      eps = set(re.findall(r'/api/[A-Za-z0-9_/{}/\\-]+', html))\n"
+            "      methods = set()\n"
+            "      for src in srcs[:4]:\n"
+            "        js_url = src if src.startswith('http') else base + (src if src.startswith('/') else '/' + src)\n"
+            "        try:\n"
+            "          r2 = urllib.request.urlopen(urllib.request.Request(js_url, headers=hdr), timeout=4)\n"
+            "          js = r2.read().decode('utf-8', 'replace')\n"
+            "          for m in re.findall(r'/api/[A-Za-z0-9_/{}/\\-]+', js):\n"
+            "            if not m.endswith('...'): eps.add(m.rstrip('/'))\n"
+            "          for mt in re.findall(r'method\\s*:\\s*[\"\'](GET|POST|PUT|PATCH|DELETE)[\"\']', js, re.I):\n"
+            "            methods.add(mt.upper())\n"
+            "        except Exception: pass\n"
+            "      if eps:\n"
+            "        ep_list = sorted(eps)[:35]\n"
+            "        print(f'BASE={base} COOKIE_FILE=/app/.session METHODS={\",\".join(sorted(methods) or [\"GET\",\"POST\"])}')\n"
+            "        print('ENDPOINTS=' + ', '.join(ep_list))\n"
+            "        raise SystemExit(0)\n"
+            "    except Exception: continue\n"
+        )
+        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=12)
+        if rc != 0 or not out.strip():
+            return ""
+        return out.strip()[:1200]
+
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
@@ -1899,12 +1962,17 @@ class VNPTBuilderAgent(BaseAgent):
         ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
         probe_files = _extract_probe_files(probe_raw)
         surf_probed, has_gui_api, has_x11 = _extract_probe_surfaces(probe_raw)
+        probe_hosts = _extract_probe_hosts(probe_raw)
+        api_map = ""
+        if probe_hosts and "session=/app/.session" in env_intro:
+            api_map = await self._probe_web_apis(environment, probe_hosts)
         expected_outputs = _extract_expected_outputs(instruction)
 
         user_intro = (
             f"### Nhiệm vụ:\n{instruction}\n\n"
             f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
+            + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Hãy dùng `read_file` cho mọi loại tệp và ghim quy chế bằng `pin_fact`."
         )
         messages: list[dict[str, Any]] = [
