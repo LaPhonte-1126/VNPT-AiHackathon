@@ -348,9 +348,9 @@ Nguyên tắc cốt lõi:
         ops.append("- Song song/nền: `run_parallel` (2–4 lệnh ngắn độc lập), `start_job` (tác vụ nặng dưới nền, tự báo khi xong; `check_jobs`/`kill_job`).")
     ops.append("- Web/API: bám `api_map`, đọc form bằng `http_forms()`, dùng `get_all_pages` và đối chiếu `len(items) == total`; không gửi lại thao tác ghi đã thành công; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
-        ops.append("- GUI: đọc PDF/DOCX quy chế và ghim `key='policy'` + lập danh sách mục tiêu vào `key='plan'` ở bước 1–2 trước khi bấm; ghi tiến độ vào `key='gui_state'`. Theo dõi `[MÀN HÌNH: S#->S#]`, không bấm lặp tọa độ/phím báo `(KHÔNG đổi)` hoặc `(LẶP S#)`.")
+        ops.append("- GUI: ảnh có lưới 100px viền ngoài + chữ thập rỗng ĐỎ tại click gần nhất; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%` (`<2%` thường chưa chuyển trang). Ghim quy chế vào `key='policy'`, lập mục tiêu vào `key='plan'` ở bước 1–2, lưu số liệu màn hình vào `key='gui_state'`; không bấm lặp báo `(KHÔNG đổi)`/`(LẶP S#)`.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong mảng `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`dy` trong `[-10, 10]`, `!=0`, không `dx`), `key` dùng mảng `\"keys\"` (không phóng to `Ctrl+Plus`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong mảng `actions` dùng `\"type\"`; mở link `<a>` hoặc khi click trượt (`diff<2%`) thử `Ctrl+F → mã → Esc → Enter`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:
         ops.append("- `x11_gui`: dùng `actions=[{\"action\":...}]`; cấm `pkill Xvfb` hoặc xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))

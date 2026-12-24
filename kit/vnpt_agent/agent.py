@@ -103,13 +103,19 @@ from .helper import (
     build_text_read_py,
     build_verifier_messages,
     can_spawn_job,
+    compute_frame_diff_pct,
     detect_surface_type,
     extract_probe_dossier,
     extract_probe_images,
     format_job_notifications,
     format_mutation_receipts,
+    match_runtime_skill_hint,
+    needs_visual_detail,
+    overlay_data_url_grid,
     parse_resource_probe,
     parse_verifier_verdict,
+    render_skill_block,
+    select_skills,
     should_run_red_team,
 )
 from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS, build_system_prompt
@@ -313,7 +319,30 @@ class VNPTBuilderAgent(BaseAgent):
         *,
         click_xy: tuple[int, int] | None = None,
         max_dim: int = 1280,
+        thumb_out: list[bytes] | None = None,
+        prev_frame: tuple[int, int, bytes] | None = None,
+        frame_out: list[tuple[int, int, bytes]] | None = None,
+        roi_diff_out: list[float] | None = None,
     ) -> tuple[str | None, str]:
+        data_url, info = await self._read_image_data_url(env, raw_path, max_dim=max_dim)
+        if data_url and data_url.startswith("data:image/png;base64,"):
+            try:
+                ov_url, w, h, thumb, ok = overlay_data_url_grid(
+                    data_url,
+                    click_xy=click_xy,
+                    step=100,
+                    prev_frame=prev_frame,
+                    frame_out=frame_out,
+                    roi_diff_out=roi_diff_out,
+                )
+                if ok:
+                    if thumb_out is not None and thumb is not None:
+                        thumb_out.append(thumb)
+                    mark = f", chữ thập đỏ @({int(click_xy[0])},{int(click_xy[1])})" if click_xy is not None else ""
+                    return ov_url, f"Đã tải ảnh {raw_path} ({w}x{h}, lưới 100px{mark})"
+            except Exception:
+                pass
+        # Fallback for non-PNG screenshots or unexpected host overlay errors.
         read_path = raw_path
         try:
             ov_py = build_grid_overlay_py(raw_path, grid_path, click_xy=click_xy)
@@ -322,6 +351,8 @@ class VNPTBuilderAgent(BaseAgent):
                 read_path = grid_path
         except Exception:
             read_path = raw_path
+        if read_path == raw_path and data_url:
+            return data_url, info
         return await self._read_image_data_url(env, read_path, max_dim=max_dim)
 
     async def _run_x11_gui(
@@ -332,6 +363,10 @@ class VNPTBuilderAgent(BaseAgent):
         display: str = ":99",
         click_xy: tuple[int, int] | None = None,
         raw_hash_out: list[str] | None = None,
+        thumb_out: list[bytes] | None = None,
+        prev_frame: tuple[int, int, bytes] | None = None,
+        frame_out: list[tuple[int, int, bytes]] | None = None,
+        roi_diff_out: list[float] | None = None,
     ) -> tuple[str, str | None]:
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
@@ -387,7 +422,15 @@ class VNPTBuilderAgent(BaseAgent):
         data_url = None
         if "SHOT_OK" in out:
             data_url, info = await self._overlay_grid_and_read(
-                env, "/tmp/x11_shot.png", "/tmp/x11_shot_grid.png", click_xy=click_xy, max_dim=1280,
+                env,
+                "/tmp/x11_shot.png",
+                "/tmp/x11_shot_grid.png",
+                click_xy=click_xy,
+                max_dim=1280,
+                thumb_out=thumb_out,
+                prev_frame=prev_frame,
+                frame_out=frame_out,
+                roi_diff_out=roi_diff_out,
             )
             out = f"{out.strip()}\n{info}"
         return _truncate(out.strip() or "(x11_gui ok)", 1500), data_url
@@ -470,10 +513,13 @@ class VNPTBuilderAgent(BaseAgent):
     def _gui_desktop_payload(item: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         raw_action = str(item.get("action") or item.get("type") or "screenshot").strip().lower()
         action_alias = {
+            "single_click": ("click", "left"),
             "left_click": ("click", "left"),
             "right_click": ("click", "right"),
             "middle_click": ("click", "middle"),
             "doubleclick": ("double_click", None),
+            "triple_click": ("double_click", None),
+            "hover": ("move", None),
         }
         if raw_action in action_alias:
             action, alias_btn = action_alias[raw_action]
@@ -552,6 +598,10 @@ class VNPTBuilderAgent(BaseAgent):
         *,
         click_xy: tuple[int, int] | None = None,
         raw_hash_out: list[str] | None = None,
+        thumb_out: list[bytes] | None = None,
+        prev_frame: tuple[int, int, bytes] | None = None,
+        frame_out: list[tuple[int, int, bytes]] | None = None,
+        roi_diff_out: list[float] | None = None,
     ) -> tuple[str, str | None]:
         """Override gui_desktop to match strict gui.local:8000 schema and support batch `actions`."""
         raw_actions = args.get("actions")
@@ -597,7 +647,15 @@ class VNPTBuilderAgent(BaseAgent):
         data_url = None
         if need_shot and "SHOT_OK" in out:
             data_url, shot_info = await self._overlay_grid_and_read(
-                env, "/tmp/gui_shot.png", "/tmp/gui_shot_grid.png", click_xy=click_xy, max_dim=1280,
+                env,
+                "/tmp/gui_shot.png",
+                "/tmp/gui_shot_grid.png",
+                click_xy=click_xy,
+                max_dim=1280,
+                thumb_out=thumb_out,
+                prev_frame=prev_frame,
+                frame_out=frame_out,
+                roi_diff_out=roi_diff_out,
             )
             out = (out.strip() + "\n" + shot_info).strip()
         return out.strip() or "(gui_desktop ok)", data_url
@@ -2042,23 +2100,23 @@ class VNPTBuilderAgent(BaseAgent):
 
         gui_state_hint = ""
         if has_gui_api or has_x11:
-            extra_parts: list[str] = []
-            if has_gui_api:
-                extra_parts.append(
-                    "Schema `gui_desktop`: gọi đơn lẻ dùng tham số cấp trên `\"action\"`, bên trong từng phần tử của mảng `\"actions\"` bắt buộc dùng `\"type\"` (không `\"action\"`); "
-                    "`scroll` chỉ nhận `x,y,dy` (`dy` trong `[-10, 10]`, `!=0`, không `dx`), `key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi). Không bấm `Ctrl+Plus`/`Ctrl+-` phóng to (gây lệch tọa độ)."
-                )
-            if has_x11:
-                extra_parts.append(
-                    "Với `x11_gui`: CẤM chạy `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` / `/tmp/.X11-unix`."
-                )
+            schema_note = (
+                " Schema `gui_desktop`: gọi đơn lẻ dùng tham số cấp trên `\"action\"`, trong mảng `actions` bắt buộc dùng `\"type\"`."
+                if has_gui_api else ""
+            )
             gui_state_hint = (
                 "### Lập kế hoạch & ghi nhớ trạng thái GUI:\n"
-                "Trước khi duyệt/từ chối/chỉnh sửa hàng loạt, BẮT BUỘC ghim quy chế vào `key='policy'` (không quay lại đọc lại PDF đã ghim) rồi gọi `pin_fact(key='plan', ...)` liệt kê rõ **từng phiếu/mục cần xử lý** kèm trạng thái `[ ]`/`[x]` và cập nhật vào `key='plan'` sau mỗi mục xong (gồm cả `key='gui_state'` nếu cần lưu số liệu màn hình). "
-                "Ảnh chụp cũ sẽ tự rút gọn còn nhãn `[b#, S#->S#]`. Luôn kiểm tra `[MÀN HÌNH: S#->S#]` và mục `GUI không đổi/lặp` ở cuối prompt "
-                "— KHÔNG bấm lặp tọa độ/phím báo `(KHÔNG đổi)` hoặc `(LẶP S#)`. "
-                + " ".join(extra_parts) + "\n"
+                "Trước khi duyệt/từ chối/chỉnh sửa hàng loạt, ghim quy chế vào `key='policy'` (không đọc lại PDF đã ghim) rồi gọi `pin_fact(key='plan', ...)` liệt kê từng mục `[ ]`/`[x]` và cập nhật sau mỗi mục (lưu số liệu màn hình vào `key='gui_state'`). "
+                "Theo dõi `[MÀN HÌNH: S#->S#]` và `diff%` — KHÔNG bấm lặp tọa độ/phím báo `(KHÔNG đổi)`, `(đổi nhỏ)` hay `(LẶP S#)`."
+                + schema_note + "\n"
             )
+
+        skill_keys = select_skills(
+            dossier={**dossier, "images": probe_imgs},
+            instruction=instruction,
+            api_map=api_map,
+        )
+        skill_block = render_skill_block(skill_keys)
 
         vision_hint = ""
         if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
@@ -2075,6 +2133,7 @@ class VNPTBuilderAgent(BaseAgent):
             f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
             + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
+            + (f"### Kỹ năng phù hợp:\n{skill_block}\n" if skill_block else "")
             + gui_api_hint
             + gui_policy_hint
             + gui_state_hint
@@ -2111,6 +2170,11 @@ class VNPTBuilderAgent(BaseAgent):
         ok_cmd_steps: dict[str, int] = {}
         last_gui_sig: str | None = None
         last_gui_img_sig: str | None = None
+        last_gui_thumb: bytes | None = None
+        last_gui_frame: tuple[int, int, bytes] | None = None
+        last_gui_diff_pct: float | None = None
+        micro_diff_streak = 0
+        visual_detail_task = needs_visual_detail(instruction)
         screen_id_map: dict[str, str] = {}
         seen_gui_transitions: set[tuple[str, str, str]] = set()
         recent_gui_img_sigs: list[str] = []
@@ -2315,8 +2379,13 @@ class VNPTBuilderAgent(BaseAgent):
                     and last_gui_nav_only
                     and gui_stuck_count == 0
                     and unchanged_img_count == 0
+                    and micro_diff_streak < 2
                     and not finalize_mode
                     and not force_medium_next
+                    and (
+                        not visual_detail_task
+                        or (last_gui_diff_pct is not None and last_gui_diff_pct < 8.0)
+                    )
                 )
                 active_model, use_pro_effort, force_tool = _select_route_v3(
                     models,
@@ -3112,6 +3181,9 @@ class VNPTBuilderAgent(BaseAgent):
                             rem_gui = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             cap_gui = min(15.0 if finalize_mode else 45.0, rem_gui)
                             raw_hash_g: list[str] = []
+                            thumb_g: list[bytes] = []
+                            frame_g: list[tuple[int, int, bytes]] = []
+                            roi_diff_g: list[float] = []
                             try:
                                 tool_text, data_url = await asyncio.wait_for(
                                     self._run_gui_desktop(
@@ -3119,6 +3191,10 @@ class VNPTBuilderAgent(BaseAgent):
                                         args,
                                         click_xy=cur_gui_xy or last_gui_click_xy,
                                         raw_hash_out=raw_hash_g,
+                                        thumb_out=thumb_g,
+                                        prev_frame=last_gui_frame,
+                                        frame_out=frame_g,
+                                        roi_diff_out=roi_diff_g,
                                     ),
                                     timeout=cap_gui,
                                 )
@@ -3129,6 +3205,9 @@ class VNPTBuilderAgent(BaseAgent):
                                 if img_sig == last_gui_img_sig and is_action_g:
                                     await asyncio.sleep(0.6)
                                     settle_hash_g: list[str] = []
+                                    settle_thumb_g: list[bytes] = []
+                                    settle_frame_g: list[tuple[int, int, bytes]] = []
+                                    settle_roi_g: list[float] = []
                                     try:
                                         _, settle_url = await asyncio.wait_for(
                                             self._run_gui_desktop(
@@ -3136,18 +3215,47 @@ class VNPTBuilderAgent(BaseAgent):
                                                 {"action": "screenshot", "take_screenshot": True},
                                                 click_xy=cur_gui_xy or last_gui_click_xy,
                                                 raw_hash_out=settle_hash_g,
+                                                thumb_out=settle_thumb_g,
+                                                prev_frame=last_gui_frame,
+                                                frame_out=settle_frame_g,
+                                                roi_diff_out=settle_roi_g,
                                             ),
                                             timeout=10.0,
                                         )
                                         if settle_url:
                                             data_url = settle_url
                                             img_sig = settle_hash_g[0] if settle_hash_g else f"{len(data_url)}:{data_url[-64:]}"
+                                            if settle_thumb_g:
+                                                thumb_g = settle_thumb_g
+                                            if settle_frame_g:
+                                                frame_g = settle_frame_g
+                                            if settle_roi_g:
+                                                roi_diff_g = settle_roi_g
                                     except asyncio.TimeoutError:
                                         pass
+                                cur_thumb_g = thumb_g[-1] if thumb_g else None
+                                diff_pct_g = compute_frame_diff_pct(last_gui_thumb, cur_thumb_g)
+                                roi_pct_g = roi_diff_g[-1] if roi_diff_g else None
+                                roi_changed_g = roi_pct_g is not None and roi_pct_g >= 0.15
                                 state_pair_g, status_g, is_noop_g = _note_gui_screen(
                                     "gui_desktop", step_idx, args, img_sig, last_gui_img_sig, is_action_g,
                                 )
-                                tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g})]"
+                                is_micro_g = bool(
+                                    is_action_g
+                                    and img_sig != last_gui_img_sig
+                                    and diff_pct_g is not None
+                                    and diff_pct_g < 2.0
+                                    and not roi_changed_g
+                                )
+                                diff_note_g = ""
+                                if diff_pct_g is not None:
+                                    if is_micro_g:
+                                        diff_note_g = f", đổi nhỏ {diff_pct_g:.1f}%"
+                                    elif roi_changed_g and diff_pct_g < 2.0:
+                                        diff_note_g = f", diff={diff_pct_g:.1f}%, roi={roi_pct_g:.2f}%"
+                                    else:
+                                        diff_note_g = f", diff={diff_pct_g:.1f}%"
+                                tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g}{diff_note_g})]"
                                 if is_noop_g:
                                     tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
                                 pending_images.append((f"gui_desktop_screenshot [b{step_idx}, {state_pair_g}]", data_url))
@@ -3159,12 +3267,28 @@ class VNPTBuilderAgent(BaseAgent):
                                 if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1
+                                    micro_diff_streak = 0
                                     if gui_stuck_count >= 2:
                                         tool_text += "\nCẢNH BÁO: Màn hình KHÔNG ĐỔI hoặc lặp lại ảnh cũ sau thao tác GUI — hãy dùng `PageDown`/`End`/`Ctrl+F` hoặc đổi vị trí thao tác."
                                         escalate_next = True
+                                elif is_micro_g:
+                                    unchanged_img_count = 0
+                                    micro_diff_streak += 1
+                                    if micro_diff_streak >= 2:
+                                        gui_stuck_count += 1
+                                        escalate_next = True
+                                    hint_g = match_runtime_skill_hint(
+                                        is_gui=True,
+                                        diff_pct=diff_pct_g,
+                                        micro_diff_streak=micro_diff_streak,
+                                        has_gui_api=True,
+                                    )
+                                    if hint_g:
+                                        tool_text += f"\n{hint_g}"
                                 else:
                                     unchanged_img_count = 0
                                     gui_stuck_count = 0
+                                    micro_diff_streak = 0
                                 if consec_single_scroll >= 2:
                                     tool_text += "\nGỢI Ý: Đã cuộn đơn lẻ nhiều bước — hãy gộp `actions=[...]` hoặc dùng phím `PageDown`/`End`/`Ctrl+F` để nhanh hơn."
                                 recent_gui_img_sigs.append(img_sig)
@@ -3175,6 +3299,11 @@ class VNPTBuilderAgent(BaseAgent):
                                     recent_gui_states.pop(0)
                                 if cur_gui_xy is not None:
                                     last_gui_click_xy = cur_gui_xy
+                                if cur_thumb_g is not None:
+                                    last_gui_thumb = cur_thumb_g
+                                if frame_g:
+                                    last_gui_frame = frame_g[-1]
+                                last_gui_diff_pct = diff_pct_g
                                 last_gui_sig, last_gui_img_sig = call_sig, img_sig
                             elif not need_shot_g and not tool_text.startswith("gui_desktop lỗi"):
                                 entry_g = ws_index.record_gui_click(step_idx, args, outcome="OK (không chụp)")
@@ -3259,6 +3388,9 @@ class VNPTBuilderAgent(BaseAgent):
                         rem_x11 = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                         cap_x11 = min(15.0 if finalize_mode else 30.0, rem_x11)
                         raw_hash_x: list[str] = []
+                        thumb_x: list[bytes] = []
+                        frame_x: list[tuple[int, int, bytes]] = []
+                        roi_diff_x: list[float] = []
                         try:
                             tool_text, data_url = await asyncio.wait_for(
                                 self._run_x11_gui(
@@ -3267,6 +3399,10 @@ class VNPTBuilderAgent(BaseAgent):
                                     display=x11_display,
                                     click_xy=cur_xy or last_click_xy,
                                     raw_hash_out=raw_hash_x,
+                                    thumb_out=thumb_x,
+                                    prev_frame=last_gui_frame,
+                                    frame_out=frame_x,
+                                    roi_diff_out=roi_diff_x,
                                 ),
                                 timeout=cap_x11,
                             )
@@ -3278,6 +3414,9 @@ class VNPTBuilderAgent(BaseAgent):
                             if img_sig == last_gui_img_sig and is_action:
                                 await asyncio.sleep(0.6)
                                 settle_hash_x: list[str] = []
+                                settle_thumb_x: list[bytes] = []
+                                settle_frame_x: list[tuple[int, int, bytes]] = []
+                                settle_roi_x: list[float] = []
                                 try:
                                     _, settle_url = await asyncio.wait_for(
                                         self._run_x11_gui(
@@ -3286,18 +3425,47 @@ class VNPTBuilderAgent(BaseAgent):
                                             display=x11_display,
                                             click_xy=cur_xy or last_click_xy,
                                             raw_hash_out=settle_hash_x,
+                                            thumb_out=settle_thumb_x,
+                                            prev_frame=last_gui_frame,
+                                            frame_out=settle_frame_x,
+                                            roi_diff_out=settle_roi_x,
                                         ),
                                         timeout=10.0,
                                     )
                                     if settle_url:
                                         data_url = settle_url
                                         img_sig = settle_hash_x[0] if settle_hash_x else f"{len(data_url)}:{data_url[-64:]}"
+                                        if settle_thumb_x:
+                                            thumb_x = settle_thumb_x
+                                        if settle_frame_x:
+                                            frame_x = settle_frame_x
+                                        if settle_roi_x:
+                                            roi_diff_x = settle_roi_x
                                 except asyncio.TimeoutError:
                                     pass
+                            cur_thumb_x = thumb_x[-1] if thumb_x else None
+                            diff_pct_x = compute_frame_diff_pct(last_gui_thumb, cur_thumb_x)
+                            roi_pct_x = roi_diff_x[-1] if roi_diff_x else None
+                            roi_changed_x = roi_pct_x is not None and roi_pct_x >= 0.15
                             state_pair_x, status_x, is_noop_x = _note_gui_screen(
                                 "x11_gui", step_idx, args, img_sig, last_gui_img_sig, is_action,
                             )
-                            tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x})]"
+                            is_micro_x = bool(
+                                is_action
+                                and img_sig != last_gui_img_sig
+                                and diff_pct_x is not None
+                                and diff_pct_x < 2.0
+                                and not roi_changed_x
+                            )
+                            diff_note_x = ""
+                            if diff_pct_x is not None:
+                                if is_micro_x:
+                                    diff_note_x = f", đổi nhỏ {diff_pct_x:.1f}%"
+                                elif roi_changed_x and diff_pct_x < 2.0:
+                                    diff_note_x = f", diff={diff_pct_x:.1f}%, roi={roi_pct_x:.2f}%"
+                                else:
+                                    diff_note_x = f", diff={diff_pct_x:.1f}%"
+                            tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x}{diff_note_x})]"
                             if is_noop_x:
                                 tool_text += " — KHÔNG lặp lại thao tác/tọa độ/phím này."
                             pending_images.append((f"x11_screenshot [b{step_idx}, {state_pair_x}]", data_url))
@@ -3305,6 +3473,7 @@ class VNPTBuilderAgent(BaseAgent):
                             consecutive_errors = 0
                             if is_action and img_sig == last_gui_img_sig:
                                 unchanged_img_count += 1
+                                micro_diff_streak = 0
                                 if call_sig == last_gui_sig:
                                     gui_stuck_count += 1
                                 if unchanged_img_count >= 2 or gui_stuck_count >= 2:
@@ -3313,9 +3482,24 @@ class VNPTBuilderAgent(BaseAgent):
                                         "(kể cả lệch tọa độ nhẹ). Hãy đổi sang cuộn, phím Tab/Enter/PageDown hoặc kiểm tra vùng click."
                                     )
                                     escalate_next = True
+                            elif is_micro_x:
+                                unchanged_img_count = 0
+                                micro_diff_streak += 1
+                                if micro_diff_streak >= 2:
+                                    gui_stuck_count += 1
+                                    escalate_next = True
+                                hint_x = match_runtime_skill_hint(
+                                    is_gui=True,
+                                    diff_pct=diff_pct_x,
+                                    micro_diff_streak=micro_diff_streak,
+                                    has_gui_api=False,
+                                )
+                                if hint_x:
+                                    tool_text += f"\n{hint_x}"
                             else:
                                 unchanged_img_count = 0
                                 gui_stuck_count = 0
+                                micro_diff_streak = 0
                             img_changed_x = img_sig not in recent_gui_img_sigs
                             nav_only_x = all(_is_gui_nav_action(a) for a in seq_x)
                             last_gui_nav_only = bool(is_action and img_changed_x and nav_only_x)
@@ -3327,6 +3511,11 @@ class VNPTBuilderAgent(BaseAgent):
                                 recent_gui_states.pop(0)
                             if cur_xy is not None:
                                 last_click_xy = cur_xy
+                            if cur_thumb_x is not None:
+                                last_gui_thumb = cur_thumb_x
+                            if frame_x:
+                                last_gui_frame = frame_x[-1]
+                            last_gui_diff_pct = diff_pct_x
                             last_gui_sig, last_gui_img_sig = call_sig, img_sig
                         elif not need_shot_x and not tool_text.startswith("x11_gui lỗi"):
                             entry_x = ws_index.record_gui_click(step_idx, args, outcome="OK (không chụp)")

@@ -48,6 +48,24 @@ from .inspectors import (
     format_job_notifications,
     parse_resource_probe,
 )
+from .png_grid import (
+    ROI_RADIUS,
+    THUMB_H,
+    THUMB_W,
+    compute_frame_diff_pct,
+    compute_roi_changed,
+    compute_roi_diff_pct,
+    extract_click_roi,
+    overlay_data_url_grid,
+    overlay_png_grid,
+)
+from .skills import (
+    SKILLS,
+    match_runtime_skill_hint,
+    needs_visual_detail,
+    render_skill_block,
+    select_skills,
+)
 from .probe import *  # noqa: F403
 from .probe import (
     _cap_timeout,
