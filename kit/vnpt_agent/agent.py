@@ -269,6 +269,35 @@ def _gui_seq_ends_with_clear_or_find(seq: list[dict[str, Any]]) -> bool:
     return had_clear or in_find
 
 
+def _gui_seq_is_submit_like(seq: list[dict[str, Any]], *, prev_had_type: bool = False) -> bool:
+    """True when a GUI sequence looks like a real Save/Approve/Reject submission."""
+    has_type = prev_had_type
+    has_click = False
+    for item in seq:
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act == "type":
+            has_type = True
+        elif act in ("click", "double_click"):
+            has_click = True
+        elif act == "key":
+            toks = set(_extract_key_tokens(item))
+            if ("enter" in toks or "return" in toks) and has_type:
+                return True
+            if ("ctrl" in toks or "control" in toks) and "s" in toks:
+                return True
+    return bool(has_type and has_click)
+
+
+def _strip_redundant_screenshots(seq: list[dict[str, Any]], take_shot: bool) -> list[dict[str, Any]]:
+    """Drop redundant screenshot actions when take_screenshot=True, keeping one if seq is all screenshots."""
+    if not take_shot or len(seq) <= 1:
+        return list(seq)
+    non_shots = [a for a in seq if str(a.get("type") or a.get("action") or "").strip().lower() != "screenshot"]
+    if non_shots:
+        return non_shots
+    return [seq[-1]]
+
+
 def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
     if fn_name in ("write_file", "edit_file"):
         p = str(args.get("path", "") or "").replace("\\", "/").lower()
@@ -278,7 +307,70 @@ def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
         if "answer.json" not in cmd:
             return False
         return any(tok in cmd for tok in (">", "write_text", "json.dump", ".write(", "tee ", "cp ", "mv ", "write_json"))
+    if fn_name == "exec_python":
+        code = str(args.get("code") or args.get("script") or "").lower()
+        if "answer.json" not in code:
+            return False
+        if any(
+            tok in code
+            for tok in ("write_text", "write_bytes", "json.dump", ".write(", "write_json", "shutil.copy", "os.replace")
+        ):
+            return True
+        return bool(
+            ("open(" in code or "path(" in code)
+            and re.search(r"['\"](?:[wa][bt+]*|r\+)['\"]|mode\s*=\s*['\"][wa]", code)
+        )
     return False
+
+
+def _should_soft_block_answer_json(
+    *,
+    is_gui_task: bool,
+    gui_mutated_since_verify: bool,
+    gui_verify_blocked_once: bool,
+    elapsed: float,
+    gui_submit_like_count: int,
+    fn_name: str,
+    args: dict[str, Any],
+) -> str | None:
+    """Return a one-shot soft-block warning when writing answer.json before verifying real GUI DB state."""
+    if not is_gui_task or gui_verify_blocked_once or not _is_answer_json_write_call(fn_name, args):
+        return None
+    if gui_mutated_since_verify:
+        return (
+            f"CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json` ({fn_name}): Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
+            "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
+            "— CHỈ ghi các mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên app, KHÔNG suy diễn mục chưa xử lý từ kế hoạch/memory vào `answer.json`."
+        )
+    if elapsed >= GUI_RED_BUDGET_SEC and gui_submit_like_count == 0:
+        return (
+            f"CHẶN MỀM VÙNG ĐỎ TRƯỚC KHI GHI `answer.json` ({fn_name}): Đã vào vùng ĐỎ ({int(elapsed)}s) nhưng chưa ghi nhận thao tác Lưu/Duyệt/Từ chối thật trên app. "
+            "CHỈ ghi các mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên app, TUYỆT ĐỐI KHÔNG suy diễn mục chưa xử lý từ kế hoạch/memory vào `answer.json`."
+        )
+    return None
+
+
+_SOFT_OUTPUT_ISSUE_RE = re.compile(r"JSON rỗng hoặc mọi danh sách đều rỗng|có \d+ dòng trống ở cuối CSV")
+
+
+def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
+    """Split `_validate_outputs` ISSUES into (hard_issues, soft_issues)."""
+    if "ISSUES:" not in (out_check or ""):
+        return [], []
+    tail = out_check.split("ISSUES:", 1)[1].strip()
+    if not tail:
+        return [], []
+    hard: list[str] = []
+    soft: list[str] = []
+    for raw in tail.split(" | "):
+        item = raw.strip()
+        if not item:
+            continue
+        if _SOFT_OUTPUT_ISSUE_RE.search(item):
+            soft.append(item)
+        else:
+            hard.append(item)
+    return hard, soft
 
 
 def _warn_suspicious_money_scale(payload_text: str, context_text: str) -> str:
@@ -325,26 +417,48 @@ def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TAS
     base = 45.0 if "pro" in (active_model or "").lower() else 35.0
     rem = max(12.0, soft_budget - elapsed)
     if elapsed >= 400.0:
-        return min(base, max(15.0, (soft_budget - 10.0) - elapsed))
+        return min(base, max(12.0, (soft_budget - 10.0) - elapsed))
     return min(base, rem)
 
 
-def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
-    """Compact 3-zone GUI pacing indicator placed at the end of dynamic context."""
+def _format_budget_line(
+    step_idx: int,
+    elapsed: float,
+    *,
+    is_gui: bool = True,
+    target_steps: int = 28,
+    soft_budget: float = TASK_SOFT_BUDGET_SEC,
+) -> str:
+    """Compact 3-zone pacing indicator for all 4 task surfaces placed at the end of dynamic context."""
     rem = max(0, int(soft_budget - elapsed))
-    if elapsed >= GUI_RED_BUDGET_SEC:
-        zone = "ĐỎ: dừng mở mục mới — lưu form đang mở, ghi answer.json (từ DB thật) rồi gọi finish ngay!"
-    elif elapsed >= GUI_AMBER_BUDGET_SEC:
-        zone = "VÀNG: chốt nhanh mục còn lại theo batch, bỏ đọc lại PDF/view_image phụ."
+    if is_gui:
+        if elapsed >= GUI_RED_BUDGET_SEC:
+            zone = "ĐỎ: dừng mở mục mới — lưu form đang mở, CHỈ ghi mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên DB thật vào answer.json (TUYỆT ĐỐI KHÔNG suy diễn mục chưa bấm từ kế hoạch), rồi gọi finish ngay!"
+        elif elapsed >= GUI_AMBER_BUDGET_SEC:
+            zone = "VÀNG: chốt nhanh mục còn lại theo batch, bỏ đọc lại PDF/view_image phụ."
+        else:
+            zone = "XANH: ưu tiên gộp actions=[...] & gọi song song pin_fact/answer.json."
     else:
-        zone = "XANH: ưu tiên gộp actions=[...] & gọi song song pin_fact/answer.json."
+        if elapsed >= GUI_RED_BUDGET_SEC:
+            zone = "ĐỎ: ghi ngay kết quả ĐÃ xác minh thật (không bịa mục chưa kiểm chứng) vào /app/output/ rồi gọi finish ngay!"
+        elif elapsed >= GUI_AMBER_BUDGET_SEC:
+            zone = "VÀNG: ngừng đọc/dò thêm nguồn phụ, ưu tiên xuất /app/output/answer.json (hoặc file đích) đúng định dạng và kiểm chứng nhanh."
+        else:
+            zone = "XANH: lập kế hoạch, gộp lệnh vào exec_python/run_parallel, ghi dần kết quả thật."
     return f"[NHỊP: S{step_idx}/{target_steps} | {int(elapsed)}s/{int(soft_budget)}s | còn {rem}s] {zone}"
+
+
+def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
+    """Backward-compatible GUI alias for `_format_budget_line`."""
+    return _format_budget_line(step_idx, elapsed, is_gui=True, target_steps=target_steps, soft_budget=soft_budget)
 
 
 def _gui_action_kind(seq: list[dict[str, Any]]) -> str:
     if not seq:
         return "click"
     kinds = [str(a.get("type") or a.get("action") or "screenshot").strip().lower() for a in seq]
+    if kinds == ["scroll_stitch"]:
+        return "scroll_stitch"
     if kinds and all(k == "scroll" for k in kinds):
         return "scroll"
     if kinds and all(k == "screenshot" for k in kinds):
@@ -387,6 +501,7 @@ def _save_gui_trace(
     note: str,
     raw_png_bytes: bytes | None = None,
     grid_png_bytes: bytes | None = None,
+    stitch_png_bytes: bytes | None = None,
 ) -> None:
     if trace_dir is None:
         return
@@ -396,6 +511,8 @@ def _save_gui_trace(
             (trace_dir / f"s{step:02d}_raw.png").write_bytes(raw_png_bytes)
         if grid_png_bytes:
             (trace_dir / f"s{step:02d}_grid.png").write_bytes(grid_png_bytes)
+        if stitch_png_bytes:
+            (trace_dir / f"s{step:02d}_stitch.png").write_bytes(stitch_png_bytes)
         rec = {
             "step": step,
             "surface": surface,
@@ -637,6 +754,7 @@ class VNPTBuilderAgent(BaseAgent):
         overlay_ms_out: list[float] | None = None,
         raw_bytes_out: list[bytes] | None = None,
         grid_bytes_out: list[bytes] | None = None,
+        stitch_bytes_out: list[bytes] | None = None,
     ) -> tuple[str, str | None]:
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
@@ -648,6 +766,9 @@ class VNPTBuilderAgent(BaseAgent):
             sc_clicks = max(1, min(abs(dy_st), 10))
             frames_b: list[bytes] = []
             prev_raw_st: bytes | None = None
+            last_hash_st: list[str] = []
+            last_thumb_st: list[bytes] = []
+            last_frame_st: list[tuple[int, int, bytes]] = []
             for sc_i in range(max_scrolls + 1):
                 if sc_i > 0:
                     await self._run_x11_gui(
@@ -656,7 +777,18 @@ class VNPTBuilderAgent(BaseAgent):
                         display=display,
                     )
                 shot_raw_list: list[bytes] = []
-                await self._run_x11_gui(env, {"action": "screenshot", "take_screenshot": True}, display=display, raw_bytes_out=shot_raw_list)
+                shot_hash_list: list[str] = []
+                shot_thumb_list: list[bytes] = []
+                shot_frame_list: list[tuple[int, int, bytes]] = []
+                await self._run_x11_gui(
+                    env,
+                    {"action": "screenshot", "take_screenshot": True},
+                    display=display,
+                    raw_hash_out=shot_hash_list,
+                    thumb_out=shot_thumb_list,
+                    frame_out=shot_frame_list,
+                    raw_bytes_out=shot_raw_list,
+                )
                 cur_b = shot_raw_list[-1] if shot_raw_list else None
                 if not cur_b:
                     break
@@ -666,13 +798,39 @@ class VNPTBuilderAgent(BaseAgent):
                         break
                 frames_b.append(cur_b)
                 prev_raw_st = cur_b
+                if shot_hash_list:
+                    last_hash_st = [shot_hash_list[-1]]
+                if shot_thumb_list:
+                    last_thumb_st = [shot_thumb_list[-1]]
+                if shot_frame_list:
+                    last_frame_st = [shot_frame_list[-1]]
             stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
+            if frames_b:
+                if raw_hash_out is not None:
+                    raw_hash_out.append(last_hash_st[-1] if last_hash_st else hashlib.sha256(frames_b[-1]).hexdigest()[:16])
+                if thumb_out is not None:
+                    if last_thumb_st:
+                        thumb_out.append(last_thumb_st[-1])
+                    else:
+                        from .helper.png_grid import _compute_thumb, _decode_png_rgb
+                        _dec = _decode_png_rgb(frames_b[-1])
+                        if _dec is not None:
+                            _th = _compute_thumb(_dec[0], _dec[1], _dec[2])
+                            if _th is not None:
+                                thumb_out.append(_th)
+                if frame_out is not None and last_frame_st:
+                    frame_out.append(last_frame_st[-1])
+                if raw_bytes_out is not None:
+                    raw_bytes_out.append(frames_b[-1])
             if sok and stitched_b:
+                if stitch_bytes_out is not None:
+                    stitch_bytes_out.append(stitched_b)
                 st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
                 return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
             return "scroll_stitch lỗi: không chụp được khung hình.", None
 
         take_shot = bool(args.get("take_screenshot", True))
+        seq = _strip_redundant_screenshots(seq, take_shot)
         disp = display.strip() if isinstance(display, str) and display.strip() else ":99"
         cmds = [f"export DISPLAY={shlex.quote(disp)}"]
         need_shot = take_shot
@@ -961,6 +1119,7 @@ class VNPTBuilderAgent(BaseAgent):
         overlay_ms_out: list[float] | None = None,
         raw_bytes_out: list[bytes] | None = None,
         grid_bytes_out: list[bytes] | None = None,
+        stitch_bytes_out: list[bytes] | None = None,
     ) -> tuple[str, str | None]:
         """Override gui_desktop to match strict gui.local:8000 schema and support batch `actions`."""
         raw_actions = args.get("actions")
@@ -973,6 +1132,9 @@ class VNPTBuilderAgent(BaseAgent):
             sy = _coord_int(seq[0].get("y"), 360)
             frames_b: list[bytes] = []
             prev_raw_st: bytes | None = None
+            last_hash_st: list[str] = []
+            last_thumb_st: list[bytes] = []
+            last_frame_st: list[tuple[int, int, bytes]] = []
             for sc_i in range(max_scrolls + 1):
                 if sc_i > 0:
                     await self._run_gui_desktop(
@@ -980,7 +1142,17 @@ class VNPTBuilderAgent(BaseAgent):
                         {"actions": [{"type": "scroll", "x": sx, "y": sy, "dy": dy_st}, {"type": "wait", "seconds": 0.35}], "take_screenshot": False},
                     )
                 shot_raw_list: list[bytes] = []
-                await self._run_gui_desktop(env, {"action": "screenshot", "take_screenshot": True}, raw_bytes_out=shot_raw_list)
+                shot_hash_list: list[str] = []
+                shot_thumb_list: list[bytes] = []
+                shot_frame_list: list[tuple[int, int, bytes]] = []
+                await self._run_gui_desktop(
+                    env,
+                    {"action": "screenshot", "take_screenshot": True},
+                    raw_hash_out=shot_hash_list,
+                    thumb_out=shot_thumb_list,
+                    frame_out=shot_frame_list,
+                    raw_bytes_out=shot_raw_list,
+                )
                 cur_b = shot_raw_list[-1] if shot_raw_list else None
                 if not cur_b:
                     break
@@ -990,13 +1162,39 @@ class VNPTBuilderAgent(BaseAgent):
                         break
                 frames_b.append(cur_b)
                 prev_raw_st = cur_b
+                if shot_hash_list:
+                    last_hash_st = [shot_hash_list[-1]]
+                if shot_thumb_list:
+                    last_thumb_st = [shot_thumb_list[-1]]
+                if shot_frame_list:
+                    last_frame_st = [shot_frame_list[-1]]
             stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
+            if frames_b:
+                if raw_hash_out is not None:
+                    raw_hash_out.append(last_hash_st[-1] if last_hash_st else hashlib.sha256(frames_b[-1]).hexdigest()[:16])
+                if thumb_out is not None:
+                    if last_thumb_st:
+                        thumb_out.append(last_thumb_st[-1])
+                    else:
+                        from .helper.png_grid import _compute_thumb, _decode_png_rgb
+                        _dec = _decode_png_rgb(frames_b[-1])
+                        if _dec is not None:
+                            _th = _compute_thumb(_dec[0], _dec[1], _dec[2])
+                            if _th is not None:
+                                thumb_out.append(_th)
+                if frame_out is not None and last_frame_st:
+                    frame_out.append(last_frame_st[-1])
+                if raw_bytes_out is not None:
+                    raw_bytes_out.append(frames_b[-1])
             if sok and stitched_b:
+                if stitch_bytes_out is not None:
+                    stitch_bytes_out.append(stitched_b)
                 st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
                 return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
             return "scroll_stitch lỗi: không chụp được khung hình.", None
 
         take_shot = bool(args.get("take_screenshot", True))
+        seq = _strip_redundant_screenshots(seq, take_shot)
         payloads: list[tuple[str, dict[str, Any]]] = []
         for item in seq:
             payloads.extend(self._gui_desktop_payloads(item))
@@ -2429,16 +2627,19 @@ class VNPTBuilderAgent(BaseAgent):
         pinned_facts: str = "",
         has_mutations: bool = False,
         task_tokens: int = 0,
+        soft_out_rejects: int = 0,
     ) -> tuple[bool, str, bool, int]:
         """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; run 1 red-team or v-pro bounce.
 
         Returns: (accepted, tool_text, should_bounce_pro, new_finish_audit_bounces)
         """
+        self._last_soft_out_rejects = soft_out_rejects
         still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
         now_hashes = await self._snapshot_hashes(env)
         changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
         out_check = await self._validate_outputs(env, expected_outputs=expected_outputs)
-        if (still_running and not finalize_mode) or changed or "ISSUES:" in out_check:
+        hard_issues, soft_issues = _classify_output_issues(out_check)
+        if (still_running and not finalize_mode) or changed or hard_issues:
             tool_text = (
                 "CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
                 f"- Tác vụ nền còn chạy: {', '.join(still_running) if still_running else 'không'}\n"
@@ -2447,6 +2648,16 @@ class VNPTBuilderAgent(BaseAgent):
                 "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
             )
             return False, tool_text, False, finish_audit_bounces
+        if soft_issues and soft_out_rejects < 1:
+            self._last_soft_out_rejects = soft_out_rejects + 1
+            tool_text = (
+                "CẢNH BÁO MỀM TRƯỚC KHI FINISH (từ chối 1 lần duy nhất):\n"
+                f"- Kiểm tra `/app/output`: {out_check}\n"
+                "Hãy kiểm tra lại phân trang/nguồn dữ liệu xem kết quả có thực sự rỗng (hoặc dư dòng trống cuối CSV) không. "
+                "Nếu ĐÚNG là rỗng sau khi kiểm chứng, gọi `finish` lại lần nữa để xác nhận chốt."
+            )
+            return False, tool_text, False, finish_audit_bounces
+        soft_confirmed_note = " (đã xác nhận kết quả rỗng)" if soft_issues else ""
         has_out_or_mut = bool("FILES:" in out_check or has_mutations)
         if client is not None and should_run_red_team(
             finish_audit_bounces=finish_audit_bounces,
@@ -2474,7 +2685,7 @@ class VNPTBuilderAgent(BaseAgent):
             if bounce:
                 tool_text = f"KIỂM TRA ĐỐI KHÁNG (RED-TEAM) PHÁT HIỆN LỖI CẦN SỬA:\n{rt_note}"
                 return False, tool_text, True, finish_audit_bounces + 1
-            tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn; red-team: {rt_note}). {out_check}. Kết thúc: {summary}"
+            tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn; red-team: {rt_note}){soft_confirmed_note}. {out_check}. Kết thúc: {summary}"
             return True, tool_text, False, finish_audit_bounces + 1
         if active_model != pro_model and finish_audit_bounces < 1 and step_idx <= MAX_STEPS - 4 and remaining_sec >= 60.0:
             tool_text = (
@@ -2482,7 +2693,7 @@ class VNPTBuilderAgent(BaseAgent):
                 "(phân trang total, quy chế/ngoại lệ, read-back) trước khi chốt."
             )
             return False, tool_text, True, finish_audit_bounces + 1
-        tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}"
+        tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn){soft_confirmed_note}. {out_check}. Kết thúc: {summary}"
         return True, tool_text, False, finish_audit_bounces
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
@@ -2689,6 +2900,11 @@ class VNPTBuilderAgent(BaseAgent):
         last_gui_simple_exec = False
         gui_mutated_since_verify = False
         gui_verify_blocked_once = False
+        gui_action_mutates = 0
+        gui_submit_like_count = 0
+        unproductive_hint_sent = False
+        soft_out_rejects = 0
+        self._last_soft_out_rejects = 0
         last_type_step = -10
         reload_warned_for_type = -10
         prev_gui_had_clear_or_find = False
@@ -3014,15 +3230,17 @@ class VNPTBuilderAgent(BaseAgent):
 
                 rem_llm = max(12.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
-                if (has_gui_api or has_x11) and send_messages and send_messages[-1].get("role") == "user":
-                    budget_ln = _format_gui_budget_line(step_idx, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
+                is_gui_surface = bool(has_gui_api or has_x11)
+                if send_messages and send_messages[-1].get("role") == "user":
+                    budget_ln = _format_budget_line(step_idx, elapsed, is_gui=is_gui_surface, soft_budget=TASK_SOFT_BUDGET_SEC)
                     pacing_ln = ""
-                    if solo_non_gui_streak >= 2:
-                        pacing_ln = "\n(Nhịp: đã gọi tool phụ lẻ 2 lượt liên tiếp — hãy ghép `pin_fact`/`answer.json`/`read_file` song song với `gui_desktop`/`x11_gui`.)"
-                        solo_non_gui_streak = 0
-                    elif single_gui_click_streak >= 2:
-                        pacing_ln = "\n(Nhịp: đã bấm GUI lẻ 2 lượt liên tiếp — hãy gộp chuỗi chắc chắn vào `actions=[...]` để giảm bước.)"
-                        single_gui_click_streak = 0
+                    if is_gui_surface:
+                        if solo_non_gui_streak >= 2:
+                            pacing_ln = "\n(Nhịp: đã gọi tool phụ lẻ 2 lượt liên tiếp — hãy ghép `pin_fact`/`answer.json`/`read_file` song song với `gui_desktop`/`x11_gui`.)"
+                            solo_non_gui_streak = 0
+                        elif single_gui_click_streak >= 2:
+                            pacing_ln = "\n(Nhịp: đã bấm GUI lẻ 2 lượt liên tiếp — hãy gộp chuỗi chắc chắn vào `actions=[...]` để giảm bước.)"
+                            single_gui_click_streak = 0
                     tail_txt = budget_ln + pacing_ln
                     last_u = dict(send_messages[-1])
                     if isinstance(last_u.get("content"), list):
@@ -3048,15 +3266,22 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                 except asyncio.TimeoutError:
                     resp = None
-                    rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                    if rem_after >= 12.0:
+                    elapsed_after = time.monotonic() - t0
+                    rem_after = TASK_SOFT_BUDGET_SEC - elapsed_after
+                    if rem_after >= 18.0:
                         fb_order = (("flash", 20.0),) if rem_after < 40.0 else (("swift", 30.0), ("flash", 25.0))
                         for fb_key, fb_cap in fb_order:
                             fb_model = models.get(fb_key)
-                            rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                            if not fb_model or fb_model == active_model or rem_after < 10.0:
+                            elapsed_fb = time.monotonic() - t0
+                            rem_fb = TASK_SOFT_BUDGET_SEC - elapsed_fb
+                            if not fb_model or fb_model == active_model or rem_fb < 18.0:
                                 continue
                             active_model = fb_model
+                            fb_timeout = (
+                                min(fb_cap, max(12.0, (TASK_SOFT_BUDGET_SEC - 10.0) - elapsed_fb))
+                                if elapsed_fb >= 400.0
+                                else min(fb_cap, max(8.0, rem_fb - 3.0))
+                            )
                             try:
                                 resp = await asyncio.wait_for(
                                     self._call_llm_v4(
@@ -3069,7 +3294,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         force_tool=force_tool,
                                         pinned_indices=pinned_indices,
                                     ),
-                                    timeout=min(fb_cap, max(8.0, rem_after - 3.0)),
+                                    timeout=fb_timeout,
                                 )
                                 fallback_from = orig_model
                                 break
@@ -3326,44 +3551,63 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text += "\n[Gợi ý: nếu tệp chứa quy tắc/số liệu cần dùng lại, gọi pin_fact(key, fact) để không bị nén mất.]"
 
                     elif fn_name == "exec_python":
-                        rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                        prev_muts = len(ws_index.mutations)
-                        tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
-                            environment,
-                            args,
-                            remaining_sec=rem_py,
-                            finalize_mode=finalize_mode,
-                            step_idx=step_idx,
-                            cmd_counter=cmd_counter,
-                            ws_index=ws_index,
-                            recent_sigs=recent_sigs,
-                            mutations_line_count=mutations_line_count,
-                            failed_pdf_paths=failed_pdf_paths,
-                            global_pdf_tripped=global_pdf_tripped,
+                        _py_blk_msg = _should_soft_block_answer_json(
+                            is_gui_task=(has_gui_api or has_x11),
+                            gui_mutated_since_verify=gui_mutated_since_verify,
+                            gui_verify_blocked_once=gui_verify_blocked_once,
+                            elapsed=time.monotonic() - t0,
+                            gui_submit_like_count=gui_submit_like_count,
+                            fn_name=fn_name,
+                            args=args,
                         )
-                        noise_this = noise_py
-                        if has_gui_api and not api_map and any(
-                            k in tool_text for k in (
-                                "No address associated with hostname",
-                                "Temporary failure in name resolution",
-                                "Connection refused",
-                                "Remote end closed connection",
-                            )
-                        ):
-                            _m_host = re.search(r"https?://([^/:\s'\"<>]+)", tool_text)
-                            if _m_host:
-                                ws_index.record_blocked_host(_m_host.group(1))
-                            tool_text += (
-                                "\n⚠️ MẠNG BACKEND BỊ CÔ LẬP: Đừng dò HTTP/socket/`/etc/hosts`/`ip route` nữa "
-                                "— mọi thao tác phải đi qua `gui_desktop`."
-                            )
-                        if ok_py:
+                        if _py_blk_msg:
+                            gui_verify_blocked_once = True
+                            tool_text = _py_blk_msg
+                            ws_index.record_action(step_idx, "exec_python answer.json soft-blocked pending GUI verify")
                             consecutive_errors = 0
-                            recent_err_outs.clear()
-                            if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
-                                pin_this = True
                         else:
-                            consecutive_errors += 1
+                            rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+                            prev_muts = len(ws_index.mutations)
+                            tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
+                                environment,
+                                args,
+                                remaining_sec=rem_py,
+                                finalize_mode=finalize_mode,
+                                step_idx=step_idx,
+                                cmd_counter=cmd_counter,
+                                ws_index=ws_index,
+                                recent_sigs=recent_sigs,
+                                mutations_line_count=mutations_line_count,
+                                failed_pdf_paths=failed_pdf_paths,
+                                global_pdf_tripped=global_pdf_tripped,
+                            )
+                            noise_this = noise_py
+                            if has_gui_api and not api_map and any(
+                                k in tool_text for k in (
+                                    "No address associated with hostname",
+                                    "Temporary failure in name resolution",
+                                    "Connection refused",
+                                    "Remote end closed connection",
+                                )
+                            ):
+                                _m_host = re.search(r"https?://([^/:\s'\"<>]+)", tool_text)
+                                if _m_host:
+                                    ws_index.record_blocked_host(_m_host.group(1))
+                                tool_text += (
+                                    "\n⚠️ MẠNG BACKEND BỊ CÔ LẬP: Đừng dò HTTP/socket/`/etc/hosts`/`ip route` nữa "
+                                    "— mọi thao tác phải đi qua `gui_desktop`."
+                                )
+                            if ok_py:
+                                consecutive_errors = 0
+                                recent_err_outs.clear()
+                                if _is_answer_json_write_call(fn_name, args):
+                                    progress_epoch += 1
+                                    last_progress_step = step_idx
+                                    gui_verify_blocked_once = False
+                                if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
+                                    pin_this = True
+                            else:
+                                consecutive_errors += 1
 
                     elif fn_name == "extract_vision":
                         rem_vis = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
@@ -3393,18 +3637,18 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "run_bash":
                         cmd_counter += 1
                         cmd = str(args.get("command", ""))
-                        if (
-                            (has_gui_api or has_x11)
-                            and gui_mutated_since_verify
-                            and not gui_verify_blocked_once
-                            and _is_answer_json_write_call(fn_name, args)
-                        ):
+                        _bash_blk_msg = _should_soft_block_answer_json(
+                            is_gui_task=(has_gui_api or has_x11),
+                            gui_mutated_since_verify=gui_mutated_since_verify,
+                            gui_verify_blocked_once=gui_verify_blocked_once,
+                            elapsed=time.monotonic() - t0,
+                            gui_submit_like_count=gui_submit_like_count,
+                            fn_name=fn_name,
+                            args=args,
+                        )
+                        if _bash_blk_msg:
                             gui_verify_blocked_once = True
-                            tool_text = (
-                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
-                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
-                                "rồi mới ghi `answer.json` (KHÔNG chép từ `pin_fact` cũ)."
-                            )
+                            tool_text = _bash_blk_msg
                             ws_index.record_action(step_idx, "run_bash answer.json soft-blocked pending GUI verify")
                             consecutive_errors = 0
                             traj_obs.append({"content": tool_text})
@@ -3548,18 +3792,18 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "write_file":
                         p = str(args.get("path", ""))
                         content = str(args.get("content", ""))
-                        if (
-                            (has_gui_api or has_x11)
-                            and gui_mutated_since_verify
-                            and not gui_verify_blocked_once
-                            and _is_answer_json_write_call(fn_name, args)
-                        ):
+                        _wf_blk_msg = _should_soft_block_answer_json(
+                            is_gui_task=(has_gui_api or has_x11),
+                            gui_mutated_since_verify=gui_mutated_since_verify,
+                            gui_verify_blocked_once=gui_verify_blocked_once,
+                            elapsed=time.monotonic() - t0,
+                            gui_submit_like_count=gui_submit_like_count,
+                            fn_name=fn_name,
+                            args=args,
+                        )
+                        if _wf_blk_msg:
                             gui_verify_blocked_once = True
-                            tool_text = (
-                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
-                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
-                                "rồi mới ghi `answer.json` (KHÔNG chép từ `pin_fact` cũ)."
-                            )
+                            tool_text = _wf_blk_msg
                             ws_index.record_action(step_idx, "write_file answer.json soft-blocked pending GUI verify")
                             consecutive_errors = 0
                         elif await self._is_protected_in_container(environment, p):
@@ -3624,18 +3868,18 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "edit_file":
                         p = str(args.get("path", ""))
-                        if (
-                            (has_gui_api or has_x11)
-                            and gui_mutated_since_verify
-                            and not gui_verify_blocked_once
-                            and _is_answer_json_write_call(fn_name, args)
-                        ):
+                        _ef_blk_msg = _should_soft_block_answer_json(
+                            is_gui_task=(has_gui_api or has_x11),
+                            gui_mutated_since_verify=gui_mutated_since_verify,
+                            gui_verify_blocked_once=gui_verify_blocked_once,
+                            elapsed=time.monotonic() - t0,
+                            gui_submit_like_count=gui_submit_like_count,
+                            fn_name=fn_name,
+                            args=args,
+                        )
+                        if _ef_blk_msg:
                             gui_verify_blocked_once = True
-                            tool_text = (
-                                "CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI SỬA `answer.json`: Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
-                                "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
-                                "rồi mới cập nhật `answer.json`."
-                            )
+                            tool_text = _ef_blk_msg
                             ws_index.record_action(step_idx, "edit_file answer.json soft-blocked pending GUI verify")
                             consecutive_errors = 0
                         elif await self._is_protected_in_container(environment, p):
@@ -3835,6 +4079,7 @@ class VNPTBuilderAgent(BaseAgent):
                             ov_ms_g: list[float] = []
                             raw_bytes_g: list[bytes] | None = [] if gui_trace_dir else None
                             grid_bytes_g: list[bytes] | None = [] if gui_trace_dir else None
+                            stitch_bytes_g: list[bytes] | None = [] if gui_trace_dir else None
                             try:
                                 tool_text, data_url = await asyncio.wait_for(
                                     self._run_gui_desktop(
@@ -3850,6 +4095,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         overlay_ms_out=ov_ms_g,
                                         raw_bytes_out=raw_bytes_g,
                                         grid_bytes_out=grid_bytes_g,
+                                        stitch_bytes_out=stitch_bytes_g,
                                     ),
                                     timeout=cap_gui,
                                 )
@@ -3905,7 +4151,9 @@ class VNPTBuilderAgent(BaseAgent):
                                     except asyncio.TimeoutError:
                                         pass
                                 cur_thumb_g = thumb_g[-1] if thumb_g else None
-                                act_kind_g = _gui_action_kind(seq_g)
+                                seq_g_eff = _strip_redundant_screenshots(seq_g, bool(args.get("take_screenshot", True)))
+                                act_kind_g = _gui_action_kind(seq_g_eff)
+                                is_stitch_g = act_kind_g == "scroll_stitch" or tool_text.startswith("scroll_stitch OK")
                                 roi_pct_g = roi_stats_g[-1][0] if roi_stats_g else (roi_diff_g[-1] if roi_diff_g else None)
                                 roi_l1_g = roi_stats_g[-1][1] if roi_stats_g else None
                                 metrics_g = compute_screen_metrics(
@@ -3918,13 +4166,16 @@ class VNPTBuilderAgent(BaseAgent):
                                     roi_l1_full=roi_l1_g,
                                     action_kind=act_kind_g,
                                 )
-                                change_kind_g, change_reason_g = classify_screen_change(
-                                    metrics_g,
-                                    action_kind=act_kind_g,
-                                    struct_changed=False,
-                                    is_action=is_action_g,
-                                    raw_same=(img_sig == last_gui_img_sig),
-                                )
+                                if is_stitch_g:
+                                    change_kind_g, change_reason_g = "scroll_stitch", "stitched_frames"
+                                else:
+                                    change_kind_g, change_reason_g = classify_screen_change(
+                                        metrics_g,
+                                        action_kind=act_kind_g,
+                                        struct_changed=False,
+                                        is_action=is_action_g,
+                                        raw_same=(img_sig == last_gui_img_sig),
+                                    )
                                 if is_action_g and change_kind_g == "local_ui":
                                     progress_epoch += 1
                                     last_progress_step = step_idx
@@ -3937,7 +4188,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if is_noop_g and "unproductive_loop" in status_g:
                                     change_kind_g = "unproductive_loop"
                                     change_reason_g = status_g
-                                is_stall_g = bool(is_action_g and change_kind_g in ("none", "micro_visual", "unproductive_loop"))
+                                is_stall_g = bool(is_action_g and not is_stitch_g and change_kind_g in ("none", "micro_visual", "unproductive_loop"))
                                 diff_note_g = f", {change_kind_g} ({change_reason_g})" if is_action_g else ""
                                 if diff_pct_g is not None:
                                     diff_note_g += f", diff={diff_pct_g:.1f}%"
@@ -3946,18 +4197,25 @@ class VNPTBuilderAgent(BaseAgent):
                                 tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g}{diff_note_g})]"
                                 if is_noop_g:
                                     tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
+                                    if "unproductive_loop" in status_g and not unproductive_hint_sent:
+                                        unproductive_hint_sent = True
+                                        tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã phiếu/dòng -> trạng thái/tọa độ]')` để nhớ vị trí đã duyệt thay vì click vòng tròn qua lại giữa các hàng.)"
                                 cur_sid_g = screen_id_map.get(img_sig, "")
-                                if _is_gui_mutating_seq(seq_g):
+                                if _is_gui_mutating_seq(seq_g_eff):
                                     gui_mutated_since_verify = True
                                     gui_verify_blocked_once = False
-                                elif (not is_action_g or _gui_seq_has_reload(seq_g)) and gui_mutated_since_verify:
+                                    if not is_noop_g:
+                                        gui_action_mutates += 1
+                                        if _gui_seq_is_submit_like(seq_g_eff, prev_had_type=(step_idx - last_type_step <= 2)) or change_kind_g == "local_ui":
+                                            gui_submit_like_count += 1
+                                elif (not is_action_g or _gui_seq_has_reload(seq_g_eff)) and gui_mutated_since_verify:
                                     gui_mutated_since_verify = False
-                                if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g):
+                                if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g_eff):
                                     last_type_step = step_idx
-                                if _gui_type_needs_clear_hint(seq_g, prev_gui_had_clear_or_find):
+                                if _gui_type_needs_clear_hint(seq_g_eff, prev_gui_had_clear_or_find):
                                     tool_text += "\n(Lưu ý: Nếu ô này có sẵn giá trị cũ, kiểm tra ảnh xem có bị gõ nối không (vd `CU_MOI`) — nếu có hãy `triple_click` hoặc `ctrl+a` rồi gõ lại.)"
-                                prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_g)
-                                if _gui_seq_has_save(seq_g) and (cur_sid_g in pdf_screen_sids or not policy_pinned):
+                                prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_g_eff)
+                                if _gui_seq_has_save(seq_g_eff) and (cur_sid_g in pdf_screen_sids or not policy_pinned):
                                     tool_text += "\n(Nhắc PDF: PDF đã hiển thị trên trình duyệt thì đọc trực tiếp trên màn hình, KHÔNG tải/lưu file. Nếu đang mở nhầm hộp thoại Save File, nhấn `Escape` ngay.)"
                                 if (
                                     policy_pinned
@@ -3971,7 +4229,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     gui_trace_dir,
                                     step=traj.next_step_id(),
                                     surface="gui_desktop",
-                                    actions=seq_g,
+                                    actions=seq_g_eff,
                                     change_kind=change_kind_g,
                                     reason=change_reason_g,
                                     overlay_ms=ov_ms_g[-1] if ov_ms_g else None,
@@ -3981,6 +4239,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     note=f"{state_pair_g} ({status_g})",
                                     raw_png_bytes=raw_bytes_g[-1] if raw_bytes_g else None,
                                     grid_png_bytes=grid_bytes_g[-1] if grid_bytes_g else None,
+                                    stitch_png_bytes=stitch_bytes_g[-1] if stitch_bytes_g else None,
                                 )
                                 pending_images.append((f"gui_desktop_screenshot [b{step_idx}, {state_pair_g}]", data_url))
                                 saw_image_next = True
@@ -4147,6 +4406,7 @@ class VNPTBuilderAgent(BaseAgent):
                         ov_ms_x: list[float] = []
                         raw_bytes_x: list[bytes] | None = [] if gui_trace_dir else None
                         grid_bytes_x: list[bytes] | None = [] if gui_trace_dir else None
+                        stitch_bytes_x: list[bytes] | None = [] if gui_trace_dir else None
                         try:
                             tool_text, data_url = await asyncio.wait_for(
                                 self._run_x11_gui(
@@ -4164,6 +4424,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     overlay_ms_out=ov_ms_x,
                                     raw_bytes_out=raw_bytes_x,
                                     grid_bytes_out=grid_bytes_x,
+                                    stitch_bytes_out=stitch_bytes_x,
                                 ),
                                 timeout=cap_x11,
                             )
@@ -4227,7 +4488,9 @@ class VNPTBuilderAgent(BaseAgent):
                             cur_thumb_x = thumb_x[-1] if thumb_x else None
                             cur_struct_x = struct_info_x[-1] if struct_info_x else None
                             struct_changed_x = bool(last_x11_struct and cur_struct_x and cur_struct_x != last_x11_struct)
-                            act_kind_x = _gui_action_kind(seq_x)
+                            seq_x_eff = _strip_redundant_screenshots(seq_x, bool(args.get("take_screenshot", True)))
+                            act_kind_x = _gui_action_kind(seq_x_eff)
+                            is_stitch_x = act_kind_x == "scroll_stitch" or tool_text.startswith("scroll_stitch OK")
                             roi_pct_x = roi_stats_x[-1][0] if roi_stats_x else (roi_diff_x[-1] if roi_diff_x else None)
                             roi_l1_x = roi_stats_x[-1][1] if roi_stats_x else None
                             metrics_x = compute_screen_metrics(
@@ -4240,13 +4503,16 @@ class VNPTBuilderAgent(BaseAgent):
                                 roi_l1_full=roi_l1_x,
                                 action_kind=act_kind_x,
                             )
-                            change_kind_x, change_reason_x = classify_screen_change(
-                                metrics_x,
-                                action_kind=act_kind_x,
-                                struct_changed=struct_changed_x,
-                                is_action=is_action,
-                                raw_same=(img_sig == last_gui_img_sig),
-                            )
+                            if is_stitch_x:
+                                change_kind_x, change_reason_x = "scroll_stitch", "stitched_frames"
+                            else:
+                                change_kind_x, change_reason_x = classify_screen_change(
+                                    metrics_x,
+                                    action_kind=act_kind_x,
+                                    struct_changed=struct_changed_x,
+                                    is_action=is_action,
+                                    raw_same=(img_sig == last_gui_img_sig),
+                                )
                             if is_action and change_kind_x == "local_ui":
                                 progress_epoch += 1
                                 last_progress_step = step_idx
@@ -4259,7 +4525,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if is_noop_x and "unproductive_loop" in status_x:
                                 change_kind_x = "unproductive_loop"
                                 change_reason_x = status_x
-                            is_stall_x = bool(is_action and change_kind_x in ("none", "micro_visual", "unproductive_loop"))
+                            is_stall_x = bool(is_action and not is_stitch_x and change_kind_x in ("none", "micro_visual", "unproductive_loop"))
                             diff_note_x = f", {change_kind_x} ({change_reason_x})" if is_action else ""
                             if diff_pct_x is not None:
                                 diff_note_x += f", diff={diff_pct_x:.1f}%"
@@ -4268,23 +4534,30 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x}{diff_note_x})]"
                             if is_noop_x:
                                 tool_text += " — KHÔNG lặp lại thao tác/tọa độ/phím này."
-                            if _is_gui_mutating_seq(seq_x):
+                                if "unproductive_loop" in status_x and not unproductive_hint_sent:
+                                    unproductive_hint_sent = True
+                                    tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã phiếu/dòng -> trạng thái/tọa độ]')` để nhớ vị trí đã duyệt thay vì click vòng tròn qua lại giữa các hàng.)"
+                            if _is_gui_mutating_seq(seq_x_eff):
                                 gui_mutated_since_verify = True
                                 gui_verify_blocked_once = False
-                            elif (not is_action or _gui_seq_has_reload(seq_x)) and gui_mutated_since_verify:
+                                if not is_noop_x:
+                                    gui_action_mutates += 1
+                                    if _gui_seq_is_submit_like(seq_x_eff, prev_had_type=(step_idx - last_type_step <= 2)) or change_kind_x == "local_ui":
+                                        gui_submit_like_count += 1
+                            elif (not is_action or _gui_seq_has_reload(seq_x_eff)) and gui_mutated_since_verify:
                                 gui_mutated_since_verify = False
-                            if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x):
+                            if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x_eff):
                                 last_type_step = step_idx
-                            if _gui_type_needs_clear_hint(seq_x, prev_gui_had_clear_or_find):
+                            if _gui_type_needs_clear_hint(seq_x_eff, prev_gui_had_clear_or_find):
                                 tool_text += "\n(Lưu ý: Nếu ô này có sẵn giá trị cũ, kiểm tra ảnh xem có bị gõ nối không (vd `CU_MOI`) — nếu có hãy `triple_click` hoặc `ctrl+a` rồi gõ lại.)"
-                            prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_x)
-                            if _gui_seq_has_save(seq_x) and not policy_pinned:
+                            prev_gui_had_clear_or_find = _gui_seq_ends_with_clear_or_find(seq_x_eff)
+                            if _gui_seq_has_save(seq_x_eff) and not policy_pinned:
                                 tool_text += "\n(Nhắc PDF: PDF đã hiển thị trên trình duyệt thì đọc trực tiếp trên màn hình, KHÔNG tải/lưu file. Nếu đang mở nhầm hộp thoại Save File, nhấn `Escape` ngay.)"
                             _save_gui_trace(
                                 gui_trace_dir,
                                 step=traj.next_step_id(),
                                 surface="x11_gui",
-                                actions=seq_x,
+                                actions=seq_x_eff,
                                 change_kind=change_kind_x,
                                 reason=change_reason_x,
                                 overlay_ms=ov_ms_x[-1] if ov_ms_x else None,
@@ -4294,6 +4567,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 note=f"{state_pair_x} ({status_x})",
                                 raw_png_bytes=raw_bytes_x[-1] if raw_bytes_x else None,
                                 grid_png_bytes=grid_bytes_x[-1] if grid_bytes_x else None,
+                                stitch_png_bytes=stitch_bytes_x[-1] if stitch_bytes_x else None,
                             )
                             pending_images.append((f"x11_screenshot [b{step_idx}, {state_pair_x}]", data_url))
                             saw_image_next = True
@@ -4520,7 +4794,9 @@ class VNPTBuilderAgent(BaseAgent):
                             pinned_facts=pinned_txt,
                             has_mutations=bool(ws_index.mutations),
                             task_tokens=total_in + total_out,
+                            soft_out_rejects=soft_out_rejects,
                         )
+                        soft_out_rejects = int(getattr(self, "_last_soft_out_rejects", soft_out_rejects))
                         rt_pt, rt_ct = self._last_rt_tokens
                         total_in += rt_pt
                         total_out += rt_ct
@@ -4590,8 +4866,16 @@ class VNPTBuilderAgent(BaseAgent):
                 if _gui_tcs:
                     solo_non_gui_streak = 0
                     _g_args = _gui_tcs[0].get("arguments") or {}
-                    _g_acts = _g_args.get("actions") if isinstance(_g_args.get("actions"), list) else None
-                    _g_act_name = str(_g_args.get("action") or _g_args.get("type") or "").strip().lower()
+                    _g_raw_acts = _g_args.get("actions") if isinstance(_g_args.get("actions"), list) else None
+                    _g_acts = _strip_redundant_screenshots(
+                        [a for a in _g_raw_acts if isinstance(a, dict)],
+                        bool(_g_args.get("take_screenshot", True)),
+                    ) if _g_raw_acts else None
+                    _g_act_name = str(
+                        (_g_acts[0].get("action") or _g_acts[0].get("type"))
+                        if _g_acts and len(_g_acts) == 1
+                        else (_g_args.get("action") or _g_args.get("type") or "")
+                    ).strip().lower()
                     if len(_gui_tcs) == 1 and not (_g_acts and len(_g_acts) >= 2) and _g_act_name not in ("screenshot", "key"):
                         single_gui_streak += 1
                     else:
