@@ -18,9 +18,26 @@ class WorkspaceIndex:
     pin_keys: list[str] = field(default_factory=list)
     mutations: list[str] = field(default_factory=list)
     gui_clicks: list[str] = field(default_factory=list)
+    ocr_files: list[str] = field(default_factory=list)
+    blocked_hosts: list[str] = field(default_factory=list)
     env_hint: str = ""
     ledger: list[str] = field(default_factory=list)
     app_files: list[str] = field(default_factory=list)
+
+    def record_ocr_file(self, src_path: str, saved_path: str) -> None:
+        base = src_path.rsplit("/", 1)[-1] or src_path
+        entry = f"{base}->{saved_path}"
+        if entry not in self.ocr_files:
+            self.ocr_files.append(entry)
+            if len(self.ocr_files) > 8:
+                self.ocr_files.pop(0)
+
+    def record_blocked_host(self, host: str) -> None:
+        h = (host or "").strip()
+        if h and h not in self.blocked_hosts:
+            self.blocked_hosts.append(h)
+            if len(self.blocked_hosts) > 6:
+                self.blocked_hosts.pop(0)
 
     def record_action(self, step_idx: int, summary: str) -> None:
         s = re.sub(r"\s+", " ", (summary or "").strip())[:95]
@@ -148,6 +165,18 @@ class WorkspaceIndex:
                 list(self.mutations[-5:]),
                 "; ",
             ))
+        if self.ocr_files:
+            sections.append((
+                "- Ảnh đã OCR (tra cứu /tmp/vnpt_ocr, KHÔNG OCR lặp): ",
+                list(self.ocr_files[-6:]),
+                ", ",
+            ))
+        if self.blocked_hosts:
+            sections.append((
+                "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
+                list(self.blocked_hosts[-4:]),
+                ", ",
+            ))
         if self.gui_clicks:
             sections.append(("- Click GUI gần nhất: ", list(self.gui_clicks[-3:]), "; "))
         if not env_line and not sections:
@@ -168,6 +197,8 @@ class WorkspaceIndex:
             "- Click GUI gần nhất: ",
             "- Khóa pin_fact đang giữ: ",
             "- Tệp đã tạo/sửa: ",
+            "- Ảnh đã OCR (tra cứu /tmp/vnpt_ocr, KHÔNG OCR lặp): ",
+            "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
             "- Thao tác ghi đã chạy (không lặp lại): ",
         ]
         while True:

@@ -1409,9 +1409,10 @@ class VNPTBuilderAgent(BaseAgent):
         args: dict[str, Any],
         *,
         remaining_sec: float,
-        vision_cache: dict[tuple[str, int, int], str],
+        vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]],
+        ws_index: WorkspaceIndex | None = None,
     ) -> tuple[str, bool, int, int]:
-        """Batch parallel OCR/vision extraction across images and PDFs with (path, size, mtime) caching."""
+        """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/vnpt_ocr/ persistence."""
         raw_paths = args.get("paths")
         paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
         if not paths:
@@ -1419,7 +1420,9 @@ class VNPTBuilderAgent(BaseAgent):
         prompt_extra = str(args.get("prompt") or "").strip()
         p_start = max(1, _safe_int(args.get("page_start"), 1))
         p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
-        high_precision = bool(args.get("high_precision", False))
+        high_precision = bool(args.get("high_precision", True))
+        force_reocr = bool(args.get("force_reocr", False))
+        prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
         max_items = 6 if high_precision else 12
 
         stat_py = (
@@ -1444,7 +1447,7 @@ class VNPTBuilderAgent(BaseAgent):
             except ValueError:
                 pass
 
-        items: list[tuple[str, str, tuple[str, int, int]]] = []
+        items: list[tuple[str, str, tuple[str, int, int, bool, str]]] = []
         text_blocks: list[str] = []
         errors: list[str] = []
         skipped_paths: list[str] = []
@@ -1508,11 +1511,11 @@ class VNPTBuilderAgent(BaseAgent):
                         skipped_paths.append(f"{p}#p{pg_num}")
                         break
                     label = f"{p} (trang {pg_num})"
-                    items.append((label, jpg, (f"{p}#p{pg_num}", sz, mtime)))
+                    items.append((label, jpg, (f"{p}#p{pg_num}", sz, mtime, high_precision, prompt_hash)))
                 if eff_end < p_end:
                     capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
             else:
-                items.append((p, p, (p, sz, mtime)))
+                items.append((p, p, (p, sz, mtime, high_precision, prompt_hash)))
         if skipped_paths:
             preview = ", ".join(skipped_paths[:10]) + (f" (+{len(skipped_paths) - 10})" if len(skipped_paths) > 10 else "")
             capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
@@ -1530,14 +1533,22 @@ class VNPTBuilderAgent(BaseAgent):
         if prompt_extra:
             base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
 
-        sem = asyncio.Semaphore(1 if high_precision else 2)
+        sem = asyncio.Semaphore(2)
         t_vis_start = time.monotonic()
 
-        async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int]) -> tuple[str, int, int, bool]:
-            if ckey in vision_cache:
-                return f"=== {label} (cache) ===\n{vision_cache[ckey]}", 0, 0, True
+        async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:
+            tier_tag = "v-pro" if ckey[3] else "v-swift"
+            if not force_reocr and ckey in vision_cache:
+                cached_txt, saved_p = vision_cache[ckey]
+                preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
+                return (
+                    f"=== {label} (ĐÃ OCR bằng {tier_tag}, lưu tại {saved_p} — dùng exec_python/read_file tra cứu, KHÔNG OCR lặp trừ khi force_reocr=True) ===\n{preview}",
+                    0,
+                    0,
+                    True,
+                )
             async with sem:
-                data_url, info = await self._read_image_data_url(env, img_path, max_dim=1400)
+                data_url, info = await self._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
                 if not data_url:
                     return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
                 candidates = [vision_model]
@@ -1574,8 +1585,17 @@ class VNPTBuilderAgent(BaseAgent):
                             usage = getattr(resp, "usage", None)
                             pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                             ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                            vision_cache[ckey] = content
-                            return f"=== {label} ===\n{content}", pt, ct, True
+                            ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
+                            saved_p = f"/tmp/vnpt_ocr/{ocr_id}.txt"
+                            try:
+                                await self._upload_text(env, saved_p, content)
+                            except Exception:
+                                saved_p = ""
+                            vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
+                            if ws_index is not None and saved_p:
+                                ws_index.record_ocr_file(ckey[0], saved_p)
+                            save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
+                            return f"=== {label} ({'v-pro' if 'pro' in cand_m.lower() else 'v-swift'}){save_note} ===\n{content}", pt, ct, True
                         except Exception as exc:
                             last_err = f"{type(exc).__name__}: {exc}"
                             is_rl = isinstance(exc, RateLimitError) or "429" in last_err
@@ -1809,9 +1829,51 @@ class VNPTBuilderAgent(BaseAgent):
         file_schema = dossier["schema"]
         probe_imgs = extract_probe_images(probe_raw)
         api_map = ""
-        if any(h.endswith(".local") and "gui" not in h.lower() for h in probe_hosts):
+        blocked_http_hosts: list[str] = []
+        non_gui_hosts = [h for h in probe_hosts if h.endswith(".local") and "gui" not in h.lower()]
+        if non_gui_hosts:
             api_map = await self._probe_web_apis(environment, probe_hosts)
+        if has_gui_api and non_gui_hosts and not api_map:
+            probe_py = (
+                "import json, socket\n"
+                f"hosts = json.loads({json.dumps(non_gui_hosts[:4])!r})\n"
+                "blocked = []\n"
+                "for h in hosts:\n"
+                "  ok = False\n"
+                "  for port in (80, 8080, 8000, 3000, 5000):\n"
+                "    try:\n"
+                "      s = socket.create_connection((h, port), timeout=1.0)\n"
+                "      s.close(); ok = True; break\n"
+                "    except OSError: pass\n"
+                "  if not ok: blocked.append(h)\n"
+                "print(json.dumps(blocked))\n"
+            )
+            rc_bh, out_bh, _ = await self._exec(environment, f"python3 -c {shlex.quote(probe_py)}", timeout_sec=10)
+            if rc_bh == 0 and out_bh.strip():
+                try:
+                    parsed_bh = json.loads(out_bh.strip().splitlines()[-1])
+                    if isinstance(parsed_bh, list):
+                        blocked_http_hosts = [str(x) for x in parsed_bh if x]
+                except ValueError:
+                    pass
         expected_outputs = _extract_expected_outputs(instruction)
+
+        gui_api_hint = ""
+        if has_gui_api:
+            if blocked_http_hosts:
+                gui_api_hint = (
+                    f"### CẢNH BÁO GUI API (đã xác minh đầu bài):\n"
+                    f"HTTP/TCP trực tiếp tới `{', '.join(blocked_http_hosts)}` BỊ CHẶN từ CLI — "
+                    f"**CẤM** mất bước thử `curl`/`urllib`/`HttpSession` tới các host này. Hãy mở `gui_desktop` ngay từ bước 1!\n"
+                )
+            elif not api_map:
+                gui_api_hint = (
+                    "### CẢNH BÁO GUI API (mạng backend cô lập):\n"
+                    "Container này chỉ giao tiếp với ứng dụng qua `gui_desktop` (`/app/.gui_token`). "
+                    "Mọi URL hiển thị trên thanh địa chỉ trình duyệt (như `erp.local`, `*.local`, `localhost:8080`, `127.0.0.1:8080`) "
+                    "**KHÔNG** truy cập được từ CLI/Python — **CẤM** dò `socket`/`urllib`/`curl`/`/etc/hosts`/`ip route` hay tìm mã nguồn app. "
+                    "Hãy thao tác 100% qua `gui_desktop` ngay từ bước 1 (và gom nhiều bước chắc chắn vào `actions=[...]`).\n"
+                )
 
         vision_hint = ""
         if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
@@ -1820,7 +1882,7 @@ class VNPTBuilderAgent(BaseAgent):
                 f"### Gợi ý OCR song song:\nPhát hiện {len(probe_imgs)} ảnh"
                 + (f" ({img_preview})" if img_preview else "")
                 + (" và PDF scan" if "SCANNED" in file_schema else "")
-                + " — gọi `extract_vision(paths=[...])` 1 lượt song song thay vì `view_image` từng tệp.\n"
+                + " — gọi `extract_vision(paths=[...])` 1 lượt song song (mặc định `high_precision=True`, lưu toàn văn tại `/tmp/vnpt_ocr/*.txt`).\n"
             )
 
         user_intro = (
@@ -1828,6 +1890,7 @@ class VNPTBuilderAgent(BaseAgent):
             f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
             + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
+            + gui_api_hint
             + vision_hint
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Ưu tiên `exec_python` cho khám phá/xử lý/ghi kết quả, `extract_vision` cho nhiều ảnh/PDF scan, `read_file` cho từng tệp cụ thể và `pin_fact` để ghim quy chế."
@@ -1842,6 +1905,8 @@ class VNPTBuilderAgent(BaseAgent):
         pinned_facts: list[str] = []
         pinned_key_to_idx: dict[str, int] = {}
         ws_index = WorkspaceIndex(env_hint=env_hint, app_files=probe_files)
+        for _bh in blocked_http_hosts:
+            ws_index.record_blocked_host(_bh)
         traj.add_step(source="user", message=instruction)
 
         cmd_counter = 0
@@ -1853,6 +1918,10 @@ class VNPTBuilderAgent(BaseAgent):
         ok_cmd_steps: dict[str, int] = {}
         last_gui_sig: str | None = None
         last_gui_img_sig: str | None = None
+        recent_gui_img_sigs: list[str] = []
+        recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
+        consec_single_scroll = 0
+        last_gui_nav_only = False
         gui_stuck_count = 0
         unchanged_img_count = 0
         last_click_xy: tuple[int, int] | None = None
@@ -1874,7 +1943,7 @@ class VNPTBuilderAgent(BaseAgent):
         completed_mutation_fps: set[str] = set()
         uncertain_mutation_fps: set[str] = set()
         summary_cache: dict[tuple[str, int, str, str], str] = {}
-        vision_cache: dict[tuple[str, int, int], str] = {}
+        vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]] = {}
         read_file_counts: dict[str, int] = {}
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
@@ -1972,6 +2041,14 @@ class VNPTBuilderAgent(BaseAgent):
                                 for pt in messages[i]["content"]
                             ]
 
+                gui_nav_fast = bool(
+                    last_tool_name in ("gui_desktop", "x11_gui")
+                    and last_gui_nav_only
+                    and gui_stuck_count == 0
+                    and unchanged_img_count == 0
+                    and not finalize_mode
+                    and not force_medium_next
+                )
                 active_model, use_pro_effort, force_tool = _select_route_v3(
                     models,
                     route_mode=route_mode,
@@ -1982,7 +2059,9 @@ class VNPTBuilderAgent(BaseAgent):
                     saw_image_next=saw_image_next,
                     last_tool_name=last_tool_name,
                     last_tool_args=last_tool_args,
+                    gui_nav_fast=gui_nav_fast,
                 )
+                last_gui_nav_only = False
                 step_effort = "medium" if (
                     rem_sec_now >= 180.0
                     and (
@@ -2035,7 +2114,16 @@ class VNPTBuilderAgent(BaseAgent):
                 )
                 send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
 
-                rem_llm = max(15.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+                step_tools = active_tools
+                if finalize_mode and step_idx > 10:
+                    _fin_drop = {"extract_vision", "view_image"}
+                    if rem_sec_now < 35.0:
+                        _fin_drop |= {"gui_desktop", "x11_gui"}
+                    _kept = [t for t in active_tools if t.get("function", {}).get("name") not in _fin_drop]
+                    if _kept:
+                        step_tools = _kept
+
+                rem_llm = max(12.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                 llm_cap = min(45.0 if "pro" in active_model.lower() else 35.0, rem_llm)
                 orig_model = active_model
                 fallback_from: str | None = None
@@ -2045,7 +2133,7 @@ class VNPTBuilderAgent(BaseAgent):
                             client,
                             active_model,
                             send_messages,
-                            tools=active_tools,
+                            tools=step_tools,
                             use_pro_effort=use_pro_effort,
                             reasoning_effort=step_effort,
                             force_tool=force_tool,
@@ -2056,11 +2144,12 @@ class VNPTBuilderAgent(BaseAgent):
                 except asyncio.TimeoutError:
                     resp = None
                     rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                    if rem_after >= 60.0:
-                        for fb_key, fb_cap in (("swift", 35.0), ("flash", 30.0)):
+                    if rem_after >= 12.0:
+                        fb_order = (("flash", 20.0),) if rem_after < 40.0 else (("swift", 30.0), ("flash", 25.0))
+                        for fb_key, fb_cap in fb_order:
                             fb_model = models.get(fb_key)
                             rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                            if not fb_model or fb_model == active_model or rem_after < 25.0:
+                            if not fb_model or fb_model == active_model or rem_after < 10.0:
                                 continue
                             active_model = fb_model
                             try:
@@ -2069,13 +2158,13 @@ class VNPTBuilderAgent(BaseAgent):
                                         client,
                                         active_model,
                                         send_messages,
-                                        tools=active_tools,
+                                        tools=step_tools,
                                         use_pro_effort=False,
                                         reasoning_effort="low",
                                         force_tool=force_tool,
                                         pinned_indices=pinned_indices,
                                     ),
-                                    timeout=min(fb_cap, max(10.0, rem_after - 10.0)),
+                                    timeout=min(fb_cap, max(8.0, rem_after - 3.0)),
                                 )
                                 fallback_from = orig_model
                                 break
@@ -2308,6 +2397,21 @@ class VNPTBuilderAgent(BaseAgent):
                             mutations_line_count=mutations_line_count,
                         )
                         noise_this = noise_py
+                        if has_gui_api and not api_map and any(
+                            k in tool_text for k in (
+                                "No address associated with hostname",
+                                "Temporary failure in name resolution",
+                                "Connection refused",
+                                "Remote end closed connection",
+                            )
+                        ):
+                            _m_host = re.search(r"https?://([^/:\s'\"<>]+)", tool_text)
+                            if _m_host:
+                                ws_index.record_blocked_host(_m_host.group(1))
+                            tool_text += (
+                                "\n⚠️ MẠNG BACKEND BỊ CÔ LẬP: Đừng dò HTTP/socket/`/etc/hosts`/`ip route` nữa "
+                                "— mọi thao tác phải đi qua `gui_desktop`."
+                            )
                         if ok_py:
                             consecutive_errors = 0
                             recent_err_outs.clear()
@@ -2325,6 +2429,7 @@ class VNPTBuilderAgent(BaseAgent):
                             args,
                             remaining_sec=rem_vis,
                             vision_cache=vision_cache,
+                            ws_index=ws_index,
                         )
                         total_in += vpt
                         total_out += vct
@@ -2419,6 +2524,21 @@ class VNPTBuilderAgent(BaseAgent):
                             ws_index.record_action(step_idx, f"bash rc={rc} {cmd[:30]} => {_result_gist(combined, 42)}")
                             tool_text += _timeout_hint(cmd_l, rc)
                             tool_text += _error_hint(combined)
+                            if has_gui_api and not api_map and any(
+                                k in tool_text for k in (
+                                    "No address associated with hostname",
+                                    "Temporary failure in name resolution",
+                                    "Connection refused",
+                                    "Remote end closed connection",
+                                )
+                            ):
+                                _m_host = re.search(r"https?://([^/:\s'\"<>]+)", tool_text)
+                                if _m_host:
+                                    ws_index.record_blocked_host(_m_host.group(1))
+                                tool_text += (
+                                    "\n⚠️ MẠNG BACKEND BỊ CÔ LẬP: Đừng dò HTTP/socket/`/etc/hosts`/`ip route` nữa "
+                                    "— mọi thao tác phải đi qua `gui_desktop`."
+                                )
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
                                 ws_index.record_mutation(step_idx, cmd, rc, combined)
                                 if mut_fp:
@@ -2608,10 +2728,35 @@ class VNPTBuilderAgent(BaseAgent):
                             consecutive_errors += 1
                             noise_this = True
                         else:
-                            ws_index.record_gui_click(step_idx, args)
                             cur_gui_xy = _extract_last_click_xy(args)
                             raw_actions_g = args.get("actions")
                             seq_g = [a for a in raw_actions_g if isinstance(a, dict)] if isinstance(raw_actions_g, list) and raw_actions_g else [args]
+                            is_single_scroll_g = (
+                                not raw_actions_g and str(args.get("type") or args.get("action") or "") == "scroll"
+                            )
+                            consec_single_scroll = consec_single_scroll + 1 if is_single_scroll_g else 0
+                            same_state_hits_g = 0
+                            if cur_gui_xy is not None and last_gui_img_sig is not None:
+                                for st_img, _, st_xy in recent_gui_states:
+                                    if (
+                                        st_img == last_gui_img_sig
+                                        and st_xy is not None
+                                        and abs(cur_gui_xy[0] - st_xy[0]) <= 15
+                                        and abs(cur_gui_xy[1] - st_xy[1]) <= 15
+                                    ):
+                                        same_state_hits_g += 1
+                            if same_state_hits_g >= 2:
+                                tool_text = (
+                                    f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {same_state_hits_g} lần trên cùng màn hình không đổi. "
+                                    "Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
+                                )
+                                ws_index.record_action(step_idx, f"gui_desktop blocked repeat {cur_gui_xy}")
+                                escalate_next = True
+                                consecutive_errors += 1
+                                traj_obs.append({"content": tool_text})
+                                messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                                continue
+                            ws_index.record_gui_click(step_idx, args)
                             need_shot_g = bool(args.get("take_screenshot", True)) or any(
                                 str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_g
                             )
@@ -2653,13 +2798,33 @@ class VNPTBuilderAgent(BaseAgent):
                                 pending_images.append(("gui_desktop_screenshot", data_url))
                                 saw_image_next = True
                                 consecutive_errors = 0
-                                if call_sig == last_gui_sig and img_sig == last_gui_img_sig:
+                                img_changed_g = img_sig not in recent_gui_img_sigs
+                                nav_only_g = all(
+                                    str(a.get("type") or a.get("action") or "") in ("scroll", "screenshot")
+                                    or (
+                                        str(a.get("type") or a.get("action") or "") == "key"
+                                        and any(k.lower() in ("pagedown", "pageup", "home", "end", "down", "up") for k in (a.get("keys") or []))
+                                    )
+                                    for a in seq_g
+                                )
+                                last_gui_nav_only = bool(img_changed_g and nav_only_g)
+                                if img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig):
+                                    unchanged_img_count += 1
                                     gui_stuck_count += 1
                                     if gui_stuck_count >= 2:
-                                        tool_text += "\nCẢNH BÁO: Màn hình KHÔNG ĐỔI sau khi lặp cùng thao tác GUI."
+                                        tool_text += "\nCẢNH BÁO: Màn hình KHÔNG ĐỔI hoặc lặp lại ảnh cũ sau thao tác GUI — hãy dùng `PageDown`/`End`/`Ctrl+F` hoặc đổi vị trí thao tác."
                                         escalate_next = True
                                 else:
+                                    unchanged_img_count = 0
                                     gui_stuck_count = 0
+                                if consec_single_scroll >= 2:
+                                    tool_text += "\nGỢI Ý: Đã cuộn đơn lẻ nhiều bước — hãy gộp `actions=[...]` hoặc dùng phím `PageDown`/`End`/`Ctrl+F` để nhanh hơn."
+                                recent_gui_img_sigs.append(img_sig)
+                                if len(recent_gui_img_sigs) > 4:
+                                    recent_gui_img_sigs.pop(0)
+                                recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_gui_xy))
+                                if len(recent_gui_states) > 6:
+                                    recent_gui_states.pop(0)
                                 if cur_gui_xy is not None:
                                     last_gui_click_xy = cur_gui_xy
                                 last_gui_sig, last_gui_img_sig = call_sig, img_sig
@@ -2684,17 +2849,31 @@ class VNPTBuilderAgent(BaseAgent):
                             noise_indices.add(len(messages) - 1)
                             continue
                         cur_xy = _extract_last_click_xy(args)
+                        same_state_hits_x = 0
+                        if cur_xy is not None and last_gui_img_sig is not None:
+                            for st_img, _, st_xy in recent_gui_states:
+                                if (
+                                    st_img == last_gui_img_sig
+                                    and st_xy is not None
+                                    and abs(cur_xy[0] - st_xy[0]) <= 15
+                                    and abs(cur_xy[1] - st_xy[1]) <= 15
+                                ):
+                                    same_state_hits_x += 1
                         if (
-                            cur_xy is not None
-                            and last_click_xy is not None
-                            and unchanged_img_count >= 3
-                            and abs(cur_xy[0] - last_click_xy[0]) <= 15
-                            and abs(cur_xy[1] - last_click_xy[1]) <= 15
+                            same_state_hits_x >= 2
+                            or (
+                                cur_xy is not None
+                                and last_click_xy is not None
+                                and unchanged_img_count >= 3
+                                and abs(cur_xy[0] - last_click_xy[0]) <= 15
+                                and abs(cur_xy[1] - last_click_xy[1]) <= 15
+                            )
                         ):
                             tool_text = (
-                                f"CHẶN CLICK LẶP X11: ảnh không đổi sau {unchanged_img_count} thao tác quanh {last_click_xy} (±15px). "
+                                f"CHẶN CLICK LẶP X11: ảnh không đổi sau thao tác quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, unchanged_img_count)}). "
                                 "Hãy dùng phím mũi tên/PageDown/Tab/Enter, cuộn, hoặc kiểm tra cửa sổ đang active (`xdotool getactivewindow`)."
                             )
+                            ws_index.record_action(step_idx, f"x11_gui blocked repeat {cur_xy or last_click_xy}")
                             escalate_next = True
                             consecutive_errors += 1
                             traj_obs.append({"content": tool_text})
@@ -2760,6 +2939,21 @@ class VNPTBuilderAgent(BaseAgent):
                             else:
                                 unchanged_img_count = 0
                                 gui_stuck_count = 0
+                            recent_gui_img_sigs.append(img_sig)
+                            if len(recent_gui_img_sigs) > 4:
+                                recent_gui_img_sigs.pop(0)
+                            recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_xy))
+                            if len(recent_gui_states) > 6:
+                                recent_gui_states.pop(0)
+                            nav_only_x = all(
+                                str(a.get("type") or a.get("action") or "") in ("scroll", "screenshot")
+                                or (
+                                    str(a.get("type") or a.get("action") or "") == "key"
+                                    and any(k.lower() in ("pagedown", "pageup", "home", "end", "down", "up") for k in (a.get("keys") or []))
+                                )
+                                for a in seq_x
+                            )
+                            last_gui_nav_only = bool(img_sig != last_gui_img_sig and nav_only_x)
                             if cur_xy is not None:
                                 last_click_xy = cur_xy
                             last_gui_sig, last_gui_img_sig = call_sig, img_sig

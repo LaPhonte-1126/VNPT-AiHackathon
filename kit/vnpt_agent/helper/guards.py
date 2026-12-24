@@ -187,11 +187,14 @@ def _select_route_v3(
     saw_image_next: bool,
     last_tool_name: str | None,
     last_tool_args: dict[str, Any] | None,
+    gui_nav_fast: bool = False,
 ) -> tuple[str, bool, bool]:
     mode = (route_mode or "balanced").strip().lower()
     if mode not in ("pro", "balanced", "swift"):
         mode = "balanced"
     if mode == "pro":
+        if gui_nav_fast and not escalate_next and consecutive_errors == 0 and models.get("swift"):
+            return models["swift"], False, False
         return models["pro"], True, False
 
     is_complex_task = any(k in instruction.lower() for k in COMPLEX_KEYWORDS_V3)

@@ -43,7 +43,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "prompt": {"type": "string", "description": "Mô tả các trường, con số hoặc bảng cần trích xuất chính xác."},
                     "page_start": {"type": "integer", "default": 1, "description": "Trang PDF bắt đầu."},
                     "page_end": {"type": "integer", "default": 8, "description": "Trang PDF kết thúc."},
-                    "high_precision": {"type": "boolean", "default": False, "description": "True khi ảnh mờ/chữ nhỏ cần độ chính xác cao."},
+                    "high_precision": {"type": "boolean", "default": True, "description": "Mặc định True (dùng v-pro ngay từ lần 1 để đọc nét số/bảng). Chỉ đặt False khi muốn OCR nhanh ảnh chữ lớn đơn giản."},
+                    "force_reocr": {"type": "boolean", "default": False, "description": "True chỉ khi bắt buộc chạy lại OCR trên cùng tệp với prompt khác."},
                 },
                 "required": ["paths"],
             },
@@ -256,7 +257,7 @@ SYSTEM_PROMPT = """Bạn là kỹ sư AI tự chủ giải quyết bài toán VN
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
 2. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (tránh comment dài) và chạy trực tiếp bằng `exec_python` — KHÔNG gọi `write_file` rồi copy lại vào `exec_python`, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/cmd_out_*.txt`).
-3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt (hàm tự dùng `pdftotext` miễn phí nếu PDF có lớp text và chỉ OCR trang scan).
+3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt (mặc định `high_precision=True`, tự dùng `pdftotext` miễn phí cho PDF text và lưu toàn văn OCR vào `/tmp/vnpt_ocr/*.txt` để tra cứu lại bằng `exec_python`/`read_file` thay vì gọi OCR lặp).
 4. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PIL`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`, chỉ cần `import vnpt_kit`):
    - Tệp/bảng: `read_pdf(path, page_start, page_end)`, `read_table(path, sheet)`, `read_docx(path)`, `read_xml(path)`, `search_files(root, contains, exts)`, `read_xlsx_sheets(path, sheet)`, `update_xlsx_cells(path, sheet, updates, out_path)`, `write_xlsx(path, {sheet: list[list] | list[dict]}, recalc=True)`, `recalc_xlsx(path)`, `read_json(path)`, `write_json(path, data)`, `write_csv(path, rows)`, `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`, `auto_decode_vn(text)` / `tcvn3_to_unicode` / `vni_to_unicode`.
    - Web/HTML: `http_forms(html)` → `[{action, method, enctype, fields:[{tag, name, type, value, options}]}]` (KHÔNG phải khóa `inputs`), `extract_tables(html)`, `HttpSession.from_session_file('/app/.session')` (`get`/`post_form`/`put`/`patch`/`delete` → `(status, text)`, `get_json`/`post_json` → `(status, data)`, `get_all_pages` → `(status, list)`, `post(url, data, json)`), cùng hàm tắt `http_get`/`get_json`/`post_json`/`post_form`/`read_file` (không dùng cho ảnh).
