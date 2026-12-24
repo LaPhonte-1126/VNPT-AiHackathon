@@ -90,6 +90,7 @@ from .helper import (
     _extract_probe_surfaces,
     _format_env_probe,
     _format_transcript_entry,
+    _head_tail,
     _is_protected_path,
     _is_soft_api_error,
     _is_soft_html_or_api_error,
