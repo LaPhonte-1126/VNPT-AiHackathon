@@ -868,11 +868,20 @@ class HttpSession:
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8", "replace")
 
-    def post_form(self, url: str, data: dict[str, Any], referer: str | None = None, timeout: int = 20) -> tuple[int, str]:
+    def post_form(
+        self,
+        url: str,
+        data: dict[str, Any],
+        referer: str | None = None,
+        timeout: int = 20,
+        cookie: str | None = None,
+    ) -> tuple[int, str]:
         body = urllib.parse.urlencode(data).encode("utf-8")
         extra = {"Content-Type": "application/x-www-form-urlencoded"}
         if referer:
             extra["Referer"] = referer
+        if cookie:
+            extra["Cookie"] = cookie
         req = urllib.request.Request(url, data=body, headers=self._base_headers(extra), method="POST")
         try:
             with self.opener.open(req, timeout=timeout) as resp:
@@ -995,6 +1004,40 @@ def http_get(url: str, cookie: str | None = None, timeout: int = 20) -> tuple[in
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
+
+
+def get_json(url: str, timeout: int = 20) -> tuple[int, Any]:
+    """Shortcut using /app/.session cookie file to GET JSON."""
+    return HttpSession.from_session_file("/app/.session").get_json(url, timeout=timeout)
+
+
+def post_json(url: str, payload: Any, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, Any]:
+    """Shortcut using /app/.session cookie file to POST JSON."""
+    return HttpSession.from_session_file("/app/.session").post_json(url, payload, headers=headers, timeout=timeout)
+
+
+def post_form(url: str, data: dict[str, Any], referer: str | None = None, timeout: int = 20) -> tuple[int, str]:
+    """Shortcut using /app/.session cookie file to POST form data."""
+    return HttpSession.from_session_file("/app/.session").post_form(url, data, referer=referer, timeout=timeout)
+
+
+def read_file(path: str, sheet: str | None = None) -> Any:
+    """Unified stdlib reader for common document/data formats (non-image)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+        raise ValueError("Ảnh không đọc qua vnpt_kit.read_file; hãy dùng công cụ read_file(path=...) hoặc view_image.")
+    if ext == ".pdf":
+        return read_pdf(path)
+    if ext == ".docx":
+        return read_docx(path)
+    if ext in (".xlsx", ".xls"):
+        return read_table(path, sheet=sheet)
+    if ext == ".xml":
+        return read_xml(path)
+    if ext == ".json":
+        return read_json(path)
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        return f.read()
 '''
 
 

@@ -610,6 +610,8 @@ def _error_hint(combined: str) -> str:
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
     if "syntaxerror" in cl and 'file "<string>"' in cl:
         return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy lưu bằng `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
+    if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
+        return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `write_xlsx`, `search_files`, `http_forms`, `extract_tables`, `HttpSession`, `http_get`, `get_json`, `post_json`, `post_form`."
     return ""
 
 
@@ -1431,6 +1433,7 @@ class VNPTBuilderAgent(BaseAgent):
         model: str,
         messages: list[dict[str, Any]],
         *,
+        tools: list[dict[str, Any]] | None = None,
         use_pro_effort: bool = False,
         reasoning_effort: str = "low",
         force_tool: bool = False,
@@ -1439,7 +1442,7 @@ class VNPTBuilderAgent(BaseAgent):
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": messages,
-            "tools": TOOL_SCHEMAS,
+            "tools": tools if tools is not None else TOOL_SCHEMAS,
             "tool_choice": "required" if force_tool else "auto",
             "temperature": 0,
             "stream": False,
@@ -1935,6 +1938,13 @@ class VNPTBuilderAgent(BaseAgent):
             "        print(f'BASE={base} COOKIE_FILE=/app/.session METHODS={\",\".join(sorted(methods) or [\"GET\",\"POST\"])}')\n"
             "        print('ENDPOINTS=' + ', '.join(ep_list))\n"
             "        raise SystemExit(0)\n"
+            "      links = sorted({m.split('#')[0] for m in re.findall(r'href=[\"\'](/[^\"\'\\s>]+)[\"\']', html) if not re.search(r'\\.(?:css|js|png|jpg|jpeg|svg|ico|woff2?|ttf)(?:\\?|$)', m, re.I)})[:25]\n"
+            "      forms = sorted(set(re.findall(r'<form[^>]*action=[\"\']([^\"\'\\s>]+)[\"\']', html, re.I)))[:10]\n"
+            "      if links or forms:\n"
+            "        print(f'BASE={base} COOKIE_FILE=/app/.session TYPE=HTML')\n"
+            "        if links: print('ROUTES=' + ', '.join(links))\n"
+            "        if forms: print('FORMS=' + ', '.join(forms))\n"
+            "        raise SystemExit(0)\n"
             "    except Exception: continue\n"
         )
         rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=12)
@@ -1962,6 +1972,11 @@ class VNPTBuilderAgent(BaseAgent):
         ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
         probe_files = _extract_probe_files(probe_raw)
         surf_probed, has_gui_api, has_x11 = _extract_probe_surfaces(probe_raw)
+        active_tools = [
+            t for t in TOOL_SCHEMAS
+            if not (surf_probed and not has_gui_api and t.get("function", {}).get("name") == "gui_desktop")
+            and not (surf_probed and not has_x11 and t.get("function", {}).get("name") == "x11_gui")
+        ]
         probe_hosts = _extract_probe_hosts(probe_raw)
         api_map = ""
         if probe_hosts and "session=/app/.session" in env_intro:
@@ -2125,6 +2140,7 @@ class VNPTBuilderAgent(BaseAgent):
                             client,
                             active_model,
                             send_messages,
+                            tools=active_tools,
                             use_pro_effort=use_pro_effort,
                             reasoning_effort=step_effort,
                             force_tool=force_tool,
@@ -2154,6 +2170,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         client,
                                         active_model,
                                         send_messages,
+                                        tools=active_tools,
                                         use_pro_effort=False,
                                         reasoning_effort="low",
                                         force_tool=force_tool,
@@ -2496,6 +2513,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
                                 ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
+                                _bname = os.path.basename(p)
+                                recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = _check_py_syntax(p, content)
                                 if syn_err:
                                     tool_text = f"WROTE {p} {nbytes}B\n{syn_err}"
@@ -2555,6 +2574,8 @@ class VNPTBuilderAgent(BaseAgent):
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
                                 ws_index.record_action(step_idx, f"edit_file {p} -> OK")
+                                _bname = os.path.basename(p)
+                                recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = None
                                 if p.lower().endswith(".py"):
                                     crc, _, cerr = await self._exec(
