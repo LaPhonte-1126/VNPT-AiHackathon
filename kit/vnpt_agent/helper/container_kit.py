@@ -1335,14 +1335,17 @@ class HttpSession:
 
     @staticmethod
     def _build_url(url: str, params: dict[str, Any] | None = None) -> str:
-        if not params:
-            return url
         parsed = urllib.parse.urlsplit(url)
-        qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
-        for k, v in params.items():
-            if v is not None:
-                qs[str(k)] = str(v)
-        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs), parsed.fragment))
+        path = urllib.parse.quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
+        if params:
+            qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+            for k, v in params.items():
+                if v is not None:
+                    qs[str(k)] = str(v)
+            query = urllib.parse.urlencode(qs)
+        else:
+            query = urllib.parse.quote(parsed.query, safe="=&+%:@!$'()*,;/-._~")
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, query, parsed.fragment))
 
     def _merge_cookie_header(self, url: str, base_cookie: str | None) -> str | None:
         merged: dict[str, str] = {}

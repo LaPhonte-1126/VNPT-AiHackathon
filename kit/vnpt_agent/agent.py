@@ -491,7 +491,7 @@ class VNPTBuilderAgent(BaseAgent):
                 parts = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
             payload["keys"] = [key_alias.get(p.lower(), p.lower() if len(p) > 1 else p) for p in parts]
         elif action == "scroll":
-            dy_val = max(-20, min(20, _coord_int(item.get("dy"), -3)))
+            dy_val = max(-10, min(10, _coord_int(item.get("dy"), -3)))
             payload.update({
                 "x": _coord_int(item.get("x"), 640),
                 "y": _coord_int(item.get("y"), 360),
