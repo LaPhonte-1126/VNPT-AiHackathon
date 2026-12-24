@@ -640,6 +640,38 @@ class VNPTBuilderAgent(BaseAgent):
     ) -> tuple[str, str | None]:
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+        if len(seq) == 1 and str(seq[0].get("action") or seq[0].get("type") or "").strip().lower() == "scroll_stitch":
+            max_scrolls = max(1, min(_coord_int(seq[0].get("max_scrolls"), 3), 4))
+            dy_st = _coord_int(seq[0].get("dy"), -8) or -8
+            sx = _coord_int(seq[0].get("x"), 640)
+            sy = _coord_int(seq[0].get("y"), 360)
+            sc_clicks = max(1, min(abs(dy_st), 10))
+            frames_b: list[bytes] = []
+            prev_raw_st: bytes | None = None
+            for sc_i in range(max_scrolls + 1):
+                if sc_i > 0:
+                    await self._run_x11_gui(
+                        env,
+                        {"actions": [{"action": "scroll", "x": sx, "y": sy, "scroll_dir": "down" if dy_st < 0 else "up", "scroll_clicks": sc_clicks}, {"action": "wait", "seconds": 0.35}], "take_screenshot": False},
+                        display=display,
+                    )
+                shot_raw_list: list[bytes] = []
+                await self._run_x11_gui(env, {"action": "screenshot", "take_screenshot": True}, display=display, raw_bytes_out=shot_raw_list)
+                cur_b = shot_raw_list[-1] if shot_raw_list else None
+                if not cur_b:
+                    break
+                if prev_raw_st is not None:
+                    ab, _ = check_batch_surprise(prev_raw_st, cur_b, expect_nav=True)
+                    if ab:
+                        break
+                frames_b.append(cur_b)
+                prev_raw_st = cur_b
+            stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
+            if sok and stitched_b:
+                st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
+                return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
+            return "scroll_stitch lỗi: không chụp được khung hình.", None
+
         take_shot = bool(args.get("take_screenshot", True))
         disp = display.strip() if isinstance(display, str) and display.strip() else ":99"
         cmds = [f"export DISPLAY={shlex.quote(disp)}"]
@@ -2984,11 +3016,19 @@ class VNPTBuilderAgent(BaseAgent):
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
                 if (has_gui_api or has_x11) and send_messages and send_messages[-1].get("role") == "user":
                     budget_ln = _format_gui_budget_line(step_idx, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
+                    pacing_ln = ""
+                    if solo_non_gui_streak >= 2:
+                        pacing_ln = "\n(Nhịp: đã gọi tool phụ lẻ 2 lượt liên tiếp — hãy ghép `pin_fact`/`answer.json`/`read_file` song song với `gui_desktop`/`x11_gui`.)"
+                        solo_non_gui_streak = 0
+                    elif single_gui_click_streak >= 2:
+                        pacing_ln = "\n(Nhịp: đã bấm GUI lẻ 2 lượt liên tiếp — hãy gộp chuỗi chắc chắn vào `actions=[...]` để giảm bước.)"
+                        single_gui_click_streak = 0
+                    tail_txt = budget_ln + pacing_ln
                     last_u = dict(send_messages[-1])
                     if isinstance(last_u.get("content"), list):
-                        last_u["content"] = [*last_u["content"], {"type": "text", "text": budget_ln}]
+                        last_u["content"] = [*last_u["content"], {"type": "text", "text": tail_txt}]
                     else:
-                        last_u["content"] = f"{last_u.get('content') or ''}\n\n{budget_ln}".strip()
+                        last_u["content"] = f"{last_u.get('content') or ''}\n\n{tail_txt}".strip()
                     send_messages = [*send_messages[:-1], last_u]
                 orig_model = active_model
                 fallback_from: str | None = None
@@ -4548,6 +4588,7 @@ class VNPTBuilderAgent(BaseAgent):
                     single_gui_streak = 0
                 _gui_tcs = [tc for fn, tc in zip(_step_fns, traj_tcs) if fn in ("gui_desktop", "x11_gui")]
                 if _gui_tcs:
+                    solo_non_gui_streak = 0
                     _g_args = _gui_tcs[0].get("arguments") or {}
                     _g_acts = _g_args.get("actions") if isinstance(_g_args.get("actions"), list) else None
                     _g_act_name = str(_g_args.get("action") or _g_args.get("type") or "").strip().lower()
@@ -4555,8 +4596,18 @@ class VNPTBuilderAgent(BaseAgent):
                         single_gui_streak += 1
                     else:
                         single_gui_streak = 0
-                elif any(fn in ("exec_python", "run_bash", "finish") for fn in _step_fns):
-                    single_gui_streak = 0
+                    if len(_gui_tcs) == 1 and len(_step_fns) == 1 and not (_g_acts and len(_g_acts) >= 2) and _g_act_name == "click":
+                        single_gui_click_streak += 1
+                    else:
+                        single_gui_click_streak = 0
+                else:
+                    single_gui_click_streak = 0
+                    if len(_step_fns) == 1 and _step_fns[0] in ("pin_fact", "view_image", "exec_python", "read_file", "write_file", "edit_file"):
+                        solo_non_gui_streak += 1
+                    else:
+                        solo_non_gui_streak = 0
+                    if any(fn in ("exec_python", "run_bash", "finish") for fn in _step_fns):
+                        single_gui_streak = 0
 
                 if pending_images:
                     img_parts: list[dict[str, Any]] = []
