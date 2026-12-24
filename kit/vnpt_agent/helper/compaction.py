@@ -201,9 +201,9 @@ def _compact_messages(
             for part in content
         ]
 
-    keep_recent = 5 if aggressive else 10
+    keep_recent = 5 if aggressive else 7
     cutoff = max(2, len(messages) - keep_recent)
-    arg_cap = 200 if aggressive else 600
+    arg_cap = 200 if aggressive else 360
     for idx in range(2, cutoff):
         if idx in immutable:
             msg = messages[idx]
@@ -231,9 +231,9 @@ def _compact_messages(
             if idx in noise:
                 cap, tier = 240, "noise"
             elif idx in pinned:
-                cap, tier = (2800 if aggressive else 4500), "pinned"
+                cap, tier = (2200 if aggressive else 3000), "pinned"
             else:
-                cap, tier = (260 if aggressive else 800), "normal"
+                cap, tier = (240 if aggressive else 520), "normal"
             if len(content) > cap:
                 msg["content"] = _compact_tool_output(content, cap, tier)
 
@@ -260,9 +260,9 @@ def _build_windowed_messages(
     immutable_indices: set[int],
     pinned_indices: set[int],
     ledger: list[str] | None = None,
-    max_messages: int = 56,
-    keep_recent_turns: int = 8,
-    max_pinned_tool_msgs: int = 14,
+    max_messages: int = 40,
+    keep_recent_turns: int = 6,
+    max_pinned_tool_msgs: int = 12,
 ) -> list[dict[str, Any]]:
     """Build a bounded-size view of `messages` keeping tool_call/tool pairs intact.
 

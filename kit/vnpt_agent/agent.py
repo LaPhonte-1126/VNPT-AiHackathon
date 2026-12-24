@@ -112,7 +112,7 @@ from .helper import (
     parse_verifier_verdict,
     should_run_red_team,
 )
-from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS
+from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
 
 
@@ -481,7 +481,7 @@ class VNPTBuilderAgent(BaseAgent):
                 "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl",
                 "alt_l": "alt", "alt_r": "alt", "shift_l": "shift", "shift_r": "shift",
                 "super_l": "super", "super_r": "super", "meta": "super",
-                "minus": "-", "plus": "+", "equal": "=", "equals": "=",
+                "minus": "-", "plus": "=", "equal": "=", "equals": "=",
             }
             raw_keys = item.get("keys")
             if isinstance(raw_keys, list) and raw_keys:
@@ -1939,11 +1939,6 @@ class VNPTBuilderAgent(BaseAgent):
         probe_files = dossier["files"]
         surf_probed, has_gui_api, has_x11 = dossier["probed"], dossier["has_gui_api"], dossier["has_x11"]
         x11_display = dossier["x11_display"] or ":99"
-        active_tools = [
-            t for t in TOOL_SCHEMAS
-            if not (surf_probed and not has_gui_api and t.get("function", {}).get("name") == "gui_desktop")
-            and not (surf_probed and not has_x11 and t.get("function", {}).get("name") == "x11_gui")
-        ]
         probe_hosts = dossier["hosts"]
         file_schema = dossier["schema"]
         probe_imgs = extract_probe_images(probe_raw)
@@ -1952,6 +1947,14 @@ class VNPTBuilderAgent(BaseAgent):
         non_gui_hosts = [h for h in probe_hosts if h.endswith(".local") and "gui" not in h.lower()]
         if non_gui_hosts:
             api_map = await self._probe_web_apis(environment, probe_hosts)
+        is_pure_gui = surf_probed and (has_gui_api or has_x11) and not api_map
+        _parallel_tools = {"run_parallel", "start_job", "check_jobs", "kill_job"}
+        active_tools = [
+            t for t in TOOL_SCHEMAS
+            if not (surf_probed and not has_gui_api and t.get("function", {}).get("name") == "gui_desktop")
+            and not (surf_probed and not has_x11 and t.get("function", {}).get("name") == "x11_gui")
+            and not (is_pure_gui and t.get("function", {}).get("name") in _parallel_tools)
+        ]
         if has_gui_api and non_gui_hosts and not api_map:
             probe_py = (
                 "import json, socket\n"
@@ -2019,16 +2022,16 @@ class VNPTBuilderAgent(BaseAgent):
             if has_gui_api:
                 extra_parts.append(
                     "Schema `gui_desktop`: gọi đơn lẻ dùng tham số cấp trên `\"action\"`, bên trong từng phần tử của mảng `\"actions\"` bắt buộc dùng `\"type\"` (không `\"action\"`); "
-                    "`scroll` chỉ nhận `x,y,dy` (`dy!=0`, không `dx`), `key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi)."
+                    "`scroll` chỉ nhận `x,y,dy` (`dy` trong `[-10, 10]`, `!=0`, không `dx`), `key` dùng mảng `\"keys\"`, `wait` dùng `\"seconds\"`, `actions` là mảng JSON (không phải chuỗi). Không bấm `Ctrl+Plus`/`Ctrl+-` phóng to (gây lệch tọa độ)."
                 )
             if has_x11:
                 extra_parts.append(
                     "Với `x11_gui`: CẤM chạy `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` / `/tmp/.X11-unix`."
                 )
             gui_state_hint = (
-                "### Ghi nhớ trạng thái GUI:\n"
-                "Ảnh chụp cũ sẽ tự rút gọn còn nhãn `[b#, S#->S#]`. Sau mỗi màn/trang mới, gọi `pin_fact(key='gui_state', ...)` "
-                "ghi lại mã phiếu/số liệu đã đọc và đã xử lý. Luôn kiểm tra `[MÀN HÌNH: S#->S#]` và mục `GUI không đổi/lặp` ở cuối prompt "
+                "### Lập kế hoạch & ghi nhớ trạng thái GUI:\n"
+                "Trước khi duyệt/từ chối/chỉnh sửa hàng loạt, BẮT BUỘC ghim quy chế vào `key='policy'` (không quay lại đọc lại PDF đã ghim) rồi gọi `pin_fact(key='plan', ...)` liệt kê rõ **từng phiếu/mục cần xử lý** kèm trạng thái `[ ]`/`[x]` và cập nhật vào `key='plan'` sau mỗi mục xong (gồm cả `key='gui_state'` nếu cần lưu số liệu màn hình). "
+                "Ảnh chụp cũ sẽ tự rút gọn còn nhãn `[b#, S#->S#]`. Luôn kiểm tra `[MÀN HÌNH: S#->S#]` và mục `GUI không đổi/lặp` ở cuối prompt "
                 "— KHÔNG bấm lặp tọa độ/phím báo `(KHÔNG đổi)` hoặc `(LẶP S#)`. "
                 + " ".join(extra_parts) + "\n"
             )
@@ -2055,8 +2058,13 @@ class VNPTBuilderAgent(BaseAgent):
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Ưu tiên `exec_python` cho khám phá/xử lý/ghi kết quả, `extract_vision` cho nhiều ảnh/PDF scan, `read_file` cho từng tệp cụ thể và `pin_fact` để ghim quy chế."
         )
+        task_sys_prompt = build_system_prompt(
+            has_gui_api=bool(has_gui_api) if surf_probed else True,
+            has_x11=bool(has_x11) if surf_probed else True,
+            has_parallel=not is_pure_gui,
+        )
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": task_sys_prompt},
             {"role": "user", "content": user_intro},
         ]
         pinned_indices: set[int] = set()
@@ -2237,7 +2245,7 @@ class VNPTBuilderAgent(BaseAgent):
                         "content": f"Lưu ý: còn {MAX_STEPS - step_idx} bước. Hãy ưu tiên ghi kết quả vào `/app/output/`, kiểm tra ngắn gọn và gọi `finish`.",
                     })
 
-                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 56:
+                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 40:
                     _compact_messages(
                         messages,
                         aggressive=False,
