@@ -197,7 +197,7 @@ def _select_route_v3(
             return models["swift"], False, False
         return models["pro"], True, False
 
-    direct_img_read = saw_image_next and last_tool_name not in ("gui_desktop", "x11_gui")
+    direct_img_read = saw_image_next and not gui_nav_fast
     if escalate_next or consecutive_errors >= 2 or direct_img_read:
         return models["pro"], True, False
 

@@ -467,7 +467,7 @@ class VNPTBuilderAgent(BaseAgent):
                 parts = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
             payload["keys"] = [key_alias.get(p.lower(), p.lower() if len(p) > 1 else p) for p in parts]
         elif action == "scroll":
-            dy_val = _coord_int(item.get("dy"), -3)
+            dy_val = max(-20, min(20, _coord_int(item.get("dy"), -3)))
             payload.update({
                 "x": _coord_int(item.get("x"), 640),
                 "y": _coord_int(item.get("y"), 360),
@@ -2632,6 +2632,8 @@ class VNPTBuilderAgent(BaseAgent):
                                                 ws_index.record_mutation(step_idx, f"{rec.get('method', 'POST')} {rec.get('url', '')}", 0)
                                         except ValueError:
                                             pass
+                            if "server is already active" in combined.lower() and "xvfb" in cmd_l:
+                                tool_text += "\nGỢI Ý X11: `DISPLAY=:99` đã chạy sẵn — KHÔNG khởi động lại `Xvfb`; dùng `x11_gui` trực tiếp."
                             ws_index.record_action(step_idx, f"bash rc={rc} {cmd[:30]} => {_result_gist(combined, 42)}")
                             tool_text += _timeout_hint(cmd_l, rc)
                             tool_text += _error_hint(combined)
@@ -2855,28 +2857,34 @@ class VNPTBuilderAgent(BaseAgent):
                         else:
                             cur_gui_xy = _extract_last_click_xy(args)
                             raw_actions_g = args.get("actions")
+                            if isinstance(raw_actions_g, list) and len(raw_actions_g) > 12:
+                                args = {**args, "actions": raw_actions_g[:12]}
+                                raw_actions_g = args["actions"]
                             seq_g = [a for a in raw_actions_g if isinstance(a, dict)] if isinstance(raw_actions_g, list) and raw_actions_g else [args]
                             is_single_scroll_g = (
                                 not raw_actions_g and str(args.get("type") or args.get("action") or "") == "scroll"
                             )
                             consec_single_scroll = consec_single_scroll + 1 if is_single_scroll_g else 0
                             same_state_hits_g = 0
-                            if cur_gui_xy is not None and last_gui_img_sig is not None:
-                                for st_img, _, st_xy in recent_gui_states:
+                            pingpong_hits_g = 0
+                            if cur_gui_xy is not None:
+                                for st_img, _, st_xy in recent_gui_states[-10:]:
                                     if (
-                                        st_img == last_gui_img_sig
-                                        and st_xy is not None
+                                        st_xy is not None
                                         and abs(cur_gui_xy[0] - st_xy[0]) <= 15
                                         and abs(cur_gui_xy[1] - st_xy[1]) <= 15
                                     ):
-                                        same_state_hits_g += 1
-                            if same_state_hits_g >= 2:
+                                        pingpong_hits_g += 1
+                                        if last_gui_img_sig is not None and st_img == last_gui_img_sig:
+                                            same_state_hits_g += 1
+                            if same_state_hits_g >= 2 or pingpong_hits_g >= 4:
                                 tool_text = (
-                                    f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {same_state_hits_g} lần trên cùng màn hình không đổi. "
-                                    "Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
+                                    f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {max(same_state_hits_g, pingpong_hits_g)} lần "
+                                    "(trùng màn hình hoặc lặp qua lại). Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
                                 )
                                 ws_index.record_action(step_idx, f"gui_desktop blocked repeat {cur_gui_xy}")
                                 escalate_next = True
+                                pro_cooldown = 3
                                 consecutive_errors += 1
                                 traj_obs.append({"content": tool_text})
                                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
@@ -2948,7 +2956,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if len(recent_gui_img_sigs) > 4:
                                     recent_gui_img_sigs.pop(0)
                                 recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_gui_xy))
-                                if len(recent_gui_states) > 6:
+                                if len(recent_gui_states) > 12:
                                     recent_gui_states.pop(0)
                                 if cur_gui_xy is not None:
                                     last_gui_click_xy = cur_gui_xy
@@ -2975,17 +2983,20 @@ class VNPTBuilderAgent(BaseAgent):
                             continue
                         cur_xy = _extract_last_click_xy(args)
                         same_state_hits_x = 0
-                        if cur_xy is not None and last_gui_img_sig is not None:
-                            for st_img, _, st_xy in recent_gui_states:
+                        pingpong_hits_x = 0
+                        if cur_xy is not None:
+                            for st_img, _, st_xy in recent_gui_states[-10:]:
                                 if (
-                                    st_img == last_gui_img_sig
-                                    and st_xy is not None
+                                    st_xy is not None
                                     and abs(cur_xy[0] - st_xy[0]) <= 15
                                     and abs(cur_xy[1] - st_xy[1]) <= 15
                                 ):
-                                    same_state_hits_x += 1
+                                    pingpong_hits_x += 1
+                                    if last_gui_img_sig is not None and st_img == last_gui_img_sig:
+                                        same_state_hits_x += 1
                         if (
                             same_state_hits_x >= 2
+                            or pingpong_hits_x >= 4
                             or (
                                 cur_xy is not None
                                 and last_click_xy is not None
@@ -2995,17 +3006,21 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                         ):
                             tool_text = (
-                                f"CHẶN CLICK LẶP X11: ảnh không đổi sau thao tác quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, unchanged_img_count)}). "
+                                f"CHẶN CLICK LẶP X11: ảnh không đổi hoặc lặp qua lại quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, pingpong_hits_x, unchanged_img_count)}). "
                                 "Hãy dùng phím mũi tên/PageDown/Tab/Enter, cuộn, hoặc kiểm tra cửa sổ đang active (`xdotool getactivewindow`)."
                             )
                             ws_index.record_action(step_idx, f"x11_gui blocked repeat {cur_xy or last_click_xy}")
                             escalate_next = True
+                            pro_cooldown = 3
                             consecutive_errors += 1
                             traj_obs.append({"content": tool_text})
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             continue
                         ws_index.record_gui_click(step_idx, args)
                         raw_actions_x = args.get("actions")
+                        if isinstance(raw_actions_x, list) and len(raw_actions_x) > 12:
+                            args = {**args, "actions": raw_actions_x[:12]}
+                            raw_actions_x = args["actions"]
                         seq_x = [a for a in raw_actions_x if isinstance(a, dict)] if isinstance(raw_actions_x, list) and raw_actions_x else [args]
                         need_shot_x = bool(args.get("take_screenshot", True)) or any(
                             str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_x
@@ -3068,7 +3083,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)
                             recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_xy))
-                            if len(recent_gui_states) > 6:
+                            if len(recent_gui_states) > 12:
                                 recent_gui_states.pop(0)
                             nav_only_x = all(
                                 str(a.get("type") or a.get("action") or "") in ("scroll", "screenshot")
