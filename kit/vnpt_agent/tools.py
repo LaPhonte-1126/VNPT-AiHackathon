@@ -172,7 +172,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "move", "drag", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "wait"],
                     },
                     "actions": {
                         "type": "array",
@@ -181,6 +181,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     },
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
+                    "to_x": {"type": "integer", "description": "Tọa độ đích X cho `drag` (cũng tự nhận `end_x`)."},
+                    "to_y": {"type": "integer", "description": "Tọa độ đích Y cho `drag` (cũng tự nhận `end_y`)."},
                     "end_x": {"type": "integer"},
                     "end_y": {"type": "integer"},
                     "button": {"type": "string", "default": "left"},
@@ -208,7 +210,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "move", "type", "key", "scroll", "wait"],
+                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "type", "key", "scroll", "wait"],
                     },
                     "actions": {
                         "type": "array",

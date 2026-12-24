@@ -49,12 +49,18 @@ from .inspectors import (
     parse_resource_probe,
 )
 from .png_grid import (
+    HISTORY_MAX,
     ROI_RADIUS,
     THUMB_H,
     THUMB_W,
+    TILE_COLS,
+    TILE_ROWS,
+    classify_screen_change,
     compute_frame_diff_pct,
     compute_roi_changed,
     compute_roi_diff_pct,
+    compute_roi_stats,
+    compute_screen_metrics,
     extract_click_roi,
     overlay_data_url_grid,
     overlay_png_grid,
