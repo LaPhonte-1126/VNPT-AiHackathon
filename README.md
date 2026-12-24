@@ -6,14 +6,25 @@ Repo chứa một bộ harness duy nhất không đuôi phiên bản (`kit/vnpt_
 
 ```text
 kit/vnpt_agent/
-  agent.py         # Harness duy nhất (VNPTBuilderAgent: smart read_file, WorkspaceIndex, edit_file, parallel tool calls, timeout fallback)
-  helpers.py       # Tiện ích /tmp/vnpt_kit.py (kèm nhánh ghi .xlsx bằng stdlib), kiểm tra CPU/RAM, đọc DOCX/Excel/Text
-  tools.py         # Khai báo tool hợp nhất và SYSTEM_PROMPT
+  agent.py         # Lớp điều phối chính VNPTBuilderAgent (smart read_file, edit_file, parallel tool calls, job nền, fallback)
+  helpers.py       # Lớp chuyển tiếp tương thích ngược trỏ vào kit/vnpt_agent/helper/
+  tools.py         # Khai báo tool hợp nhất và SYSTEM_PROMPT gọn (2.117 ký tự)
   trajectory.py    # Ghi trajectory.json chuẩn ATIF-v1.8
+  helper/
+    config.py        # Hằng số, ngưỡng giới hạn và regex dùng chung
+    compaction.py    # Nén ngữ cảnh, cửa sổ _build_windowed_messages (giữ prefix cache), MIME ảnh
+    probe.py         # ENV_PROBE_CMD, tóm tắt cấu trúc tệp đầu bài (FILE_SCHEMA=) và phân tích môi trường
+    guards.py        # Chốt an toàn đường dẫn gốc, gợi ý lỗi/timeout, routing, _format_transcript_entry
+    workspace.py     # WorkspaceIndex ưu tiên phần quan trọng và gợi ý đường dẫn trùng tên
+    container_kit.py # Chuỗi mã nguồn /tmp/vnpt_kit.py (stdlib + HTTP/Excel/DOCX/XML/PDF)
+    inspectors.py    # Đọc resource probe, thông báo job nền đủ log, script đọc Excel/Word/text/JSONL
 src/
-  monitor_batch.py # Theo dõi nhanh tiến độ, tốc độ, token và lỗi theo domain
+  monitor_batch.py   # Theo dõi trực tiếp tiến độ, tốc độ, token và lỗi theo domain
+  audit_job.py       # Kiểm kê chi tiết trajectory sau lượt chạy
+  test_vnpt_agent.py # Bộ kiểm tra offline trước khi chạy Docker
 docs/
   05-track-2-the-builder-spec.md        # Đặc tả Track 2 và cách chấm điểm
+  06-phan-tich-baseline-va-harness.md   # Phân tích gốc rễ giữa baseline và harness
   07-so-sanh-baseline-va-hien-tai.md    # Chỉnh sửa cụ thể từ baseline đến bản hiện tại
 ```
 
@@ -30,7 +41,7 @@ Chạy toàn bộ 100 bài bằng `VNPTBuilderAgent`:
 ```powershell
 Set-Location kit
 $env:PYTHONUTF8="1"
-$env:VNPT_ROUTE_MODE="pro"
+$env:VNPT_ROUTE_MODE="balanced"
 .\.venv\Scripts\track2.exe batch run --agent vnpt_agent.agent:VNPTBuilderAgent -n 3
 ```
 
