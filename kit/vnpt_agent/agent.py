@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import difflib
 import hashlib
 import json
 import os
@@ -309,6 +310,7 @@ def _build_windowed_messages(
     *,
     immutable_indices: set[int],
     pinned_indices: set[int],
+    ledger: list[str] | None = None,
     max_messages: int = 18,
     keep_recent_turns: int = 5,
     max_pinned_tool_msgs: int = 4,
@@ -365,9 +367,13 @@ def _build_windowed_messages(
         else:
             dropped += len(grp)
     if dropped > 0 and len(out) >= 2:
+        marker_text = f"[Đã rút gọn {dropped} tin nhắn cũ để giữ ngữ cảnh gọn dưới 12K token; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]"
+        if ledger:
+            tail_ledger = "\n".join(f"- {ln}" for ln in ledger[-12:])[:900]
+            marker_text += f"\nNhật ký thao tác đã thực hiện (không gọi lặp lại):\n{tail_ledger}"
         marker = {
             "role": "user",
-            "content": f"[Đã rút gọn {dropped} tin nhắn cũ để giữ ngữ cảnh gọn dưới 12K token; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]",
+            "content": marker_text,
         }
         out.insert(2, marker)
     return out
@@ -448,8 +454,54 @@ ENV_PROBE_CMD = (
     "print('PKG_OK=' + ','.join(pkgs or ['none']))\n"
     "print('PKG_NO=' + ','.join(no_pkgs or ['none']))\n"
     "print('SURF=' + ','.join(surf or ['cli_only']))\n"
+    "hosts = []\n"
+    "try:\n"
+    "  for ln in open('/etc/hosts', encoding='utf-8', errors='replace'):\n"
+    "    s = ln.split('#', 1)[0].split()\n"
+    "    if len(s) >= 2:\n"
+    "      for h in s[1:]:\n"
+    "        if h not in ('localhost','ip6-localhost','ip6-loopback','ip6-allnodes','ip6-allrouters') and ('.' in h or h.endswith('local')):\n"
+    "          if h not in hosts: hosts.append(h)\n"
+    "except OSError: pass\n"
+    "print('HOSTS=' + ','.join(hosts[:12] or ['none']))\n"
+    "afiles = []\n"
+    "for dp, dns, fns in os.walk('/app'):\n"
+    "  dns[:] = [d for d in sorted(dns) if not d.startswith('.') and d != 'output' and d != '__pycache__']\n"
+    "  rel_depth = dp.count(os.sep) - '/app'.count(os.sep)\n"
+    "  if rel_depth >= 3: dns[:] = []\n"
+    "  for fn in sorted(fns):\n"
+    "    if fn.startswith('.'): continue\n"
+    "    afiles.append(os.path.join(dp, fn))\n"
+    "    if len(afiles) >= 30: break\n"
+    "  if len(afiles) >= 30: break\n"
+    "print('APP_FILES=' + '|'.join(afiles))\n"
     "EOF"
 )
+
+
+def _extract_probe_files(raw: str) -> list[str]:
+    """Extract ground-truth file paths discovered by ENV_PROBE_CMD."""
+    if "___VNPT_ENV___" not in raw:
+        return []
+    _, probe_part = raw.split("___VNPT_ENV___", 1)
+    for line in probe_part.splitlines():
+        if line.startswith("APP_FILES="):
+            val = line.split("=", 1)[1].strip()
+            return [p.strip() for p in val.split("|") if p.strip()]
+    return []
+
+
+_OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s'\"`,;)\]>]+")
+
+
+def _extract_expected_outputs(instruction: str) -> list[str]:
+    """Extract explicitly requested `/app/output/...` filenames from the task instruction."""
+    seen: list[str] = []
+    for m in _OUTPUT_PATH_RE.finditer(instruction or ""):
+        p = m.group(0).rstrip(".:;")
+        if p and not p.endswith("/") and p not in seen:
+            seen.append(p)
+    return seen[:12]
 
 
 def _format_env_probe(raw: str) -> tuple[str, str, str]:
@@ -467,8 +519,11 @@ def _format_env_probe(raw: str) -> tuple[str, str, str]:
     pkg_ok = kv.get("PKG_OK", "?")
     pkg_no = kv.get("PKG_NO", "none")
     surf = kv.get("SURF", "?")
+    hosts = kv.get("HOSTS", "none")
     intro = (
-        f"Môi trường có sẵn: công cụ=[{cli_ok}] | gói Python=[{pkg_ok}] | bề mặt=[{surf}].\n"
+        f"Môi trường có sẵn: công cụ=[{cli_ok}] | gói Python=[{pkg_ok}] | bề mặt=[{surf}]"
+        + (f" | hosts=[{hosts}]" if hosts and hosts != "none" else "")
+        + ".\n"
         f"KHÔNG có (đừng gọi thử): công cụ=[{cli_no}] | gói Python=[{pkg_no}]."
     )
     hint = f"bề mặt=[{surf}], thiếu=[{cli_no}; {pkg_no}]"
@@ -660,6 +715,38 @@ class WorkspaceIndex:
     mutations: list[str] = field(default_factory=list)
     gui_clicks: list[str] = field(default_factory=list)
     env_hint: str = ""
+    ledger: list[str] = field(default_factory=list)
+    app_files: list[str] = field(default_factory=list)
+
+    def record_action(self, step_idx: int, summary: str) -> None:
+        s = re.sub(r"\s+", " ", (summary or "").strip())[:95]
+        if not s:
+            return
+        self.ledger.append(f"b{step_idx}: {s}")
+        if len(self.ledger) > 24:
+            self.ledger.pop(0)
+
+    def suggest_similar_paths(self, err_text: str) -> str:
+        """Suggest up to 2 close real paths when a command hits FileNotFoundError."""
+        pool = list(dict.fromkeys([*self.app_files, *self.files.keys()]))
+        if not pool:
+            return ""
+        cand_re = re.compile(r"['\"]?(/[^\s'\"]+\.[A-Za-z0-9]{1,8}|[A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8})['\"]?")
+        bad = [m.group(1) for m in cand_re.finditer(err_text or "")]
+        if not bad:
+            return ""
+        by_base = {p.rsplit("/", 1)[-1]: p for p in pool}
+        hits: list[str] = []
+        for token in bad[:3]:
+            base = token.rsplit("/", 1)[-1]
+            matches = difflib.get_close_matches(base, list(by_base.keys()), n=2, cutoff=0.55)
+            for mk in matches:
+                real = by_base[mk]
+                if real not in hits:
+                    hits.append(real)
+        if not hits:
+            return ""
+        return f"\nGỢI Ý TỆP GẦN GIỐNG: {', '.join(hits[:2])}"
 
     def record_file(self, path: str, note: str) -> None:
         p = path.strip()
@@ -1234,16 +1321,19 @@ class VNPTBuilderAgent(BaseAgent):
         b64 = "".join(lines[1:])
         return f"data:{mime};base64,{b64}", f"Đã tải ảnh {path} ({info})"
 
-    async def _validate_outputs(self, env: BaseEnvironment) -> str:
-        """Check JSON/CSV (including trailing blank rows)/XLSX (including uncached formulas) in /app/output."""
+    async def _validate_outputs(self, env: BaseEnvironment, expected_outputs: list[str] | None = None) -> str:
+        """Check JSON/CSV (including trailing blank rows)/XLSX (including uncached formulas) and expected paths in /app/output."""
+        exp_json = json.dumps(expected_outputs or [], ensure_ascii=False)
         py = (
             "import csv, json, os\n"
             "root = '/app/output'\n"
+            f"expected = json.loads({exp_json!r})\n"
             "if not os.path.isdir(root): print('NO_OUTPUT_DIR'); raise SystemExit(0)\n"
-            "issues, files = [], []\n"
+            "issues, files, found_set = [], [], set()\n"
             "for dp, _, fns in os.walk(root):\n"
             "  for fn in sorted(fns):\n"
             "    p = os.path.join(dp, fn)\n"
+            "    found_set.add(p)\n"
             "    sz = os.path.getsize(p)\n"
             "    files.append(f'{p} ({sz}B)')\n"
             "    if p.endswith('.json'):\n"
@@ -1282,6 +1372,9 @@ class VNPTBuilderAgent(BaseAgent):
             "          issues.append(f'{p}: có {uncached} ô công thức chưa có giá trị tính sẵn (cần chạy vnpt_kit.recalc_xlsx hoặc ghi số trực tiếp)')\n"
             "      except ImportError: files[-1] += ' (bỏ qua check xlsx: thiếu openpyxl)'\n"
             "      except Exception as e: issues.append(f'{p}: XLSX lỗi ({e})')\n"
+            "missing_exp = [ep for ep in expected if ep not in found_set]\n"
+            "if missing_exp:\n"
+            "  issues.append('Thiếu tệp đầu ra yêu cầu: ' + ', '.join(missing_exp[:6]))\n"
             "print('FILES:', ', '.join(files) if files else '(rỗng)')\n"
             "if issues: print('ISSUES:', ' | '.join(issues))\n"
         )
@@ -1792,6 +1885,8 @@ class VNPTBuilderAgent(BaseAgent):
             timeout_sec=15,
         )
         ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
+        probe_files = _extract_probe_files(probe_raw)
+        expected_outputs = _extract_expected_outputs(instruction)
 
         user_intro = (
             f"### Nhiệm vụ:\n{instruction}\n\n"
@@ -1808,7 +1903,7 @@ class VNPTBuilderAgent(BaseAgent):
         noise_indices: set[int] = set()
         pinned_facts: list[str] = []
         pinned_key_to_idx: dict[str, int] = {}
-        ws_index = WorkspaceIndex(env_hint=env_hint)
+        ws_index = WorkspaceIndex(env_hint=env_hint, app_files=probe_files)
         traj.add_step(source="user", message=instruction)
 
         cmd_counter = 0
@@ -1937,6 +2032,7 @@ class VNPTBuilderAgent(BaseAgent):
                     messages,
                     immutable_indices=immutable_indices,
                     pinned_indices=pinned_indices,
+                    ledger=ws_index.ledger,
                 )
                 send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
 
@@ -2039,6 +2135,26 @@ class VNPTBuilderAgent(BaseAgent):
                 pending_images: list[tuple[str, str]] = []
                 should_finish = False
 
+                prefetched_reads: dict[str, tuple[str, list[tuple[str, str]], bool, int, int]] = {}
+                if len(raw_tcs) >= 2 and all(t.function.name == "read_file" for t in raw_tcs):
+                    read_jobs: list[tuple[str, dict[str, Any]]] = []
+                    for t in raw_tcs:
+                        try:
+                            pa = json.loads(t.function.arguments or "{}")
+                            if isinstance(pa, dict) and str(pa.get("path", "")).strip():
+                                read_jobs.append((t.id, pa))
+                        except json.JSONDecodeError:
+                            pass
+                    if len(read_jobs) >= 2:
+                        res_list = await asyncio.gather(*(
+                            self._unified_read_file(
+                                environment, client, models["swift"], instruction, pa, failed_pdf_paths, summary_cache,
+                            )
+                            for _, pa in read_jobs
+                        ))
+                        for (tid, _), rtuple in zip(read_jobs, res_list):
+                            prefetched_reads[tid] = rtuple
+
                 for tc in raw_tcs:
                     fn_name = tc.function.name
                     raw_args = tc.function.arguments or "{}"
@@ -2111,11 +2227,15 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "read_file":
                         rp = str(args.get("path", "")).strip()
-                        tool_text, imgs, ok, sp, sc = await self._unified_read_file(
-                            environment, client, models["swift"], instruction, args, failed_pdf_paths, summary_cache,
-                        )
+                        if tc.id in prefetched_reads:
+                            tool_text, imgs, ok, sp, sc = prefetched_reads[tc.id]
+                        else:
+                            tool_text, imgs, ok, sp, sc = await self._unified_read_file(
+                                environment, client, models["swift"], instruction, args, failed_pdf_paths, summary_cache,
+                            )
                         total_in += sp
                         total_out += sc
+                        ws_index.record_action(step_idx, f"read_file {rp} -> {'OK' if ok else 'ERR'}")
                         for lbl, du in imgs:
                             pending_images.append((lbl, du))
                             saw_image_next = True
@@ -2237,6 +2357,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 ws_index.sync_real_files(real_paths, step_idx)
                                 if is_fnf:
                                     tool_text += ws_index.file_hint()
+                                    tool_text += ws_index.suggest_similar_paths(combined)
+                            ws_index.record_action(step_idx, f"bash rc={rc}: {cmd[:60]}")
                             tool_text += _timeout_hint(cmd_l, rc)
                             tool_text += _error_hint(combined)
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
@@ -2290,6 +2412,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 await self._upload_text(environment, p, content)
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
+                                ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
                                 syn_err = _check_py_syntax(p, content)
                                 if syn_err:
                                     tool_text = f"WROTE {p} {nbytes}B\n{syn_err}"
@@ -2331,6 +2454,7 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
+                                ws_index.record_action(step_idx, f"edit_file {p} -> OK")
                                 syn_err = None
                                 if p.lower().endswith(".py"):
                                     crc, _, cerr = await self._exec(
@@ -2486,7 +2610,7 @@ class VNPTBuilderAgent(BaseAgent):
                             still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
                             now_hashes = await self._snapshot_hashes(environment)
                             changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
-                            out_check = await self._validate_outputs(environment)
+                            out_check = await self._validate_outputs(environment, expected_outputs=expected_outputs)
                             if (still_running and not finalize_mode) or changed or "ISSUES:" in out_check:
                                 tool_text = (
                                     f"CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
@@ -2512,7 +2636,7 @@ class VNPTBuilderAgent(BaseAgent):
                             and remaining >= 45
                         ):
                             pro_finish_bounces += 1
-                            out_check = await self._validate_outputs(environment)
+                            out_check = await self._validate_outputs(environment, expected_outputs=expected_outputs)
                             tool_text = (
                                 f"Chưa thể chốt từ `{active_model}`. Chuyển sang `v-pro` kiểm tra phân trang/quy chế và `/app/output` ({out_check}) trước khi chấp nhận `finish`."
                             )
