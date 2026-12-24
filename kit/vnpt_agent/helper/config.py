@@ -31,7 +31,7 @@ REQUIRED_TOOL_ARGS = {
     "pin_fact": "fact",
 }
 PROTECTED_DIRS = ("/app/files", "/app/du_lieu_cu", "/app/backup")
-OVERFLOW_CAT_RE = re.compile(r"\bcat\s+(/tmp/cmd_out_\d+\.txt)")
+OVERFLOW_CAT_RE = re.compile(r"\bcat\s+(/tmp/work/outputs/cmd_\d+\.txt)")
 API_ERR_OUT_RE = re.compile(r'("error"\s*:|"errors"\s*:|không có thao tác|method not allowed|404 not found|401 unauthorized|403 forbidden|invalid_action)', re.IGNORECASE)
 
 
@@ -72,8 +72,8 @@ REQUIRED_TOOL_ARGS_V4 = {
     "exec_python": "code",
     "extract_vision": "paths",
 }
-JOB_DIR = "/tmp/vnpt_jobs"
-TRANSCRIPT_PATH = "/tmp/vnpt_ws/transcript.jsonl"
+JOB_DIR = "/tmp/work/jobs"
+TRANSCRIPT_PATH = "/tmp/work/history.jsonl"
 
 PY_MUTATION_RE = re.compile(
     r"\b(?:requests\.(post|put|patch|delete)|post_form|post_json|method\s*=\s*['\"](POST|PUT|PATCH|DELETE)['\"])",

@@ -322,7 +322,7 @@ def _build_windowed_messages(
             "role": "user",
             "content": (
                 "[Đã rút gọn bớt lịch sử cũ để giữ ngữ cảnh gọn; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên. "
-                "Nếu cần tra lại chi tiết bước cũ, dùng read_file('/tmp/vnpt_ws/transcript.jsonl', query='...').]"
+                "Nếu cần tra lại chi tiết bước cũ, dùng read_file('/tmp/work/history.jsonl', query='...').]"
             ),
         }
         out.insert(2, marker)

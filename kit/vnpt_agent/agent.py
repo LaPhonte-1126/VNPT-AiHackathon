@@ -1283,9 +1283,9 @@ class VNPTBuilderAgent(BaseAgent):
                     extra_p += ws_index.suggest_similar_paths(body)
                 shown = body
                 if len(body) > 1800:
-                    if overflow_counter is not None and "/tmp/cmd_out_" not in cmd:
+                    if overflow_counter is not None and "/tmp/work/outputs/cmd_" not in cmd:
                         overflow_counter[0] += 1
-                        ov_path = f"/tmp/cmd_out_{overflow_counter[0]}.txt"
+                        ov_path = f"/tmp/work/outputs/cmd_{overflow_counter[0]}.txt"
                         trunc_note = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(body)} ký tự)" if len(body) > MAX_SAVED_OUTPUT_CHARS else ""
                         await self._upload_text(env, ov_path, body[:MAX_SAVED_OUTPUT_CHARS])
                         if ws_index is not None:
@@ -1408,7 +1408,7 @@ class VNPTBuilderAgent(BaseAgent):
             f"PYTHONPATH=/tmp python3 {shlex.quote(save_as)}; __rc=$?; "
             f"printf '\\n{sentinel}\\nRC=%s\\n' \"$__rc\"; "
             "find /app/output -type f -printf '%p (%sB)\\n' 2>/dev/null | sort | head -n 12 | sed 's/^/OUT=/'; "
-            f"if [ -f /tmp/vnpt_ws/mutations.jsonl ]; then tail -n +{start_ln} /tmp/vnpt_ws/mutations.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi; "
+            f"if [ -f /tmp/work/writes.jsonl ]; then tail -n +{start_ln} /tmp/work/writes.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi; "
             "exit \"$__rc\""
         )
         rc, out, err = await self._exec(env, run_cmd, timeout_sec=tsec)
@@ -1453,7 +1453,7 @@ class VNPTBuilderAgent(BaseAgent):
                 failed_pdf_paths.update(pdfs_py)
         soft_err = _is_soft_html_or_api_error(rc, combined)
         if len(combined) > MAX_TOOL_OUT_CHARS:
-            overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
+            overflow_path = f"/tmp/work/outputs/cmd_{cmd_counter}.txt"
             trunc_tail = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(combined)} ký tự)" if len(combined) > MAX_SAVED_OUTPUT_CHARS else ""
             await self._upload_text(env, overflow_path, combined[:MAX_SAVED_OUTPUT_CHARS])
             ws_index.record_overflow(overflow_path, len(combined))
@@ -1492,7 +1492,7 @@ class VNPTBuilderAgent(BaseAgent):
         reocr_counts: dict[tuple[str, int, int], int] | None = None,
         read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] | None = None,
     ) -> tuple[str, bool, int, int]:
-        """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/vnpt_ocr/ persistence."""
+        """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/work/ocr/ persistence."""
         raw_paths = args.get("paths")
         paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
         if not paths:
@@ -1696,7 +1696,7 @@ class VNPTBuilderAgent(BaseAgent):
                             pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                             ct = int(getattr(usage, "completion_tokens", 0) or 0)
                             ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
-                            saved_p = f"/tmp/vnpt_ocr/{ocr_id}.txt"
+                            saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
                             try:
                                 await self._upload_text(env, saved_p, content)
                             except Exception:
@@ -1742,7 +1742,7 @@ class VNPTBuilderAgent(BaseAgent):
         return merged, any_ok, total_pt, total_ct
 
     async def _collect_red_team_evidence(self, env: BaseEnvironment, out_check: str) -> tuple[str, str]:
-        """Collect bounded /app/output previews and recent mutations.jsonl receipts (0 LLM tokens)."""
+        """Collect bounded /app/output previews and recent writes.jsonl receipts (0 LLM tokens)."""
         py = (
             "import json, os, sys\n"
             "out_parts = []\n"
@@ -1769,7 +1769,7 @@ class VNPTBuilderAgent(BaseAgent):
             "        except Exception as e:\n"
             "          out_parts.append(f'=== {p} (err={e}) ===')\n"
             "mut_lines = []\n"
-            "mp = '/tmp/vnpt_ws/mutations.jsonl'\n"
+            "mp = '/tmp/work/writes.jsonl'\n"
             "if os.path.isfile(mp):\n"
             "  try:\n"
             "    mut_lines = open(mp, 'r', encoding='utf-8', errors='replace').read().splitlines()[-20:]\n"
@@ -2040,7 +2040,7 @@ class VNPTBuilderAgent(BaseAgent):
                 f"### Gợi ý OCR song song:\nPhát hiện {len(probe_imgs)} ảnh"
                 + (f" ({img_preview})" if img_preview else "")
                 + (" và PDF scan" if "SCANNED" in file_schema else "")
-                + " — gọi `extract_vision(paths=[...])` 1 lượt song song (mặc định `high_precision=True`, lưu toàn văn tại `/tmp/vnpt_ocr/*.txt`).\n"
+                + " — gọi `extract_vision(paths=[...])` 1 lượt song song (mặc định `high_precision=True`, lưu toàn văn tại `/tmp/work/ocr/*.txt`).\n"
             )
 
         user_intro = (
@@ -2585,7 +2585,7 @@ class VNPTBuilderAgent(BaseAgent):
                             bool(rp)
                             and not rp.lower().endswith(BINARY_IMAGE_EXTS)
                             and rp != TRANSCRIPT_PATH
-                            and rp.startswith(("/app/files/", "/app/du_lieu_cu/", "/tmp/vnpt_ocr/", "/tmp/cmd_out_"))
+                            and rp.startswith(("/app/files/", "/app/du_lieu_cu/", "/tmp/work/ocr/", "/tmp/work/outputs/cmd_"))
                         )
                         rf_key = (
                             rp,
@@ -2636,7 +2636,7 @@ class VNPTBuilderAgent(BaseAgent):
                             and len(tool_text) > 1200
                             and not ws_index.pin_keys
                             and not rp.lower().endswith(BINARY_IMAGE_EXTS)
-                            and "/tmp/cmd_out_" not in rp
+                            and "/tmp/work/outputs/cmd_" not in rp
                             and rp != TRANSCRIPT_PATH
                         ):
                             tool_text += "\n[Gợi ý: nếu tệp chứa quy tắc/số liệu cần dùng lại, gọi pin_fact(key, fact) để không bị nén mất.]"
@@ -2729,10 +2729,10 @@ class VNPTBuilderAgent(BaseAgent):
                                 else:
                                     global_pdf_tripped = True
                             if len(combined) > MAX_TOOL_OUT_CHARS:
-                                if "/tmp/cmd_out_" in cmd:
+                                if "/tmp/work/outputs/cmd_" in cmd:
                                     combined = _truncate(combined)
                                 else:
-                                    overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
+                                    overflow_path = f"/tmp/work/outputs/cmd_{cmd_counter}.txt"
                                     trunc_tail = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(combined)} ký tự)" if len(combined) > MAX_SAVED_OUTPUT_CHARS else ""
                                     await self._upload_text(environment, overflow_path, combined[:MAX_SAVED_OUTPUT_CHARS])
                                     ws_index.record_overflow(overflow_path, len(combined))
@@ -2753,7 +2753,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     )
                                 if check_mut_file:
                                     sync_parts.append(
-                                        f"if [ -f /tmp/vnpt_ws/mutations.jsonl ]; then tail -n +{start_ml} /tmp/vnpt_ws/mutations.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi"
+                                        f"if [ -f /tmp/work/writes.jsonl ]; then tail -n +{start_ml} /tmp/work/writes.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi"
                                     )
                                 _, sync_out, _ = await self._exec(environment, "; ".join(sync_parts), timeout_sec=5)
                                 real_paths: list[str] = []
@@ -3484,7 +3484,7 @@ class VNPTBuilderAgent(BaseAgent):
                     if chunk:
                         batches.append("\n".join(chunk))
                     for b_idx, payload in enumerate(batches):
-                        prefix = "mkdir -p /tmp/vnpt_ws && " if b_idx == 0 else ""
+                        prefix = "mkdir -p /tmp/work && " if b_idx == 0 else ""
                         await self._exec(
                             environment,
                             f"{prefix}printf '%s\\n' {shlex.quote(payload)} >> {TRANSCRIPT_PATH}",

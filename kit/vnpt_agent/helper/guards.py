@@ -270,7 +270,7 @@ def _check_bash_guards(
             None,
         )
     if OVERFLOW_CAT_RE.search(cmd):
-        return "CHẶN LẶP `cat /tmp/cmd_out_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
+        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
     if _should_block_pdf_retry(cmd, failed_pdf_paths, global_pdf_tripped):
         return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO: hãy dùng `read_file` trên file PDF để tự chuyển OCR.", None
     mut_fp = _mutation_fingerprint_v4(cmd)
@@ -293,7 +293,7 @@ def _check_python_guards(
             "— hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp."
         )
     if OVERFLOW_CAT_RE.search(code):
-        return "CHẶN LẶP `cat /tmp/cmd_out_*.txt` trong Python: hãy dùng `read_file` kèm `start_line`/`query` hoặc mở tệp có lọc dòng."
+        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt` trong Python: hãy dùng `read_file` kèm `start_line`/`query` hoặc mở tệp có lọc dòng."
     if _should_block_pdf_retry(code, failed_pdf_paths, global_pdf_tripped):
         return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO TRONG PYTHON: file PDF này từng treo (rc=124). Hãy dùng `extract_vision` để OCR trực tiếp."
     return None
@@ -335,7 +335,7 @@ def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, An
 
 
 def format_mutation_receipts(raw_jsonl: str, limit: int = 8) -> str:
-    """Summarize `/tmp/vnpt_ws/mutations.jsonl` receipts concisely for prompt grounding."""
+    """Summarize `/tmp/work/writes.jsonl` receipts concisely for prompt grounding."""
     if not raw_jsonl or not raw_jsonl.strip():
         return ""
     rows: list[dict[str, Any]] = []

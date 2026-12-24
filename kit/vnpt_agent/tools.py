@@ -54,7 +54,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được rút gọn trên prompt và lưu toàn bộ bản đầy đủ vào /tmp/cmd_out_*.txt.",
+            "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được rút gọn trên prompt và lưu toàn bộ bản đầy đủ vào /tmp/work/outputs/cmd_*.txt.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -247,7 +247,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_parallel",
-            "description": "Chạy SONG SONG tối đa 4 lệnh bash độc lập (tự giới hạn theo CPU/RAM trống của container). Output dài được lưu toàn bộ vào /tmp/cmd_out_*.txt.",
+            "description": "Chạy SONG SONG tối đa 4 lệnh bash độc lập (tự giới hạn theo CPU/RAM trống của container). Output dài được lưu toàn bộ vào /tmp/work/outputs/cmd_*.txt.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -266,7 +266,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "start_job",
-            "description": "Khởi chạy 1 lệnh nặng chạy nền (setsid, tự kiểm tra CPU/RAM trống của container). Log đầy đủ lưu tại /tmp/vnpt_jobs/j*.out và tự động báo khi hoàn tất.",
+            "description": "Khởi chạy 1 lệnh nặng chạy nền (setsid, tự kiểm tra CPU/RAM trống của container). Log đầy đủ lưu tại /tmp/work/jobs/j*.out và tự động báo khi hoàn tất.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -282,7 +282,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "check_jobs",
-            "description": "Kiểm tra trạng thái và 20 dòng log mới nhất của các tác vụ nền đang chạy hoặc vừa xong (kèm đường dẫn /tmp/vnpt_jobs/j*.out).",
+            "description": "Kiểm tra trạng thái và 20 dòng log mới nhất của các tác vụ nền đang chạy hoặc vừa xong (kèm đường dẫn /tmp/work/jobs/j*.out).",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -325,18 +325,18 @@ SYSTEM_PROMPT = """Bạn là kỹ sư AI tự chủ giải quyết bài toán VN
 
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (bỏ comment dài) và chạy thẳng bằng `exec_python` — KHÔNG gọi `write_file` rồi copy lại vào `exec_python`, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/cmd_out_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang 1 script `exec_python` để xử lý toàn bộ.
-3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt (`high_precision=True`, tự dùng `pdftotext` miễn phí cho PDF text và lưu toàn văn vào `/tmp/vnpt_ocr/*.txt` — tra cứu lại ở đó thay vì OCR lặp hoặc `force_reocr=True`).
+2. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (bỏ comment dài) và chạy thẳng bằng `exec_python` — KHÔNG gọi `write_file` rồi copy lại vào `exec_python`, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/work/outputs/cmd_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang 1 script `exec_python` để xử lý toàn bộ.
+3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt (`high_precision=True`, tự dùng `pdftotext` miễn phí cho PDF text và lưu toàn văn vào `/tmp/work/ocr/*.txt` — tra cứu lại ở đó thay vì OCR lặp hoặc `force_reocr=True`).
 4. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`, chỉ cần `import vnpt_kit`):
    - Tệp/bảng: `read_pdf(path, page_start=None, page_end=None, timeout=20) -> str`, `read_docx(path) -> list[str]`, `read_xml(path, max_items=200) -> list[dict]`, `read_json(path) -> Any`, `write_json(path, data, indent=2) -> str`, `search_files(root='/app', contains=None, exts=None, max_hits=40) -> list[dict]`, `read_table(path, sheet=None) -> list[dict]`, `read_xlsx_sheets(path, sheet=None) -> dict[str, dict]`, `update_xlsx_cells(path, sheet, updates, out_path=None) -> str`, `write_xlsx(path, {sheet: list[list]|list[dict]}, recalc=True) -> str`, `recalc_xlsx(path, timeout=30) -> list[str]`, `write_csv(path, rows, fieldnames=None, delimiter=',') -> str`.
    - Chuẩn hóa/mã hóa VN: `parse_vn_date(val) -> date|None`, `parse_vn_number(val) -> float|None`, `normalize_nfc(text) -> str`, `detect_vn_encoding(text) -> str`, `auto_decode_vn(text) -> (str, enc)`, `tcvn3_to_unicode(text) -> str`, `vni_to_unicode(text) -> str`.
    - Web/HTML: `http_forms(html) -> list[{action, method, enctype, fields:[{tag, name, type, value, options}]}]` (KHÔNG phải khóa `inputs`), `extract_tables(html) -> list[list[dict[str, str]]]`, `HttpSession.from_session_file('/app/.session')` (`get`/`head`/`post_form` → `(status, str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` → `(status, data)`; `post`/`put`/`patch`/`delete` → `json=` trả `(status, data)`, `data=` hoặc không body trả `(status, str)`; `get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)` → `(status, list)`). Hàm tắt (dùng `/app/.session`): `http_get`/`post_form` → `(status, str)`, `get_json`/`post_json` → `(status, data)`, `read_file(path, sheet=None)` (không dùng cho ảnh).
 5. **Trí nhớ làm việc, kho lưu `/tmp/` & chống lặp:** trước mỗi lượt, luôn đọc `[CHỈ MỤC HIỆN TẠI]` và `[Tóm tắt đã làm => kết quả gần nhất]` ở cuối prompt để không làm lại việc cũ. Dùng `pin_fact(key, fact)` ghim `key="policy"` (quy chế/ngoại lệ/công thức) và `key="gui_state"` (mã phiếu/số liệu đã đọc hoặc đã xử lý trên GUI; dùng lại `key` để cập nhật, `delete=true` để xóa). Toàn bộ đầu ra đều lưu sẵn trong `/tmp/` để tra cứu lại bằng `read_file(path, query=...)` hoặc `exec_python` (KHÔNG `cat`, KHÔNG chạy lại việc cũ):
-   - `/tmp/vnpt_ws/transcript.jsonl`: nhật ký từng bước đã chạy (tìm nhanh bằng `query`).
-   - `/tmp/cmd_out_*.txt`: bản đầy đủ của mọi output lệnh dài (`run_bash`, `exec_python`, `run_parallel`).
-   - `/tmp/vnpt_ocr/*.txt`: toàn văn ảnh/PDF đã OCR (không OCR lặp).
-   - `/tmp/vnpt_jobs/j*.out`: log đầy đủ của tác vụ chạy nền.
-   - `/tmp/vnpt_ws/mutations.jsonl`: biên lai mọi thao tác ghi HTTP.
+   - `/tmp/work/history.jsonl`: nhật ký từng bước đã chạy (tìm nhanh bằng `query`).
+   - `/tmp/work/outputs/cmd_*.txt`: bản đầy đủ của mọi output lệnh dài (`run_bash`, `exec_python`, `run_parallel`).
+   - `/tmp/work/ocr/*.txt`: toàn văn ảnh/PDF đã OCR (không OCR lặp).
+   - `/tmp/work/jobs/j*.out`: log đầy đủ của tác vụ chạy nền.
+   - `/tmp/work/writes.jsonl`: biên lai mọi thao tác ghi HTTP.
 6. **Chạy song song & Web/API/GUI:**
    - Song song/nền: dùng `run_parallel` để chạy cùng lúc 2–4 lệnh ngắn độc lập; dùng `start_job` khi cần chạy tác vụ nặng dưới nền để tiếp tục làm việc khác (tự báo khi xong; tra cứu bằng `check_jobs`, dừng bằng `kill_job`). Hệ thống tự giới hạn theo CPU/RAM trống.
    - Web/API: bám bản đồ `api_map` đầu bài, đọc form thật bằng `http_forms()` trước khi ghi, dùng `get_all_pages` và đối chiếu `len(items) == total`; KHÔNG gửi lại thao tác ghi đã thành công; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước khi thử lại.

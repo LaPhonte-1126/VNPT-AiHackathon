@@ -37,7 +37,7 @@ from html.parser import HTMLParser
 from typing import Any
 
 LAST_RECALC_ERRORS: list[str] = []
-MUTATION_LOG_PATH = "/tmp/vnpt_ws/mutations.jsonl"
+MUTATION_LOG_PATH = "/tmp/work/writes.jsonl"
 _XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#SPILL!", "#CALC!", "#NULL!")
 _CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
 

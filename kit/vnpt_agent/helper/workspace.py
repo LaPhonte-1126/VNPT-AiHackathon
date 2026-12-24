@@ -93,7 +93,7 @@ class WorkspaceIndex:
             if not p or p.endswith("/"):
                 continue
             base = p.rsplit("/", 1)[-1]
-            if base in ("vnpt_kit.py", "transcript.jsonl") or base.startswith("cmd_out_"):
+            if base in ("vnpt_kit.py", "history.jsonl") or base.startswith("cmd_"):
                 continue
             cleaned.append(p)
         for p in cleaned[:12]:
@@ -214,7 +214,7 @@ class WorkspaceIndex:
             ))
         if self.ocr_files:
             sections.append((
-                "- Ảnh đã OCR (tra cứu /tmp/vnpt_ocr, KHÔNG OCR lặp): ",
+                "- Ảnh đã OCR (tra cứu /tmp/work/ocr, KHÔNG OCR lặp): ",
                 list(self.ocr_files[-6:]),
                 ", ",
             ))
@@ -249,7 +249,7 @@ class WorkspaceIndex:
             "- Output dài đã lưu (dùng read_file/grep/python3, KHÔNG cat): ",
             "- Khóa pin_fact đang giữ: ",
             "- Tệp đã tạo/sửa: ",
-            "- Ảnh đã OCR (tra cứu /tmp/vnpt_ocr, KHÔNG OCR lặp): ",
+            "- Ảnh đã OCR (tra cứu /tmp/work/ocr, KHÔNG OCR lặp): ",
             "- Lịch sử GUI gần nhất: ",
             "- GUI không đổi/lặp (TRÁNH lặp lại): ",
             "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
