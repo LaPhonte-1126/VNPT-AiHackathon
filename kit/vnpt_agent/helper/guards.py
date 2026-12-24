@@ -281,6 +281,24 @@ def _check_bash_guards(
     return None, mut_fp
 
 
+def _check_python_guards(
+    code: str,
+    failed_pdf_paths: set[str],
+    global_pdf_tripped: bool,
+) -> str | None:
+    """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
+    if X11_KILL_RE.search(code):
+        return (
+            "CHẶN TẮT Xvfb / XÓA LOCK X11 TRONG PYTHON: không gọi `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` "
+            "— hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp."
+        )
+    if OVERFLOW_CAT_RE.search(code):
+        return "CHẶN LẶP `cat /tmp/cmd_out_*.txt` trong Python: hãy dùng `read_file` kèm `start_line`/`query` hoặc mở tệp có lọc dòng."
+    if _should_block_pdf_retry(code, failed_pdf_paths, global_pdf_tripped):
+        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO TRONG PYTHON: file PDF này từng treo (rc=124). Hãy dùng `extract_vision` để OCR trực tiếp."
+    return None
+
+
 def _result_gist(text: str, limit: int = 48) -> str:
     """Compact 1-line result snippet for action ledger (0 LLM tokens)."""
     lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]

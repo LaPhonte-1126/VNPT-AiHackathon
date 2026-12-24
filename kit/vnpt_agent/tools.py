@@ -54,7 +54,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được cắt và lưu bản đầy đủ vào /tmp/cmd_out_*.txt.",
+            "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được rút gọn trên prompt và lưu toàn bộ bản đầy đủ vào /tmp/cmd_out_*.txt.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -246,6 +246,66 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "run_parallel",
+            "description": "Chạy SONG SONG tối đa 4 lệnh bash độc lập (tự giới hạn theo CPU/RAM trống của container). Output dài được lưu toàn bộ vào /tmp/cmd_out_*.txt.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "commands": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Danh sách 2–4 lệnh bash độc lập cần chạy song song.",
+                    },
+                    "timeout_sec": {"type": "integer", "default": 45},
+                },
+                "required": ["commands"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "start_job",
+            "description": "Khởi chạy 1 lệnh nặng chạy nền (setsid, tự kiểm tra CPU/RAM trống của container). Log đầy đủ lưu tại /tmp/vnpt_jobs/j*.out và tự động báo khi hoàn tất.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "description": "Lệnh bash/python cần chạy nền."},
+                    "label": {"type": "string", "description": "Nhãn ngắn mô tả công việc."},
+                    "mem_mb_est": {"type": "integer", "default": 256, "description": "RAM ước tính cần (MB)."},
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "check_jobs",
+            "description": "Kiểm tra trạng thái và 20 dòng log mới nhất của các tác vụ nền đang chạy hoặc vừa xong (kèm đường dẫn /tmp/vnpt_jobs/j*.out).",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "kill_job",
+            "description": "Dừng hẳn 1 tác vụ nền đang chạy theo `job_id` (vd: `j1`), kèm toàn bộ tiến trình con.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "job_id": {"type": "string", "description": "Mã tác vụ nền cần dừng (vd: j1)."},
+                },
+                "required": ["job_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "finish",
             "description": "Kết thúc tác vụ. Harness tự kiểm tra SHA-256 dữ liệu gốc, cấu trúc JSON/CSV/XLSX trong /app/output trước khi cho phép kết thúc.",
             "parameters": {
@@ -271,8 +331,14 @@ Nguyên tắc cốt lõi:
    - Tệp/bảng: `read_pdf(path, page_start=None, page_end=None, timeout=20) -> str`, `read_docx(path) -> list[str]`, `read_xml(path, max_items=200) -> list[dict]`, `read_json(path) -> Any`, `write_json(path, data, indent=2) -> str`, `search_files(root='/app', contains=None, exts=None, max_hits=40) -> list[dict]`, `read_table(path, sheet=None) -> list[dict]`, `read_xlsx_sheets(path, sheet=None) -> dict[str, dict]`, `update_xlsx_cells(path, sheet, updates, out_path=None) -> str`, `write_xlsx(path, {sheet: list[list]|list[dict]}, recalc=True) -> str`, `recalc_xlsx(path, timeout=30) -> list[str]`, `write_csv(path, rows, fieldnames=None, delimiter=',') -> str`.
    - Chuẩn hóa/mã hóa VN: `parse_vn_date(val) -> date|None`, `parse_vn_number(val) -> float|None`, `normalize_nfc(text) -> str`, `detect_vn_encoding(text) -> str`, `auto_decode_vn(text) -> (str, enc)`, `tcvn3_to_unicode(text) -> str`, `vni_to_unicode(text) -> str`.
    - Web/HTML: `http_forms(html) -> list[{action, method, enctype, fields:[{tag, name, type, value, options}]}]` (KHÔNG phải khóa `inputs`), `extract_tables(html) -> list[list[dict[str, str]]]`, `HttpSession.from_session_file('/app/.session')` (`get`/`head`/`post_form` → `(status, str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` → `(status, data)`; `post`/`put`/`patch`/`delete` → `json=` trả `(status, data)`, `data=` hoặc không body trả `(status, str)`; `get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)` → `(status, list)`). Hàm tắt (dùng `/app/.session`): `http_get`/`post_form` → `(status, str)`, `get_json`/`post_json` → `(status, data)`, `read_file(path, sheet=None)` (không dùng cho ảnh).
-5. **Trí nhớ làm việc (`pin_fact` & chỉ mục cuối prompt):** trước mỗi lượt, luôn đọc `[CHỈ MỤC HIỆN TẠI]` và `[Tóm tắt đã làm => kết quả gần nhất]` ở cuối prompt để tránh lặp lại việc cũ. Dùng `pin_fact(key, fact)` để ghim: (a) `key="policy"` cho quy chế/ngoại lệ/công thức; (b) `key="gui_state"` cho mã phiếu/giá trị đã đọc hoặc đã xử lý trên GUI vì ảnh cũ sẽ bị rút gọn còn nhãn `[b#, S#->S#]`. Dùng lại `key` để cập nhật; `delete=true` để xóa.
-6. **Web/API & GUI:**
+5. **Trí nhớ làm việc, kho lưu `/tmp/` & chống lặp:** trước mỗi lượt, luôn đọc `[CHỈ MỤC HIỆN TẠI]` và `[Tóm tắt đã làm => kết quả gần nhất]` ở cuối prompt để không làm lại việc cũ. Dùng `pin_fact(key, fact)` ghim `key="policy"` (quy chế/ngoại lệ/công thức) và `key="gui_state"` (mã phiếu/số liệu đã đọc hoặc đã xử lý trên GUI; dùng lại `key` để cập nhật, `delete=true` để xóa). Toàn bộ đầu ra đều lưu sẵn trong `/tmp/` để tra cứu lại bằng `read_file(path, query=...)` hoặc `exec_python` (KHÔNG `cat`, KHÔNG chạy lại việc cũ):
+   - `/tmp/vnpt_ws/transcript.jsonl`: nhật ký từng bước đã chạy (tìm nhanh bằng `query`).
+   - `/tmp/cmd_out_*.txt`: bản đầy đủ của mọi output lệnh dài (`run_bash`, `exec_python`, `run_parallel`).
+   - `/tmp/vnpt_ocr/*.txt`: toàn văn ảnh/PDF đã OCR (không OCR lặp).
+   - `/tmp/vnpt_jobs/j*.out`: log đầy đủ của tác vụ chạy nền.
+   - `/tmp/vnpt_ws/mutations.jsonl`: biên lai mọi thao tác ghi HTTP.
+6. **Chạy song song & Web/API/GUI:**
+   - Song song/nền: dùng `run_parallel` để chạy cùng lúc 2–4 lệnh ngắn độc lập; dùng `start_job` khi cần chạy tác vụ nặng dưới nền để tiếp tục làm việc khác (tự báo khi xong; tra cứu bằng `check_jobs`, dừng bằng `kill_job`). Hệ thống tự giới hạn theo CPU/RAM trống.
    - Web/API: bám bản đồ `api_map` đầu bài, đọc form thật bằng `http_forms()` trước khi ghi, dùng `get_all_pages` và đối chiếu `len(items) == total`; KHÔNG gửi lại thao tác ghi đã thành công; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước khi thử lại.
    - GUI (`gui_desktop`/`x11_gui`): nếu có PDF/DOCX/quy chế trên máy, BẮT BUỘC `read_file` + `pin_fact(key="policy", ...)` ở bước 1–2 trước khi bấm duyệt/từ chối. Đọc nhãn lưới tọa độ trên ảnh mới nhất và đối chiếu `[MÀN HÌNH: S#->S#]` + mục `GUI không đổi/lặp` ở cuối prompt: **KHÔNG** bấm lặp tọa độ/phím đã báo `(KHÔNG đổi)` hoặc `(LẶP S#)` — hãy đổi sang `Ctrl+F`/`PageDown`/`End`/`Tab`, gộp `actions`, hoặc kiểm tra vùng khác.
    - `gui_desktop` (`gui.local:8000`): gọi đơn lẻ dùng tham số cấp trên `"action"`, bên trong từng phần tử của mảng `actions` dùng `"type"` (không `"action"`); `scroll` chỉ nhận `x, y, dy` (`dy != 0`, không `dx`), `key` dùng mảng `"keys"`, `wait` dùng `"seconds"` (không `"ms"`), `actions` là mảng JSON (không phải chuỗi). Khi backend bị cô lập, không dò `curl`/`urllib`/`socket`.

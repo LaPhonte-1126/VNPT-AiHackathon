@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 
 MAX_TOOL_OUT_CHARS = 8000
+MAX_SAVED_OUTPUT_CHARS = 20_000_000
 MAX_STEPS = 75
 TASK_SOFT_BUDGET_SEC = 540
 MAX_HISTORY_CHARS = 56000
@@ -54,7 +55,7 @@ HTML_ERROR_RE = re.compile(
 )
 
 
-PDF_EXTRACT_KEYWORDS = ("pdftotext", "pypdf", "pdfplumber", "fitz", "pymupdf")
+PDF_EXTRACT_KEYWORDS = ("pdftotext", "pypdf", "pdfplumber", "fitz", "pymupdf", "read_pdf")
 PDF_PATH_RE = re.compile(r"[^\s'\"<>]+\.pdf\b", re.IGNORECASE)
 LOGIN_WALL_RE = re.compile(
     r"<form[^>]*action=['\"]?[^'\"]*(?:login|dang-?nhap|signin|auth)"

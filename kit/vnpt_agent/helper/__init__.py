@@ -22,6 +22,7 @@ from .guards import *  # noqa: F403
 from .guards import (
     _attach_index_block,
     _check_bash_guards,
+    _check_python_guards,
     _checkpoint_prompt,
     _error_hint,
     _extract_pdf_paths,

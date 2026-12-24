@@ -48,6 +48,7 @@ from .helper import (
     HTTP_READ_RE,
     JOB_DIR,
     MAX_HISTORY_CHARS,
+    MAX_SAVED_OUTPUT_CHARS,
     MAX_STEPS,
     MAX_TOOL_OUT_CHARS,
     MUTATION_KEYWORDS,
@@ -67,6 +68,7 @@ from .helper import (
     _build_windowed_messages,
     _cap_timeout,
     _check_bash_guards,
+    _check_python_guards,
     _check_py_syntax,
     _checkpoint_prompt,
     _compact_messages,
@@ -1284,8 +1286,8 @@ class VNPTBuilderAgent(BaseAgent):
                     if overflow_counter is not None and "/tmp/cmd_out_" not in cmd:
                         overflow_counter[0] += 1
                         ov_path = f"/tmp/cmd_out_{overflow_counter[0]}.txt"
-                        trunc_note = f" (đã cắt 200000/{len(body)} ký tự)" if len(body) > 200000 else ""
-                        await self._upload_text(env, ov_path, body[:200000])
+                        trunc_note = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(body)} ký tự)" if len(body) > MAX_SAVED_OUTPUT_CHARS else ""
+                        await self._upload_text(env, ov_path, body[:MAX_SAVED_OUTPUT_CHARS])
                         if ws_index is not None:
                             ws_index.record_overflow(ov_path, len(body))
                         shown = _truncate(body, 1800) + f"\n(Bản đầy đủ{trunc_note} tại {ov_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
@@ -1364,6 +1366,8 @@ class VNPTBuilderAgent(BaseAgent):
         ws_index: WorkspaceIndex,
         recent_sigs: list[str],
         mutations_line_count: int = 0,
+        failed_pdf_paths: set[str] | None = None,
+        global_pdf_tripped: bool = False,
     ) -> tuple[str, bool, bool, int, int]:
         """Upload & execute a Python script in one container call with host syntax check and output/mutation footer.
 
@@ -1379,6 +1383,10 @@ class VNPTBuilderAgent(BaseAgent):
                 cmd_counter,
                 mutations_line_count,
             )
+        py_blk = _check_python_guards(code, failed_pdf_paths or set(), global_pdf_tripped)
+        if py_blk:
+            ws_index.record_action(step_idx, "exec_python blocked (guard)")
+            return py_blk, False, True, cmd_counter, mutations_line_count
         syn_path = save_as if save_as.lower().endswith(".py") else f"{save_as}.py"
         syn_err = _check_py_syntax(syn_path, code)
         if syn_err:
@@ -1439,11 +1447,15 @@ class VNPTBuilderAgent(BaseAgent):
                     pass
 
         combined = body_out + (f"\n[STDERR]\n{err}" if err else "")
+        if rc == 124 and failed_pdf_paths is not None and any(kw in code.lower() for kw in PDF_EXTRACT_KEYWORDS):
+            pdfs_py = _extract_pdf_paths(code)
+            if pdfs_py:
+                failed_pdf_paths.update(pdfs_py)
         soft_err = _is_soft_html_or_api_error(rc, combined)
         if len(combined) > MAX_TOOL_OUT_CHARS:
             overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
-            trunc_tail = f" (đã cắt 200000/{len(combined)} ký tự)" if len(combined) > 200000 else ""
-            await self._upload_text(env, overflow_path, combined[:200000])
+            trunc_tail = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(combined)} ký tự)" if len(combined) > MAX_SAVED_OUTPUT_CHARS else ""
+            await self._upload_text(env, overflow_path, combined[:MAX_SAVED_OUTPUT_CHARS])
             ws_index.record_overflow(overflow_path, len(combined))
             combined_shown = (
                 _truncate(combined)
@@ -1478,6 +1490,7 @@ class VNPTBuilderAgent(BaseAgent):
         ws_index: WorkspaceIndex | None = None,
         ocr_file_index: dict[tuple[str, int, int], tuple[bool, str, str]] | None = None,
         reocr_counts: dict[tuple[str, int, int], int] | None = None,
+        read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] | None = None,
     ) -> tuple[str, bool, int, int]:
         """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/vnpt_ocr/ persistence."""
         raw_paths = args.get("paths")
@@ -1695,6 +1708,9 @@ class VNPTBuilderAgent(BaseAgent):
                                     ocr_file_index[f_key] = (ckey[3], content, saved_p or "(chưa lưu)")
                             if force_reocr and reocr_counts is not None:
                                 reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
+                            if force_reocr and read_file_cache is not None and saved_p:
+                                for _rk in [k for k in read_file_cache if k and k[0] == saved_p]:
+                                    read_file_cache.pop(_rk, None)
                             if ws_index is not None and saved_p:
                                 ws_index.record_ocr_file(ckey[0], saved_p)
                             save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
@@ -2054,6 +2070,7 @@ class VNPTBuilderAgent(BaseAgent):
         traj.add_step(source="user", message=instruction)
 
         cmd_counter = 0
+        job_counter = 0
         bg_jobs: dict[str, dict[str, Any]] = {}
         consecutive_errors = 0
         consecutive_llm_timeouts = 0
@@ -2331,7 +2348,7 @@ class VNPTBuilderAgent(BaseAgent):
 
                 step_tools = active_tools
                 if finalize_mode and step_idx > 10:
-                    _fin_drop = {"extract_vision", "view_image"}
+                    _fin_drop = {"extract_vision", "view_image", "start_job", "run_parallel"}
                     if rem_sec_now < 35.0:
                         _fin_drop |= {"gui_desktop", "x11_gui"}
                     _kept = [t for t in active_tools if t.get("function", {}).get("name") not in _fin_drop]
@@ -2506,6 +2523,8 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool_args = args
                     traj_tcs.append({"tool_call_id": tc.id, "function_name": fn_name, "arguments": args})
 
+                    if fn_name in ("gui_desktop", "x11_gui"):
+                        args = self._normalize_gui_args(args)
                     call_sig = f"{fn_name}:{json.dumps(args, sort_keys=True, ensure_ascii=False)}"
                     recent_sigs.append(call_sig)
                     if len(recent_sigs) > 10:
@@ -2566,8 +2585,7 @@ class VNPTBuilderAgent(BaseAgent):
                             bool(rp)
                             and not rp.lower().endswith(BINARY_IMAGE_EXTS)
                             and rp != TRANSCRIPT_PATH
-                            and "/tmp/cmd_out_" not in rp
-                            and rp.startswith(("/app/files/", "/app/du_lieu_cu/", "/tmp/vnpt_ocr/"))
+                            and rp.startswith(("/app/files/", "/app/du_lieu_cu/", "/tmp/vnpt_ocr/", "/tmp/cmd_out_"))
                         )
                         rf_key = (
                             rp,
@@ -2636,6 +2654,8 @@ class VNPTBuilderAgent(BaseAgent):
                             ws_index=ws_index,
                             recent_sigs=recent_sigs,
                             mutations_line_count=mutations_line_count,
+                            failed_pdf_paths=failed_pdf_paths,
+                            global_pdf_tripped=global_pdf_tripped,
                         )
                         noise_this = noise_py
                         if has_gui_api and not api_map and any(
@@ -2673,6 +2693,7 @@ class VNPTBuilderAgent(BaseAgent):
                             ws_index=ws_index,
                             ocr_file_index=ocr_file_index,
                             reocr_counts=reocr_counts,
+                            read_file_cache=read_file_cache,
                         )
                         total_in += vpt
                         total_out += vct
@@ -2712,8 +2733,8 @@ class VNPTBuilderAgent(BaseAgent):
                                     combined = _truncate(combined)
                                 else:
                                     overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
-                                    trunc_tail = f" (đã cắt 200000/{len(combined)} ký tự)" if len(combined) > 200000 else ""
-                                    await self._upload_text(environment, overflow_path, combined[:200000])
+                                    trunc_tail = f" (đã cắt {MAX_SAVED_OUTPUT_CHARS}/{len(combined)} ký tự)" if len(combined) > MAX_SAVED_OUTPUT_CHARS else ""
+                                    await self._upload_text(environment, overflow_path, combined[:MAX_SAVED_OUTPUT_CHARS])
                                     ws_index.record_overflow(overflow_path, len(combined))
                                     combined = _truncate(combined) + f"\n(Bản đầy đủ{trunc_tail} tại {overflow_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
                             tool_text = f"exit_code={rc}\n{combined.strip() or '(empty output)'}"
@@ -3073,7 +3094,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 consecutive_errors = 0
                                 img_changed_g = img_sig not in recent_gui_img_sigs
                                 nav_only_g = all(_is_gui_nav_action(a) for a in seq_g)
-                                last_gui_nav_only = bool(img_changed_g and nav_only_g)
+                                last_gui_nav_only = bool(is_action_g and img_changed_g and nav_only_g)
                                 if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1
@@ -3228,7 +3249,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 gui_stuck_count = 0
                             img_changed_x = img_sig not in recent_gui_img_sigs
                             nav_only_x = all(_is_gui_nav_action(a) for a in seq_x)
-                            last_gui_nav_only = bool(img_changed_x and nav_only_x)
+                            last_gui_nav_only = bool(is_action and img_changed_x and nav_only_x)
                             recent_gui_img_sigs.append(img_sig)
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)
@@ -3251,6 +3272,107 @@ class VNPTBuilderAgent(BaseAgent):
                             ws_index.record_gui_click(step_idx, args, outcome="ERR")
                             ws_index.record_action(step_idx, f"x11_gui ERR: {_result_gist(tool_text, 40)}")
                             consecutive_errors += 1
+
+                    elif fn_name == "run_parallel":
+                        raw_cmds = args.get("commands")
+                        cmds_list = [str(c) for c in raw_cmds if str(c).strip()] if isinstance(raw_cmds, list) else []
+                        if not cmds_list:
+                            tool_text = "Lỗi `run_parallel`: cần danh sách `commands` không rỗng."
+                            consecutive_errors += 1
+                            noise_this = True
+                        else:
+                            remaining_p = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                            cap_p = 15 if finalize_mode else 60
+                            tsec_p = _cap_timeout(args.get("timeout_sec"), remaining_p, default=min(45, cap_p), hard_cap=cap_p)
+                            ov_box = [cmd_counter]
+                            tool_text = await self._run_parallel(
+                                environment,
+                                cmds_list,
+                                tsec_p,
+                                step_idx=step_idx,
+                                ws_index=ws_index,
+                                failed_pdf_paths=failed_pdf_paths,
+                                global_pdf_tripped=global_pdf_tripped,
+                                completed_mutation_fps=completed_mutation_fps,
+                                uncertain_mutation_fps=uncertain_mutation_fps,
+                                overflow_counter=ov_box,
+                            )
+                            cmd_counter = ov_box[0]
+                            consecutive_errors = 0
+
+                    elif fn_name == "start_job":
+                        jcmd = str(args.get("command") or "")
+                        jlabel = str(args.get("label") or "")
+                        jmem = max(64, _safe_int(args.get("mem_mb_est"), 256))
+                        blk_j, _ = _check_bash_guards(
+                            jcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps,
+                        )
+                        if blk_j:
+                            tool_text = blk_j
+                            consecutive_errors += 1
+                            noise_this = True
+                        else:
+                            job_counter += 1
+                            ok_j, tool_text, jid_new = await self._start_bg_job(
+                                environment, bg_jobs, job_counter, jcmd, jlabel, jmem,
+                            )
+                            if ok_j:
+                                ws_index.record_action(step_idx, f"start_job {jid_new} ({jlabel or jcmd[:24]}) => running")
+                                consecutive_errors = 0
+                            else:
+                                consecutive_errors += 1
+                                noise_this = True
+
+                    elif fn_name == "check_jobs":
+                        if not bg_jobs:
+                            tool_text = "Không có tác vụ nền nào."
+                        else:
+                            done_now = await self._poll_bg_jobs(environment, bg_jobs, tail_lines=20)
+                            for ev in done_now:
+                                ev["done_step"] = step_idx
+                            lines_j: list[str] = []
+                            for j in bg_jobs.values():
+                                st = j["status"]
+                                dur = j.get("duration_s") if st == "done" else (time.monotonic() - j["started_at"])
+                                hdr = f"- {j['id']} ({j['label'] or 'job'}) status={st} rc={j.get('rc')} t={dur:.1f}s log={j['out_path']}"
+                                if st == "running":
+                                    _, tail_r, _ = await self._exec(
+                                        environment,
+                                        f"tail -n 15 {shlex.quote(j['out_path'])} 2>/dev/null || true",
+                                        timeout_sec=5,
+                                    )
+                                    tail_s = (tail_r or "").strip()
+                                    if tail_s:
+                                        hdr += f"\n  {tail_s[:600]}"
+                                elif j.get("tail"):
+                                    hdr += f"\n  {str(j['tail'])[-600:]}"
+                                lines_j.append(hdr)
+                            tool_text = "TRẠNG THÁI TÁC VỤ NỀN:\n" + "\n".join(lines_j)
+                        consecutive_errors = 0
+                        ws_index.record_action(step_idx, f"check_jobs ({len(bg_jobs)} jobs)")
+
+                    elif fn_name == "kill_job":
+                        target_id = str(args.get("job_id") or "").strip()
+                        jinfo = bg_jobs.get(target_id)
+                        if not jinfo:
+                            tool_text = f"Không tìm thấy tác vụ nền `{target_id}`."
+                            consecutive_errors += 1
+                            noise_this = True
+                        elif jinfo["status"] != "running":
+                            tool_text = f"Tác vụ `{target_id}` đã ở trạng thái `{jinfo['status']}`."
+                            consecutive_errors = 0
+                        else:
+                            jpid = str(jinfo.get("pid") or "")
+                            if jpid.isdigit():
+                                await self._exec(
+                                    environment,
+                                    f"kill -TERM -{jpid} 2>/dev/null || kill -TERM {jpid} 2>/dev/null || true",
+                                    timeout_sec=8,
+                                )
+                            jinfo["status"] = "killed"
+                            tool_text = f"Đã dừng tác vụ nền `{target_id}` (pid={jpid})."
+                            consecutive_errors = 0
+                            ws_index.record_action(step_idx, f"kill_job {target_id} => killed")
 
                     elif fn_name == "finish":
                         summary = str(args.get("summary", ""))
