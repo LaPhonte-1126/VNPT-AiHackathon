@@ -3243,31 +3243,42 @@ class VNPTBuilderAgentV4(VNPTBuilderAgentV3):
                 except asyncio.TimeoutError:
                     resp = None
                     rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                    for fb_key in ("swift", "flash"):
-                        fb_model = models.get(fb_key)
-                        if not fb_model or fb_model == active_model or rem_after < 55.0:
-                            continue
-                        active_model = fb_model
-                        try:
-                            resp = await asyncio.wait_for(
-                                self._call_llm_v4(
-                                    client,
-                                    active_model,
-                                    send_messages,
-                                    use_pro_effort=False,
-                                    force_tool=force_tool,
-                                    pinned_indices=pinned_indices,
-                                ),
-                                timeout=min(45.0, rem_after),
-                            )
-                            break
-                        except asyncio.TimeoutError:
+                    for round_idx in range(2):
+                        if round_idx > 0:
+                            if rem_after < 75.0:
+                                break
+                            await asyncio.sleep(3.0)
                             rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                            continue
+                        for fb_key in ("swift", "flash"):
+                            fb_model = models.get(fb_key)
+                            if not fb_model or rem_after < 45.0:
+                                continue
+                            if round_idx == 0 and fb_model == active_model:
+                                continue
+                            active_model = fb_model
+                            try:
+                                resp = await asyncio.wait_for(
+                                    self._call_llm_v4(
+                                        client,
+                                        active_model,
+                                        send_messages,
+                                        use_pro_effort=False,
+                                        reasoning_effort="low",
+                                        force_tool=force_tool,
+                                        pinned_indices=pinned_indices,
+                                    ),
+                                    timeout=min(45.0, rem_after - 10.0),
+                                )
+                                break
+                            except asyncio.TimeoutError:
+                                rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                                continue
+                        if resp is not None:
+                            break
                     if resp is None:
                         traj.add_step(
                             source="system",
-                            message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback) ở bước {step_idx} — dừng an toàn.",
+                            message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback x2) ở bước {step_idx} — dừng an toàn.",
                         )
                         break
                 choice = resp.choices[0]
