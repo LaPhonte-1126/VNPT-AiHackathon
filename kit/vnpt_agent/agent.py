@@ -289,7 +289,10 @@ def _compact_messages(
                 for tc in tcs:
                     fn = tc.get("function")
                     if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                        fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=arg_cap)
+                        if fn.get("name") == "pin_fact":
+                            fn["arguments"] = "{}"
+                        else:
+                            fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=arg_cap)
             content = msg.get("content")
             if isinstance(content, str) and len(content) > 300:
                 msg["content"] = _head_tail(content, 300, head_ratio=0.45)
@@ -367,13 +370,11 @@ def _build_windowed_messages(
         else:
             dropped += len(grp)
     if dropped > 0 and len(out) >= 2:
-        marker_text = f"[Đã rút gọn {dropped} tin nhắn cũ để giữ ngữ cảnh gọn dưới 12K token; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]"
-        if ledger:
-            tail_ledger = "\n".join(f"- {ln}" for ln in ledger[-12:])[:900]
-            marker_text += f"\nNhật ký thao tác đã thực hiện (không gọi lặp lại):\n{tail_ledger}"
+        # Keep the mid-history marker static so earlier prefix tokens stay cache-friendly;
+        # the dynamic action ledger is appended at the tail inside transient_parts.
         marker = {
             "role": "user",
-            "content": marker_text,
+            "content": "[Đã rút gọn bớt lịch sử cũ để giữ ngữ cảnh gọn; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]",
         }
         out.insert(2, marker)
     return out
@@ -881,19 +882,29 @@ class WorkspaceIndex:
                     lines.append(prefix + sep.join(items))
             return lines
 
+        # Cap dynamic sections while preserving env_line, mutations and files first.
+        evict_order = [
+            "- Output dài đã lưu (dùng read_file/grep/python3, KHÔNG cat): ",
+            "- Click GUI gần nhất: ",
+            "- Khóa pin_fact đang giữ: ",
+            "- Tệp đã tạo/sửa: ",
+            "- Thao tác ghi đã chạy (không lặp lại): ",
+        ]
         while True:
             text = "\n".join(render_lines())
-            if len(text) <= 700:
+            if len(text) <= 950:
                 return text
             multi = [s for s in sections if len(s[1]) > 1]
             if multi:
-                target = max(multi, key=lambda s: len(s[0]) + sum(len(x) for x in s[1]))
+                # Evict lowest-priority section first (lower index in evict_order).
+                target = min(multi, key=lambda s: (evict_order.index(s[0]) if s[0] in evict_order else 99, -(len(s[0]) + sum(len(x) for x in s[1]))))
                 target[1].pop(0)
                 continue
             non_empty = [s for s in sections if s[1]]
             if not non_empty:
                 return text
-            non_empty[0][1].clear()
+            victim = min(non_empty, key=lambda s: evict_order.index(s[0]) if s[0] in evict_order else 99)
+            victim[1].clear()
 
 
 def _select_route_v3(
@@ -2113,17 +2124,23 @@ class VNPTBuilderAgent(BaseAgent):
                 if pro_cooldown > 0:
                     pro_cooldown -= 1
 
-                # Attach transient WorkspaceIndex + newly completed background jobs
-                transient_parts: list[str] = []
+                # Persist newly completed background job notifications in messages so they are never lost.
                 job_note = format_job_notifications(finished_events)
                 if job_note:
-                    transient_parts.append(job_note)
+                    if messages and messages[-1].get("role") == "user" and isinstance(messages[-1].get("content"), str):
+                        messages[-1]["content"] = f"{messages[-1]['content']}\n\n{job_note}"
+                    else:
+                        messages.append({"role": "user", "content": job_note})
+                transient_parts: list[str] = []
                 running_labels = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
                 if running_labels:
                     transient_parts.append("- Tác vụ nền đang chạy: " + ", ".join(running_labels))
                 idx_block = ws_index.render()
                 if idx_block:
                     transient_parts.append(idx_block)
+                if ws_index.ledger and len(messages) > 18:
+                    tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-12:])[:900]
+                    transient_parts.append(f"[Nhật ký thao tác gần nhất — không lặp lại]:\n{tail_ledger}")
                 view_messages = _build_windowed_messages(
                     messages,
                     immutable_indices=immutable_indices,
@@ -2440,9 +2457,10 @@ class VNPTBuilderAgent(BaseAgent):
                                     combined = _truncate(combined)
                                 else:
                                     overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
+                                    trunc_tail = f" (đã cắt 200000/{len(combined)} ký tự)" if len(combined) > 200000 else ""
                                     await self._upload_text(environment, overflow_path, combined[:200000])
                                     ws_index.record_overflow(overflow_path, len(combined))
-                                    combined = _truncate(combined) + f"\n(Bản đầy đủ tại {overflow_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
+                                    combined = _truncate(combined) + f"\n(Bản đầy đủ{trunc_tail} tại {overflow_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
                             tool_text = f"exit_code={rc}\n{combined.strip() or '(empty output)'}"
                             soft_api_err = _is_soft_html_or_api_error(rc, combined)
                             cmd_l = cmd.lower()
@@ -2450,7 +2468,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf:
                                 _, ls_out, _ = await self._exec(
                                     environment,
-                                    "find /tmp /app/output -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 16 | cut -d' ' -f2-",
+                                    "find /app/output -type f 2>/dev/null | head -n 12; find /tmp -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 12 | cut -d' ' -f2-",
                                     timeout_sec=5,
                                 )
                                 real_paths = [ln for ln in (ls_out or "").splitlines() if ln.strip()]
