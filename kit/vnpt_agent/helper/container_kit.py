@@ -1,4 +1,4 @@
-"""Reusable in-container toolkit and resource-aware helpers for VNPT harness v4."""
+"""Reusable in-container toolkit and resource-aware helpers for VNPT harness."""
 from __future__ import annotations
 
 import json
@@ -12,14 +12,20 @@ from __future__ import annotations
 
 import csv
 import datetime as _dt
-import html as _html
+import hashlib
 import http.cookiejar
+import io
+import itertools
 import json
+import math
 import os
+import posixpath
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -28,6 +34,11 @@ import xml.etree.ElementTree as ET
 import zipfile
 from html.parser import HTMLParser
 from typing import Any
+
+LAST_RECALC_ERRORS: list[str] = []
+MUTATION_LOG_PATH = "/tmp/vnpt_ws/mutations.jsonl"
+_XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#SPILL!", "#CALC!", "#NULL!")
+_CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
 
 
 def read_pdf(path: str, page_start: int | None = None, page_end: int | None = None, timeout: int = 20) -> str:
@@ -38,26 +49,45 @@ def read_pdf(path: str, page_start: int | None = None, page_end: int | None = No
     if page_end is not None:
         cmd += ["-l", str(int(page_end))]
     cmd += [path, "-"]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    res = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
     if res.returncode != 0:
         raise RuntimeError(f"pdftotext rc={res.returncode}: {(res.stderr or res.stdout)[:400]}")
+    if not (res.stdout or "").strip():
+        return "[SCANNED_OR_EMPTY_PDF: hãy dùng extract_vision]"
     return res.stdout
 
 
-def read_docx(path: str) -> list[str]:
-    """Read paragraphs and tables from a .docx file using Python stdlib only."""
+def _docx_elem_text(el: ET.Element, ns: str) -> str:
+    parts: list[str] = []
+    for node in el.iter():
+        if node.tag == f"{ns}t":
+            if node.text:
+                parts.append(node.text)
+        elif node.tag == f"{ns}tab":
+            parts.append("\t")
+        elif node.tag in (f"{ns}br", f"{ns}cr"):
+            parts.append("\n")
+    return "".join(parts)
+
+
+def _docx_extract_xml_lines(raw: bytes, ns: str) -> list[str]:
     lines: list[str] = []
-    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
-    with zipfile.ZipFile(path, "r") as zf:
-        raw = zf.read("word/document.xml")
     root = ET.fromstring(raw)
-    body = root.find(f"{ns}body")
-    if body is None:
-        return lines
-    for child in body:
+    container = root.find(f"{ns}body")
+    if container is None:
+        container = root
+    for child in container:
         tag = child.tag
         if tag == f"{ns}p":
-            txt = "".join(t.text or "" for t in child.iter(f"{ns}t")).strip()
+            txt = _docx_elem_text(child, ns).strip()
             if txt:
                 lines.append(txt)
         elif tag == f"{ns}tbl":
@@ -65,7 +95,7 @@ def read_docx(path: str) -> list[str]:
                 cells = []
                 for tc in tr.findall(f"{ns}tc"):
                     ctxt = " ".join(
-                        "".join(t.text or "" for t in p.iter(f"{ns}t")).strip()
+                        _docx_elem_text(p, ns).strip()
                         for p in tc.findall(f"{ns}p")
                     ).strip()
                     cells.append(ctxt)
@@ -74,34 +104,70 @@ def read_docx(path: str) -> list[str]:
     return lines
 
 
+def read_docx(path: str) -> list[str]:
+    """Read headers, paragraphs, tables, and footers from a .docx file using Python stdlib only."""
+    lines: list[str] = []
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with zipfile.ZipFile(path, "r") as zf:
+        names = zf.namelist()
+        headers = sorted(n for n in names if re.fullmatch(r"word/header\d*\.xml", n))
+        footers = sorted(n for n in names if re.fullmatch(r"word/footer\d*\.xml", n))
+        for part in headers:
+            lines.extend(_docx_extract_xml_lines(zf.read(part), ns))
+        if "word/document.xml" in names:
+            lines.extend(_docx_extract_xml_lines(zf.read("word/document.xml"), ns))
+        for part in footers:
+            lines.extend(_docx_extract_xml_lines(zf.read(part), ns))
+    return lines
+
+
 def _convert_xls_to_xlsx(path: str, timeout: int = 25) -> tuple[str, str]:
     """Convert legacy .xls to a temporary .xlsx via LibreOffice. Returns (xlsx_path, tmp_dir)."""
+    prof_dir = tempfile.mkdtemp(prefix="lo_xls_prof_")
     tmp_dir = tempfile.mkdtemp(prefix="lo_xls_")
+    stderr_snip = ""
     try:
-        subprocess.run(
-            ["libreoffice", "--headless", "--convert-to", "xlsx", "--outdir", tmp_dir, path],
+        res = subprocess.run(
+            [
+                "libreoffice",
+                "--headless",
+                f"-env:UserInstallation=file://{prof_dir}",
+                "--convert-to",
+                "xlsx",
+                "--outdir",
+                tmp_dir,
+                path,
+            ],
             check=False,
             timeout=timeout,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
+        stderr_snip = (res.stderr or "").strip()[:300]
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         raise RuntimeError(f"Cannot convert .xls via LibreOffice: {e}") from e
+    finally:
+        shutil.rmtree(prof_dir, ignore_errors=True)
     base = os.path.splitext(os.path.basename(path))[0] + ".xlsx"
     out_p = os.path.join(tmp_dir, base)
     if not os.path.isfile(out_p) or os.path.getsize(out_p) == 0:
         shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise RuntimeError(f"LibreOffice did not produce converted .xlsx for {path}")
+        detail = f" ({stderr_snip})" if stderr_snip else ""
+        raise RuntimeError(f"LibreOffice did not produce converted .xlsx for {path}{detail}")
     return out_p, tmp_dir
 
 
-def read_xml(path: str, max_items: int = 200) -> list[dict[str, Any]]:
-    """Parse XML into flat list of dicts (leaf tag -> text) for quick inspection/export."""
-    import xml.etree.ElementTree as _ET
-    root = _ET.parse(path).getroot()
+def read_xml(path: str, max_items: int | None = 200) -> list[dict[str, Any]]:
+    """Parse XML into flat list of dicts (preserving attributes, mixed text/tail, and truncation notice)."""
+    root = ET.parse(path).getroot()
+
     def _strip_ns(tag: str) -> str:
         return tag.split("}", 1)[1] if "}" in tag else tag
+
     def _flatten(el: Any) -> dict[str, Any]:
         row: dict[str, Any] = {}
         for k, v in el.attrib.items():
@@ -112,24 +178,60 @@ def read_xml(path: str, max_items: int = 200) -> list[dict[str, Any]]:
             if txt:
                 row[_strip_ns(el.tag)] = txt
             return row
+        text_parts: list[str] = []
+        lead = (el.text or "").strip()
+        if lead:
+            text_parts.append(lead)
         for ch in children:
             key = _strip_ns(ch.tag)
             sub_children = list(ch)
-            val: Any = _flatten(ch) if sub_children else (ch.text or "").strip()
+            if sub_children:
+                val: Any = _flatten(ch)
+            else:
+                val = (ch.text or "").strip()
+                if ch.attrib:
+                    d_ch: dict[str, Any] = {f"@{_strip_ns(ak)}": av for ak, av in ch.attrib.items()}
+                    if val:
+                        d_ch[key] = val
+                    val = d_ch
             if key in row:
                 if not isinstance(row[key], list):
                     row[key] = [row[key]]
                 row[key].append(val)
             else:
                 row[key] = val
+            tail = (ch.tail or "").strip()
+            if tail:
+                text_parts.append(tail)
+        if text_parts:
+            row["#text"] = " ".join(text_parts)
         return row
-    items = [_flatten(ch) for ch in list(root)[:max_items]]
-    return items if items else [_flatten(root)]
+
+    children = list(root)
+    if not children:
+        return [_flatten(root)]
+    truncated = max_items is not None and len(children) > max_items
+    selected = children if max_items is None else children[:max_items]
+    items = [_flatten(ch) for ch in selected]
+    if truncated:
+        items.append({
+            "_truncated": True,
+            "_returned": len(selected),
+            "_total": len(children),
+            "_note": f"Truncated at max_items={max_items}; pass max_items=None for all {len(children)} items.",
+        })
+    return items
 
 
 def read_json(path: str) -> Any:
-    """Read UTF-8/UTF-8-SIG JSON file cleanly."""
-    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+    """Read UTF-8-SIG / UTF-8 JSON file strictly before falling back to replacement decode."""
+    for enc in ("utf-8-sig", "utf-8"):
+        try:
+            with open(path, "r", encoding=enc, errors="strict") as f:
+                return json.load(f)
+        except UnicodeDecodeError:
+            continue
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
         return json.load(f)
 
 
@@ -192,14 +294,14 @@ def write_csv(
     delimiter: str = ",",
 ) -> str:
     """Write CSV cleanly (UTF-8 no BOM, no trailing blank rows)."""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as f:
         if rows and isinstance(rows[0], dict):
             cols = fieldnames or list(rows[0].keys())
             w = csv.DictWriter(f, fieldnames=cols, delimiter=delimiter, extrasaction="ignore")
             w.writeheader()
             for r in rows:
-                if any(v is not None and str(v).strip() != "" for v in r.values()):
+                if any(r.get(c) is not None and str(r.get(c)).strip() != "" for c in cols):
                     w.writerow(r)
         else:
             w2 = csv.writer(f, delimiter=delimiter)
@@ -223,6 +325,34 @@ def _col_idx(cell_ref: str) -> int:
     return max(0, col - 1)
 
 
+def _resolve_xlsx_target(target: str) -> str:
+    t = (target or "").replace("\\", "/")
+    if t.startswith("/"):
+        return posixpath.normpath(t.lstrip("/"))
+    if t.startswith("xl/"):
+        return posixpath.normpath(t)
+    return posixpath.normpath(posixpath.join("xl", t))
+
+
+def _load_xlsx_rels_and_sheets(zf: zipfile.ZipFile, names: set[str], ns_m: str, ns_r: str) -> list[tuple[str, str]]:
+    rels_map: dict[str, str] = {}
+    if "xl/_rels/workbook.xml.rels" in names:
+        rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+        for rel in rr:
+            rid = rel.attrib.get("Id", "")
+            tgt = _resolve_xlsx_target(rel.attrib.get("Target", ""))
+            if rid:
+                rels_map[rid] = tgt
+    wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+    sheet_items: list[tuple[str, str]] = []
+    for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
+        sname = sh.attrib.get("name", f"Sheet{idx}")
+        rid = sh.attrib.get(f"{ns_r}id", "")
+        target = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+        sheet_items.append((sname, target))
+    return sheet_items
+
+
 def _read_xlsx_stdlib(path: str, sheet: str | None = None) -> dict[str, list[list[Any]]]:
     """Read XLSX sheets via stdlib zipfile + XML (used when openpyxl is absent)."""
     ns_m = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
@@ -235,24 +365,12 @@ def _read_xlsx_stdlib(path: str, sheet: str | None = None) -> dict[str, list[lis
             ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in ss_root.findall(f"{ns_m}si"):
                 shared.append("".join(t.text or "" for t in si.iter(f"{ns_m}t")))
-        rels_map: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names:
-            rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-            for rel in rr:
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
-                if not tgt.startswith("xl/"):
-                    tgt = "xl/" + tgt
-                rels_map[rid] = tgt
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        sheet_items: list[tuple[str, str]] = []
-        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
-            sname = sh.attrib.get("name", f"Sheet{idx}")
-            rid = sh.attrib.get(f"{ns_r}id", "")
-            target = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
-            sheet_items.append((sname, target))
-        if sheet:
-            sheet_items = [it for it in sheet_items if it[0] == sheet] or sheet_items[:1]
+        sheet_items = _load_xlsx_rels_and_sheets(zf, names, ns_m, ns_r)
+        if sheet is not None:
+            avail = [s for s, _ in sheet_items]
+            sheet_items = [it for it in sheet_items if it[0] == sheet]
+            if not sheet_items:
+                raise KeyError(f"Sheet not found: {sheet}. Available: {avail}")
         for sname, target in sheet_items:
             if target not in names:
                 continue
@@ -303,24 +421,12 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
             ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
             for si in ss_root.findall(f"{ns_m}si"):
                 shared.append("".join(t.text or "" for t in si.iter(f"{ns_m}t")))
-        rels_map: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names:
-            rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-            for rel in rr:
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
-                if not tgt.startswith("xl/"):
-                    tgt = "xl/" + tgt
-                rels_map[rid] = tgt
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-        sheet_items: list[tuple[str, str]] = []
-        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
-            sname = sh.attrib.get("name", f"Sheet{idx}")
-            rid = sh.attrib.get(f"{ns_r}id", "")
-            target = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
-            sheet_items.append((sname, target))
-        if sheet:
-            sheet_items = [it for it in sheet_items if it[0] == sheet] or sheet_items[:1]
+        sheet_items = _load_xlsx_rels_and_sheets(zf, names, ns_m, ns_r)
+        if sheet is not None:
+            avail = [s for s, _ in sheet_items]
+            sheet_items = [it for it in sheet_items if it[0] == sheet]
+            if not sheet_items:
+                raise KeyError(f"Sheet not found: {sheet}. Available: {avail}")
         for sname, target in sheet_items:
             if target not in names:
                 continue
@@ -339,8 +445,11 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
                     if ci > max_col:
                         max_col = ci
                     f_el = c_el.find(f"{ns_m}f")
-                    if f_el is not None and f_el.text:
-                        formulas[ref] = "=" + f_el.text.lstrip("=")
+                    if f_el is not None:
+                        if f_el.text:
+                            formulas[ref] = "=" + f_el.text.lstrip("=")
+                        elif f_el.attrib.get("t") == "shared":
+                            formulas[ref] = "=SHARED"
                     ctype = c_el.attrib.get("t", "")
                     if ctype == "inlineStr":
                         val: Any = "".join(t.text or "" for t in c_el.iter(f"{ns_m}t"))
@@ -366,38 +475,73 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
     return out
 
 
+def _serialize_xml_local_ns(elem: ET.Element, default_ns_uri: str) -> bytes:
+    """Serialize an ElementTree element with clean default namespace without mutating global ET state."""
+    raw = ET.tostring(elem, encoding="utf-8", xml_declaration=True).decode("utf-8")
+    root_match = re.search(r"<[A-Za-z0-9_:-]+[^>]*>", raw)
+    if not root_match:
+        return raw.encode("utf-8")
+    root_tag = root_match.group(0)
+    decls = re.findall(r'xmlns:(ns\d+)="([^"]+)"', root_tag)
+    default_pfx = None
+    rel_pfx = None
+    rel_uri = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    for pfx, uri in decls:
+        if uri == default_ns_uri:
+            default_pfx = pfx
+        elif uri == rel_uri:
+            rel_pfx = pfx
+    if default_pfx:
+        raw = raw.replace(f'xmlns:{default_pfx}="{default_ns_uri}"', f'xmlns="{default_ns_uri}"', 1)
+        raw = re.sub(rf"<(/?){re.escape(default_pfx)}:", r"<\1", raw)
+    if rel_pfx and 'xmlns:r="' not in root_tag:
+        raw = raw.replace(f'xmlns:{rel_pfx}="{rel_uri}"', f'xmlns:r="{rel_uri}"', 1)
+        raw = re.sub(rf"<(/?){re.escape(rel_pfx)}:", r"<\1r:", raw)
+        raw = re.sub(rf"(\s){re.escape(rel_pfx)}:([A-Za-z_])", r"\1r:\2", raw)
+    return raw.encode("utf-8")
+
+
+def _set_full_calc_on_load(wb_xml: bytes) -> bytes:
+    txt = wb_xml.decode("utf-8")
+    m = re.search(r"<(?:\w+:)?calcPr\b[^>]*>", txt)
+    if m:
+        tag = m.group(0)
+        if re.search(r"\bfullCalcOnLoad\s*=", tag):
+            new_tag = re.sub(r'\bfullCalcOnLoad\s*=\s*["\'][^"\']*["\']', 'fullCalcOnLoad="1"', tag)
+        elif tag.endswith("/>"):
+            new_tag = tag[:-2] + ' fullCalcOnLoad="1"/>'
+        else:
+            new_tag = tag[:-1] + ' fullCalcOnLoad="1">'
+        txt = txt[:m.start()] + new_tag + txt[m.end():]
+    else:
+        m_end = re.search(r"</(\w+:)?workbook>", txt)
+        if m_end:
+            pfx = m_end.group(1) or ""
+            txt = txt[:m_end.start()] + f'<{pfx}calcPr fullCalcOnLoad="1"/>' + txt[m_end.start():]
+    return txt.encode("utf-8")
+
+
 def update_xlsx_cells(path: str, sheet: str | None, updates: dict[str, Any], out_path: str | None = None) -> str:
     """Update specific cell refs (e.g. {'C2': 150000, 'D2': 'Đạt'}) in an existing XLSX without openpyxl.
 
     Preserves all other sheets, styles, and formatting. Values starting with '=' are written as formulas.
+    Removes stale calcChain.xml and sets fullCalcOnLoad="1" in workbook.xml.
     """
     ns_m_uri = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
     ns_m = "{" + ns_m_uri + "}"
     ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
-    ET.register_namespace("", ns_m_uri)
-    ET.register_namespace("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+    xml_space_attr = "{http://www.w3.org/XML/1998/namespace}space"
     dest = out_path or path
     with zipfile.ZipFile(path, "r") as zin:
-        names = zin.namelist()
-        rels_map: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in names:
-            rr = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
-            for rel in rr:
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
-                if not tgt.startswith("xl/"):
-                    tgt = "xl/" + tgt
-                rels_map[rid] = tgt
-        wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        names = set(zin.namelist())
+        sheet_items = _load_xlsx_rels_and_sheets(zin, names, ns_m, ns_r)
         target_xml = None
-        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
-            sname = sh.attrib.get("name", f"Sheet{idx}")
-            rid = sh.attrib.get(f"{ns_r}id", "")
-            tgt = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+        for sname, tgt in sheet_items:
             if target_xml is None and (sheet is None or sname == sheet):
                 target_xml = tgt
         if not target_xml or target_xml not in names:
-            raise ValueError(f"Sheet not found: {sheet}")
+            avail = [s for s, _ in sheet_items]
+            raise ValueError(f"Sheet not found: {sheet}. Available: {avail}")
         ws_root = ET.fromstring(zin.read(target_xml))
         sheet_data = ws_root.find(f"{ns_m}sheetData")
         if sheet_data is None:
@@ -409,10 +553,9 @@ def update_xlsx_cells(path: str, sheet: str | None, updates: dict[str, Any], out
                 rows_by_num[rn] = r_el
         for ref_raw, val in updates.items():
             ref = str(ref_raw).strip().upper()
-            digits = "".join(ch for ch in ref if ch.isdigit())
-            if not digits:
-                continue
-            rnum = int(digits)
+            if not _CELL_REF_RE.fullmatch(ref):
+                raise ValueError(f"Invalid cell ref: {ref_raw!r}")
+            rnum = int("".join(ch for ch in ref if ch.isdigit()))
             r_el = rows_by_num.get(rnum)
             if r_el is None:
                 r_el = ET.Element(f"{ns_m}row", {"r": str(rnum)})
@@ -456,21 +599,46 @@ def update_xlsx_cells(path: str, sheet: str | None, updates: dict[str, Any], out
                 v_el = ET.SubElement(c_el, f"{ns_m}v")
                 v_el.text = "1" if val else "0"
             elif isinstance(val, (int, float)):
-                v_el = ET.SubElement(c_el, f"{ns_m}v")
-                v_el.text = str(val)
-            elif isinstance(val, str) and val.startswith("="):
+                if isinstance(val, float) and not math.isfinite(val):
+                    pass
+                else:
+                    v_el = ET.SubElement(c_el, f"{ns_m}v")
+                    v_el.text = str(val)
+            elif isinstance(val, str) and val.startswith("=") and len(val) > 1:
                 f_el = ET.SubElement(c_el, f"{ns_m}f")
                 f_el.text = val[1:]
             else:
                 c_el.attrib["t"] = "inlineStr"
                 is_el = ET.SubElement(c_el, f"{ns_m}is")
                 t_el = ET.SubElement(is_el, f"{ns_m}t")
+                t_el.set(xml_space_attr, "preserve")
                 t_el.text = str(val)
-        new_xml = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
+        new_xml = _serialize_xml_local_ns(ws_root, ns_m_uri)
         tmp_dest = dest + ".tmp"
         with zipfile.ZipFile(tmp_dest, "w", zipfile.ZIP_DEFLATED) as zout:
             for item in zin.infolist():
-                data = new_xml if item.filename == target_xml else zin.read(item.filename)
+                if item.filename.lower() == "xl/calcchain.xml":
+                    continue
+                if item.filename == target_xml:
+                    data = new_xml
+                elif item.filename == "[Content_Types].xml":
+                    data = re.sub(
+                        rb'<Override\b[^>]*calcChain\.xml[^>]*(?:/>|>\s*</Override>)',
+                        b"",
+                        zin.read(item.filename),
+                        flags=re.I,
+                    )
+                elif item.filename == "xl/_rels/workbook.xml.rels":
+                    data = re.sub(
+                        rb'<Relationship\b[^>]*calcChain[^>]*(?:/>|>\s*</Relationship>)',
+                        b"",
+                        zin.read(item.filename),
+                        flags=re.I,
+                    )
+                elif item.filename == "xl/workbook.xml":
+                    data = _set_full_calc_on_load(zin.read(item.filename))
+                else:
+                    data = zin.read(item.filename)
                 zout.writestr(item, data)
     os.replace(tmp_dest, dest)
     return dest
@@ -480,8 +648,7 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
     """Read CSV, JSON, or XLSX into a list of dicts with automatic encoding/delimiter detection."""
     low = path.lower()
     if low.endswith(".json"):
-        with open(path, "r", encoding="utf-8-sig") as f:
-            data = json.load(f)
+        data = read_json(path)
         return data if isinstance(data, list) else [data]
     if low.endswith(".xlsx") or low.endswith(".xls"):
         tmp_dir = None
@@ -496,9 +663,16 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
                 rows = next(iter(sheets.values()), []) if sheets else []
             else:
                 wb = openpyxl.load_workbook(target, read_only=True, data_only=True)
-                ws = wb[sheet] if sheet else wb[wb.sheetnames[0]]
-                rows = list(ws.iter_rows(values_only=True))
-                wb.close()
+                try:
+                    if sheet is not None:
+                        if sheet not in wb.sheetnames:
+                            raise KeyError(f"Sheet not found: {sheet}. Available: {wb.sheetnames}")
+                        ws = wb[sheet]
+                    else:
+                        ws = wb[wb.sheetnames[0]]
+                    rows = list(ws.iter_rows(values_only=True))
+                finally:
+                    wb.close()
         finally:
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -516,7 +690,7 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
                 raw_all = f.read()
             sample = raw_all[:4096]
             delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
-            reader = csv.DictReader(raw_all.splitlines(), delimiter=delim)
+            reader = csv.DictReader(io.StringIO(raw_all, newline=""), delimiter=delim)
             return [dict(r) for r in reader]
         except UnicodeDecodeError:
             continue
@@ -527,8 +701,9 @@ def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
     """Recalculate XLSX formulas via LibreOffice in an isolated temp dir; replace atomically."""
     prof_dir = tempfile.mkdtemp(prefix="lo_prof_")
     out_tmp = tempfile.mkdtemp(prefix="lo_out_")
+    stderr_snip = ""
     try:
-        subprocess.run(
+        res = subprocess.run(
             [
                 "libreoffice",
                 "--headless",
@@ -542,42 +717,58 @@ def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
             check=False,
             timeout=timeout,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
+        stderr_snip = (res.stderr or "").strip()[:300]
         converted = os.path.join(out_tmp, os.path.splitext(os.path.basename(path))[0] + ".xlsx")
         if os.path.isfile(converted) and os.path.getsize(converted) > 0:
             stage = path + ".recalc.tmp"
             shutil.copy2(converted, stage)
             os.replace(stage, path)
         else:
-            return [f"recalc_xlsx: LibreOffice did not output recalculated file for {path}"]
+            detail = f" ({stderr_snip})" if stderr_snip else ""
+            return [f"recalc_xlsx: LibreOffice did not output recalculated file for {path}{detail}"]
     except (subprocess.TimeoutExpired, FileNotFoundError) as e:
         return [f"recalc_xlsx: {e}"]
     finally:
         shutil.rmtree(prof_dir, ignore_errors=True)
         shutil.rmtree(out_tmp, ignore_errors=True)
+    return _scan_xlsx_formula_errors(path)
+
+
+def _scan_xlsx_formula_errors(path: str) -> list[str]:
     errs: list[str] = []
-    err_tokens = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!")
     try:
         import openpyxl
     except ModuleNotFoundError:
-        for sname, rows in list(_read_xlsx_stdlib(path).items())[:8]:
-            for ridx, row in enumerate(rows[:1000], 1):
-                for cidx, cv in enumerate(row, 1):
-                    if isinstance(cv, str) and any(t in cv for t in err_tokens):
-                        errs.append(f"{sname}!R{ridx}C{cidx}: {cv}")
+        for sname, sdata in read_xlsx_sheets(path).items():
+            cells = sdata["cells"]
+            formulas = sdata["formulas"]
+            for ref, ftxt in formulas.items():
+                if cells.get(ref) is None:
+                    errs.append(f"{sname}!{ref}: uncached formula {ftxt[:40]}")
+            for ref, cv in cells.items():
+                if isinstance(cv, str) and any(t in cv for t in _XLSX_ERR_TOKENS):
+                    errs.append(f"{sname}!{ref}: {cv}")
         return errs[:20]
     wb_f = openpyxl.load_workbook(path, read_only=True, data_only=False)
     wb_v = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    for name in wb_f.sheetnames[:8]:
-        for ridx, (rf, rv) in enumerate(zip(wb_f[name].iter_rows(max_row=1000, values_only=True), wb_v[name].iter_rows(max_row=1000, values_only=True)), 1):
-            for cidx, (cf, cv) in enumerate(zip(rf, rv), 1):
-                if isinstance(cf, str) and cf.startswith("=") and cv is None:
-                    errs.append(f"{name}!R{ridx}C{cidx}: uncached formula {cf[:40]}")
-                elif isinstance(cv, str) and any(t in cv for t in err_tokens):
-                    errs.append(f"{name}!R{ridx}C{cidx}: {cv}")
-    wb_f.close()
-    wb_v.close()
+    try:
+        for name in wb_f.sheetnames:
+            rows_f = wb_f[name].iter_rows(max_row=1000, values_only=True)
+            rows_v = wb_v[name].iter_rows(max_row=1000, values_only=True)
+            for ridx, (rf, rv) in enumerate(itertools.zip_longest(rows_f, rows_v, fillvalue=()), 1):
+                for cidx, (cf, cv) in enumerate(itertools.zip_longest(rf or (), rv or (), fillvalue=None), 1):
+                    if isinstance(cf, str) and cf.startswith("=") and cv is None:
+                        errs.append(f"{name}!R{ridx}C{cidx}: uncached formula {cf[:40]}")
+                    elif isinstance(cv, str) and any(t in cv for t in _XLSX_ERR_TOKENS):
+                        errs.append(f"{name}!R{ridx}C{cidx}: {cv}")
+    finally:
+        wb_f.close()
+        wb_v.close()
     return errs[:20]
 
 
@@ -590,13 +781,33 @@ def _col_letter(idx: int) -> str:
     return out
 
 
+def _sanitize_sheet_names(raw_names: list[Any]) -> list[str]:
+    used: set[str] = set()
+    out: list[str] = []
+    for idx, raw in enumerate(raw_names, 1):
+        base = re.sub(r"[:\\/?*\[\]]", "_", str(raw)).strip() or f"Sheet{idx}"
+        base = base[:31]
+        name = base
+        if name.lower() in used:
+            n = 2
+            while True:
+                sfx = f"_{n}"
+                cand = f"{base[:31 - len(sfx)]}{sfx}"
+                if cand.lower() not in used:
+                    name = cand
+                    break
+                n += 1
+        used.add(name.lower())
+        out.append(name)
+    return out
+
+
 def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
     """Minimal pure-stdlib XLSX writer used when openpyxl is not installed."""
-    import zipfile as _zf
     from xml.sax.saxutils import escape as _esc
 
     items = list(sheets.items()) or [("Sheet1", [])]
-    sheet_names = [str(k)[:31] or f"Sheet{i}" for i, (k, _) in enumerate(items, 1)]
+    sheet_names = _sanitize_sheet_names([k for k, _ in items])
     ct_overrides = "".join(
         f'<Override PartName="/xl/worksheets/sheet{i}.xml" '
         'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
@@ -618,10 +829,11 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
         'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
         'Target="xl/workbook.xml"/></Relationships>'
     )
-    wb_sheets = "".join(
-        f'<sheet name="{_esc(name, {'"': "&quot;"})}" sheetId="{i}" r:id="rId{i}"/>'
-        for i, name in enumerate(sheet_names, 1)
-    )
+    wb_sheet_parts: list[str] = []
+    for i, name in enumerate(sheet_names, 1):
+        esc_name = _esc(name, {'"': "&quot;"})
+        wb_sheet_parts.append(f'<sheet name="{esc_name}" sheetId="{i}" r:id="rId{i}"/>')
+    wb_sheets = "".join(wb_sheet_parts)
     workbook = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
@@ -639,7 +851,7 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
         f"{wb_rels_items}</Relationships>"
     )
-    with _zf.ZipFile(path, "w", _zf.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", content_types)
         zf.writestr("_rels/.rels", rels)
         zf.writestr("xl/workbook.xml", workbook)
@@ -655,6 +867,8 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
                     if isinstance(val, bool):
                         cells.append(f'<c r="{ref}" t="b"><v>{1 if val else 0}</v></c>')
                     elif isinstance(val, (int, float)):
+                        if isinstance(val, float) and not math.isfinite(val):
+                            continue
                         cells.append(f'<c r="{ref}"><v>{val}</v></c>')
                     else:
                         s = str(val)
@@ -671,31 +885,41 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
             zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml)
 
 
-def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = False) -> str:
-    """Write dict of {sheet_name: rows} to XLSX; falls back to stdlib if openpyxl is missing."""
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = True) -> str:
+    """Write dict of {sheet_name: rows} to XLSX; falls back to stdlib if openpyxl is missing.
+
+    When recalc=True (default), runs recalc_xlsx and stores errors in LAST_RECALC_ERRORS.
+    """
+    global LAST_RECALC_ERRORS
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
     try:
         import openpyxl
     except ModuleNotFoundError:
         _write_xlsx_stdlib(path, sheets)
     else:
+        items = list(sheets.items()) or [("Sheet1", [])]
+        sheet_names = _sanitize_sheet_names([k for k, _ in items])
         wb = openpyxl.Workbook()
         first = True
-        for name, rows in sheets.items():
-            ws = wb.active if first else wb.create_sheet(title=name[:31])
-            ws.title = name[:31]
+        for name, (_, rows) in zip(sheet_names, items):
+            ws = wb.active if first else wb.create_sheet(title=name)
+            ws.title = name
             first = False
             for row in rows:
-                ws.append(list(row))
+                clean_row = [None if isinstance(v, float) and not math.isfinite(v) else v for v in row]
+                ws.append(clean_row)
         wb.save(path)
     if recalc:
-        recalc_xlsx(path)
+        errs = recalc_xlsx(path)
+        LAST_RECALC_ERRORS = list(errs)
+        if errs:
+            print(f"[vnpt_kit WARN] recalc_xlsx errors: {errs}", file=sys.stderr)
     return path
 
 
 def parse_vn_date(val: Any) -> _dt.date | None:
-    """Parse common Vietnamese/ISO dates or Excel serial numbers."""
-    if val is None:
+    """Parse common Vietnamese/ISO dates ('dd/mm/yyyy', 'ngày D tháng M năm YYYY') or Excel serial numbers."""
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, _dt.datetime):
         return val.date()
@@ -703,13 +927,14 @@ def parse_vn_date(val: Any) -> _dt.date | None:
         return val
     if isinstance(val, (int, float)) and 20000 < val < 80000:
         return (_dt.datetime(1899, 12, 30) + _dt.timedelta(days=int(val))).date()
-    s = str(val).strip()
+    s = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(val))).strip()
     for pat, order in (
-        (r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})", ("y", "m", "d")),
-        (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", ("d", "m", "y")),
+        (r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$", ("y", "m", "d")),
+        (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$", ("d", "m", "y")),
         (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$", ("d", "m", "y2")),
+        (r"^ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})$", ("d", "m", "y")),
     ):
-        m = re.match(pat, s)
+        m = re.match(pat, s, flags=re.I)
         if m:
             nums = [int(x) for x in m.groups()]
             d = dict(zip(order, nums))
@@ -722,34 +947,73 @@ def parse_vn_date(val: Any) -> _dt.date | None:
 
 
 def parse_vn_number(val: Any) -> float | None:
-    """Parse Vietnamese formatted numbers (e.g. '1.234.567,5', '500k', '1,2tr')."""
-    if val is None:
+    """Parse Vietnamese formatted numbers (e.g. '1.234.567,5 vnđ', '(1.250)', '0.125', '1,2 triệu')."""
+    if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         return float(val)
-    s = str(val).strip().lower().replace("vnd", "").replace("đ", "").replace(" ", "")
+    s = unicodedata.normalize("NFC", str(val)).replace("\xa0", " ").replace("\u202f", " ").replace("\u200b", "")
+    s = s.strip().lower()
+    if not s:
+        return None
+    neg = False
+    if s.startswith("(") and s.endswith(")"):
+        neg = True
+        s = s[1:-1].strip()
+    s = re.sub(r"(?<![^\W\d_])(?:vnđ|vnd|đồng|đ)(?![^\W\d_])", " ", s)
+    s = re.sub(r"\s*%\s*$", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return None
     mult = 1.0
-    if s.endswith("tr"):
-        mult, s = 1_000_000.0, s[:-2]
-    elif s.endswith("k"):
-        mult, s = 1_000.0, s[:-1]
+    for unit, factor in (
+        ("tỷ", 1_000_000_000.0),
+        ("triệu", 1_000_000.0),
+        ("nghìn", 1_000.0),
+        ("ngàn", 1_000.0),
+        ("tr", 1_000_000.0),
+        ("k", 1_000.0),
+    ):
+        if s.endswith(unit):
+            cand = s[:-len(unit)].strip()
+            if cand and cand[-1].isdigit():
+                mult = factor
+                s = cand
+                break
+    s = s.replace(" ", "")
+    if not s:
+        return None
+    if s.startswith("-"):
+        neg = not neg
+        s = s[1:]
+    elif s.startswith("+"):
+        s = s[1:]
+    if not s:
+        return None
     if "," in s and "." in s:
         if s.rfind(",") > s.rfind("."):
             s = s.replace(".", "").replace(",", ".")
         else:
             s = s.replace(",", "")
-    elif s.count(".") >= 2 or (s.count(".") == 1 and len(s.split(".")[1]) == 3):
+    elif s.count(".") >= 2:
         s = s.replace(".", "")
-    elif s.count(",") >= 2 or (s.count(",") == 1 and len(s.split(",")[1]) == 3):
+    elif s.count(".") == 1:
+        int_part, frac_part = s.split(".")
+        if len(frac_part) == 3 and int_part not in ("", "0"):
+            s = int_part + frac_part
+    elif s.count(",") >= 2:
         s = s.replace(",", "")
-    elif "," in s:
-        s = s.replace(",", ".")
+    elif s.count(",") == 1:
+        int_part, frac_part = s.split(",")
+        if len(frac_part) == 3 and int_part not in ("", "0"):
+            s = int_part + frac_part
+        else:
+            s = int_part + "." + frac_part
     try:
-        return float(s) * mult
+        num = float(s) * mult
     except ValueError:
         return None
+    return -num if neg else num
 
 
 def normalize_nfc(text: str) -> str:
@@ -759,89 +1023,279 @@ def normalize_nfc(text: str) -> str:
 
 class _FormExtractor(HTMLParser):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.forms: list[dict[str, Any]] = []
         self._cur: dict[str, Any] | None = None
+        self._cur_select: dict[str, Any] | None = None
+        self._cur_option: dict[str, Any] | None = None
+        self._cur_textarea: dict[str, Any] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        ad = {k.lower(): (v or "") for k, v in attrs}
+        ad_keys = {k.lower() for k, _ in attrs}
+        ad = {k.lower(): ("" if v is None else v) for k, v in attrs}
         if tag == "form":
-            self._cur = {"action": ad.get("action", ""), "method": ad.get("method", "GET").upper(), "fields": []}
-        elif self._cur is not None and tag in ("input", "select", "textarea"):
-            self._cur["fields"].append({
-                "tag": tag,
+            self._cur = {
+                "action": ad.get("action", ""),
+                "method": (ad.get("method") or "GET").upper(),
+                "enctype": ad.get("enctype", ""),
+                "fields": [],
+            }
+        elif self._cur is None:
+            return
+        elif tag == "input":
+            itype = ad.get("type", "").lower()
+            field: dict[str, Any] = {
+                "tag": "input",
                 "name": ad.get("name", ""),
-                "type": ad.get("type", ""),
+                "type": itype,
+                "value": ad.get("value", ""),
+            }
+            if itype in ("checkbox", "radio"):
+                field["checked"] = "checked" in ad_keys
+            self._cur["fields"].append(field)
+        elif tag == "select":
+            self._cur_select = {
+                "tag": "select",
+                "name": ad.get("name", ""),
+                "type": "select",
+                "value": "",
+                "multiple": "multiple" in ad_keys,
+                "options": [],
+            }
+        elif tag == "option" and self._cur_select is not None:
+            self._cur_option = {
+                "has_value": "value" in ad_keys,
+                "value": ad.get("value", ""),
+                "selected": "selected" in ad_keys,
+                "text": [],
+            }
+        elif tag == "textarea":
+            self._cur_textarea = {
+                "tag": "textarea",
+                "name": ad.get("name", ""),
+                "type": "textarea",
+                "value": [],
+            }
+        elif tag == "button" and ad.get("name"):
+            self._cur["fields"].append({
+                "tag": "button",
+                "name": ad.get("name", ""),
+                "type": (ad.get("type") or "submit").lower(),
                 "value": ad.get("value", ""),
             })
 
+    def handle_data(self, data: str) -> None:
+        if self._cur_option is not None:
+            self._cur_option["text"].append(data)
+        elif self._cur_textarea is not None:
+            self._cur_textarea["value"].append(data)
+
+    def _finish_option(self) -> None:
+        if self._cur_option is None or self._cur_select is None:
+            return
+        text = re.sub(r"\s+", " ", "".join(self._cur_option["text"])).strip()
+        val = self._cur_option["value"] if self._cur_option["has_value"] else text
+        opt: dict[str, Any] = {"value": val, "text": text, "selected": self._cur_option["selected"]}
+        self._cur_select["options"].append(opt)
+        self._cur_option = None
+
     def handle_endtag(self, tag: str) -> None:
-        if tag == "form" and self._cur is not None:
+        if tag == "option" and self._cur_option is not None:
+            self._finish_option()
+        elif tag == "select" and self._cur_select is not None and self._cur is not None:
+            self._finish_option()
+            opts = self._cur_select["options"]
+            sel_vals = [o["value"] for o in opts if o["selected"]]
+            if self._cur_select.pop("multiple", False):
+                self._cur_select["value"] = sel_vals
+            elif sel_vals:
+                self._cur_select["value"] = sel_vals[-1]
+            else:
+                self._cur_select["value"] = ""
+            self._cur["fields"].append(self._cur_select)
+            self._cur_select = None
+        elif tag == "textarea" and self._cur_textarea is not None and self._cur is not None:
+            self._cur_textarea["value"] = "".join(self._cur_textarea["value"]).strip()
+            self._cur["fields"].append(self._cur_textarea)
+            self._cur_textarea = None
+        elif tag == "form" and self._cur is not None:
             self.forms.append(self._cur)
             self._cur = None
+            self._cur_select = None
+            self._cur_option = None
+            self._cur_textarea = None
 
 
 def http_forms(html_text: str) -> list[dict[str, Any]]:
-    """Extract all HTML forms (action, method, fields including hidden CSRF tokens)."""
+    """Extract all HTML forms (action, method, enctype, fields including select/textarea/checked/button)."""
     p = _FormExtractor()
-    p.feed(_html.unescape(html_text or ""))
+    p.feed(html_text or "")
+    p.close()
     return p.forms
+
+
+def _parse_span_attr(val: str | None) -> int:
+    try:
+        n = int((val or "1").strip())
+    except ValueError:
+        return 1
+    return max(1, min(n, 200))
+
+
+def _expand_table_grid(raw_rows: list[list[tuple[str, int, int]]]) -> list[list[str]]:
+    grid: dict[tuple[int, int], str] = {}
+    max_r = 0
+    max_c = 0
+    for r_idx, row in enumerate(raw_rows):
+        c_idx = 0
+        for text, cs, rs in row:
+            while (r_idx, c_idx) in grid:
+                c_idx += 1
+            for dr in range(rs):
+                for dc in range(cs):
+                    rr, cc = r_idx + dr, c_idx + dc
+                    if (rr, cc) not in grid:
+                        grid[(rr, cc)] = text
+                    if rr + 1 > max_r:
+                        max_r = rr + 1
+                    if cc + 1 > max_c:
+                        max_c = cc + 1
+            c_idx += cs
+    out_rows: list[list[str]] = []
+    for r_idx in range(max_r):
+        r_vals = [grid.get((r_idx, c_idx), "") for c_idx in range(max_c)]
+        if any(r_vals):
+            out_rows.append(r_vals)
+    return out_rows
 
 
 class _TableExtractor(HTMLParser):
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.tables: list[list[list[str]]] = []
-        self._cur_table: list[list[str]] | None = None
-        self._cur_row: list[str] | None = None
-        self._cur_cell: list[str] | None = None
+        self._stack: list[dict[str, Any]] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag == "table":
-            self._cur_table = []
-        elif tag == "tr" and self._cur_table is not None:
-            self._cur_row = []
-        elif tag in ("td", "th") and self._cur_row is not None:
-            self._cur_cell = []
+            slot = len(self.tables)
+            self.tables.append([])
+            self._stack.append({"slot": slot, "rows": [], "cur_row": None, "cur_cell": None})
+        elif not self._stack:
+            return
+        elif tag == "tr":
+            frame = self._stack[-1]
+            if frame["cur_row"] is not None and frame["cur_row"]:
+                frame["rows"].append(frame["cur_row"])
+            frame["cur_row"] = []
+            frame["cur_cell"] = None
+        elif tag in ("td", "th"):
+            frame = self._stack[-1]
+            if frame["cur_row"] is None:
+                frame["cur_row"] = []
+            ad = {k.lower(): v for k, v in attrs}
+            frame["cur_cell"] = {
+                "parts": [],
+                "colspan": _parse_span_attr(ad.get("colspan")),
+                "rowspan": _parse_span_attr(ad.get("rowspan")),
+            }
 
     def handle_data(self, data: str) -> None:
-        if self._cur_cell is not None:
-            self._cur_cell.append(data)
+        if self._stack and self._stack[-1]["cur_cell"] is not None:
+            self._stack[-1]["cur_cell"]["parts"].append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in ("td", "th") and self._cur_cell is not None and self._cur_row is not None:
-            self._cur_row.append(re.sub(r"\s+", " ", "".join(self._cur_cell)).strip())
-            self._cur_cell = None
-        elif tag == "tr" and self._cur_row is not None and self._cur_table is not None:
-            if any(self._cur_row):
-                self._cur_table.append(self._cur_row)
-            self._cur_row = None
-        elif tag == "table" and self._cur_table is not None:
-            if self._cur_table:
-                self.tables.append(self._cur_table)
-            self._cur_table = None
+        if not self._stack:
+            return
+        frame = self._stack[-1]
+        if tag in ("td", "th") and frame["cur_cell"] is not None:
+            cell = frame["cur_cell"]
+            txt = re.sub(r"\s+", " ", "".join(cell["parts"])).strip()
+            if frame["cur_row"] is None:
+                frame["cur_row"] = []
+            frame["cur_row"].append((txt, cell["colspan"], cell["rowspan"]))
+            frame["cur_cell"] = None
+        elif tag == "tr" and frame["cur_row"] is not None:
+            if frame["cur_row"]:
+                frame["rows"].append(frame["cur_row"])
+            frame["cur_row"] = None
+            frame["cur_cell"] = None
+        elif tag == "table":
+            if frame["cur_cell"] is not None:
+                cell = frame["cur_cell"]
+                txt = re.sub(r"\s+", " ", "".join(cell["parts"])).strip()
+                if frame["cur_row"] is None:
+                    frame["cur_row"] = []
+                frame["cur_row"].append((txt, cell["colspan"], cell["rowspan"]))
+            if frame["cur_row"]:
+                frame["rows"].append(frame["cur_row"])
+            self._stack.pop()
+            if frame["rows"]:
+                self.tables[frame["slot"]] = _expand_table_grid(frame["rows"])
 
 
 def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
-    """Extract HTML tables as lists of dicts (first row as header)."""
+    """Extract HTML tables as lists of dicts (nested tables, colspan/rowspan, deduplicated headers)."""
     p = _TableExtractor()
-    p.feed(_html.unescape(html_text or ""))
+    p.feed(html_text or "")
+    p.close()
     out: list[list[dict[str, str]]] = []
     for tbl in p.tables:
         if len(tbl) < 2:
             continue
-        hdr = [h or f"col_{i}" for i, h in enumerate(tbl[0])]
+        used_hdr: set[str] = set()
+        hdr: list[str] = []
+        for i, raw_h in enumerate(tbl[0]):
+            base = raw_h or f"col_{i}"
+            name = base
+            if name in used_hdr:
+                n = 2
+                while f"{base}_{n}" in used_hdr:
+                    n += 1
+                name = f"{base}_{n}"
+            used_hdr.add(name)
+            hdr.append(name)
         out.append([{hdr[i]: (r[i] if i < len(r) else "") for i in range(len(hdr))} for r in tbl[1:]])
     return out
 
 
+def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | None, resp_text: str) -> None:
+    m = method.upper()
+    if m not in ("POST", "PUT", "PATCH", "DELETE"):
+        return
+    ok = 200 <= status < 400
+    rec = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "method": m,
+        "url": url,
+        "status": int(status),
+        "ok": ok,
+        "payload_hash": hashlib.sha256(body_bytes or b"").hexdigest()[:16],
+        "err_preview": "" if ok else re.sub(r"\s+", " ", (resp_text or "")).strip()[:200],
+    }
+    try:
+        log_dir = os.path.dirname(MUTATION_LOG_PATH)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+        with open(MUTATION_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 class HttpSession:
-    """Stateful HTTP client keeping CookieJar across login/CSRF/POST steps."""
+    """Stateful HTTP client keeping CookieJar across login/CSRF/POST/PUT/PATCH/DELETE steps."""
 
     def __init__(self, cookie: str | None = None) -> None:
         self.cj = http.cookiejar.CookieJar()
-        self.default_cookie = cookie
+        self.default_cookie = self._clean_cookie(cookie)
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+
+    @staticmethod
+    def _clean_cookie(cookie: str | None) -> str | None:
+        if not cookie:
+            return None
+        ck = re.sub(r"^cookie\s*:\s*", "", cookie.strip(), flags=re.I).strip()
+        return ck or None
 
     @classmethod
     def from_session_file(cls, path: str = "/app/.session") -> "HttpSession":
@@ -852,42 +1306,187 @@ class HttpSession:
                 ck = f.read().strip()
         return cls(cookie=ck or None)
 
-    def _base_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+    @staticmethod
+    def _build_url(url: str, params: dict[str, Any] | None = None) -> str:
+        if not params:
+            return url
+        parsed = urllib.parse.urlsplit(url)
+        qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        for k, v in params.items():
+            if v is not None:
+                qs[str(k)] = str(v)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs), parsed.fragment))
+
+    def _merge_cookie_header(self, url: str, base_cookie: str | None) -> str | None:
+        merged: dict[str, str] = {}
+        if base_cookie:
+            for part in base_cookie.split(";"):
+                p = part.strip()
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    merged[k.strip()] = v.strip()
+        if url and len(self.cj) > 0:
+            dummy = urllib.request.Request(url)
+            self.cj.add_cookie_header(dummy)
+            cj_hdr = dummy.get_header("Cookie")
+            if cj_hdr:
+                for part in cj_hdr.split(";"):
+                    p = part.strip()
+                    if "=" in p:
+                        k, v = p.split("=", 1)
+                        merged[k.strip()] = v.strip()
+        if not merged:
+            return None
+        return "; ".join(f"{k}={v}" for k, v in merged.items())
+
+    def _build_headers(
+        self,
+        url: str,
+        extra: dict[str, str] | None = None,
+        referer: str | None = None,
+        cookie: str | None = None,
+        content_type: str | None = None,
+    ) -> dict[str, str]:
         hdr: dict[str, str] = {}
-        if self.default_cookie:
-            hdr["Cookie"] = self.default_cookie
+        lower_map: dict[str, str] = {}
+
+        def _set(k: str, v: str) -> None:
+            lk = k.lower()
+            if lk in lower_map:
+                hdr.pop(lower_map[lk], None)
+            lower_map[lk] = k
+            hdr[k] = v
+
+        if content_type:
+            _set("Content-Type", content_type)
+        if referer:
+            _set("Referer", referer)
         if extra:
-            hdr.update(extra)
+            for k, v in extra.items():
+                _set(k, v)
+        explicit_ck = hdr.pop(lower_map.pop("cookie"), None) if "cookie" in lower_map else None
+        base_ck = self._clean_cookie(cookie) or self._clean_cookie(explicit_ck) or self.default_cookie
+        merged_ck = self._merge_cookie_header(url, base_ck)
+        if merged_ck:
+            _set("Cookie", merged_ck)
         return hdr
 
-    def get(self, url: str, timeout: int = 20) -> tuple[int, str]:
-        req = urllib.request.Request(url, headers=self._base_headers(), method="GET")
+    @staticmethod
+    def _decode_body(txt: str, parse_json: bool) -> Any:
+        if not parse_json:
+            return txt
+        try:
+            return json.loads(txt)
+        except ValueError:
+            return txt
+
+    def _send(
+        self,
+        method: str,
+        url: str,
+        body: bytes | None = None,
+        content_type: str | None = None,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+        parse_json: bool = False,
+    ) -> tuple[int, Any]:
+        m = method.upper()
+        full_url = self._build_url(url, params)
+        hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
+        req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
-                return resp.status, resp.read().decode("utf-8", "replace")
+                txt = "" if m == "HEAD" else resp.read().decode("utf-8", "replace")
+                _record_mutation(m, full_url, resp.status, body, txt)
+                return resp.status, self._decode_body(txt, parse_json)
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", "replace")
+            txt = "" if m == "HEAD" else e.read().decode("utf-8", "replace")
+            _record_mutation(m, full_url, e.code, body, txt)
+            return e.code, self._decode_body(txt, parse_json)
+        except Exception as e:
+            _record_mutation(m, full_url, 0, body, repr(e))
+            raise
+
+    def get(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, str]:
+        return self._send("GET", url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout)
+
+    def head(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, str]:
+        return self._send("HEAD", url, params=params, headers=headers, cookie=cookie, timeout=timeout)
+
+    def get_json(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self._send("GET", url, params=params, headers=headers, cookie=cookie, timeout=timeout, parse_json=True)
 
     def post_form(
         self,
         url: str,
         data: dict[str, Any],
         referer: str | None = None,
+        headers: dict[str, str] | None = None,
+        params: dict[str, Any] | None = None,
         timeout: int = 20,
         cookie: str | None = None,
     ) -> tuple[int, str]:
-        body = urllib.parse.urlencode(data).encode("utf-8")
-        extra = {"Content-Type": "application/x-www-form-urlencoded"}
-        if referer:
-            extra["Referer"] = referer
-        if cookie:
-            extra["Cookie"] = cookie
-        req = urllib.request.Request(url, data=body, headers=self._base_headers(extra), method="POST")
-        try:
-            with self.opener.open(req, timeout=timeout) as resp:
-                return resp.status, resp.read().decode("utf-8", "replace")
-        except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8", "replace")
+        body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
+        return self._send(
+            "POST",
+            url,
+            body=body,
+            content_type="application/x-www-form-urlencoded",
+            params=params,
+            headers=headers,
+            referer=referer,
+            cookie=cookie,
+            timeout=timeout,
+        )
+
+    def post_json(
+        self,
+        url: str,
+        payload: Any,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        return self._send(
+            "POST",
+            url,
+            body=body,
+            content_type="application/json",
+            params=params,
+            headers=headers,
+            referer=referer,
+            cookie=cookie,
+            timeout=timeout,
+            parse_json=True,
+        )
 
     def post(
         self,
@@ -896,39 +1495,142 @@ class HttpSession:
         json: Any = None,
         headers: dict[str, str] | None = None,
         referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
         timeout: int = 20,
     ) -> tuple[int, Any]:
         """Dispatch POST like requests.Session.post (json -> post_json, data -> post_form)."""
         if json is not None:
-            return self.post_json(url, json, headers=headers, timeout=timeout)
-        return self.post_form(url, data or {}, referer=referer, timeout=timeout)
+            return self.post_json(url, json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self.post_form(url, data or {}, referer=referer, headers=headers, params=params, timeout=timeout, cookie=cookie)
 
-    def get_json(self, url: str, timeout: int = 20) -> tuple[int, Any]:
-        status, body = self.get(url, timeout=timeout)
-        try:
-            return status, json.loads(body)
-        except ValueError:
-            return status, body
+    def _mutate_dispatch(
+        self,
+        method: str,
+        url: str,
+        data: dict[str, Any] | None = None,
+        json_payload: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        if json_payload is not None:
+            body = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
+            return self._send(
+                method,
+                url,
+                body=body,
+                content_type="application/json",
+                params=params,
+                headers=headers,
+                referer=referer,
+                cookie=cookie,
+                timeout=timeout,
+                parse_json=True,
+            )
+        if data is not None:
+            body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
+            return self._send(
+                method,
+                url,
+                body=body,
+                content_type="application/x-www-form-urlencoded",
+                params=params,
+                headers=headers,
+                referer=referer,
+                cookie=cookie,
+                timeout=timeout,
+            )
+        return self._send(method, url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout)
 
-    def post_json(self, url: str, payload: Any, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        extra = {"Content-Type": "application/json"}
-        if headers:
-            extra.update(headers)
-        req = urllib.request.Request(url, data=body, headers=self._base_headers(extra), method="POST")
-        try:
-            with self.opener.open(req, timeout=timeout) as resp:
-                txt = resp.read().decode("utf-8", "replace")
-                try:
-                    return resp.status, json.loads(txt)
-                except ValueError:
-                    return resp.status, txt
-        except urllib.error.HTTPError as e:
-            txt = e.read().decode("utf-8", "replace")
-            try:
-                return e.code, json.loads(txt)
-            except ValueError:
-                return e.code, txt
+    def put(
+        self,
+        url: str,
+        data: dict[str, Any] | None = None,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self._mutate_dispatch("PUT", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+
+    def put_json(
+        self,
+        url: str,
+        payload: Any,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self.put(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+
+    def patch(
+        self,
+        url: str,
+        data: dict[str, Any] | None = None,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self._mutate_dispatch("PATCH", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+
+    def patch_json(
+        self,
+        url: str,
+        payload: Any,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self.patch(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+
+    def delete(
+        self,
+        url: str,
+        data: dict[str, Any] | None = None,
+        json: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        return self._mutate_dispatch("DELETE", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+
+    def delete_json(
+        self,
+        url: str,
+        payload: Any = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        params: dict[str, Any] | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, Any]:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+        return self._send(
+            "DELETE",
+            url,
+            body=body,
+            content_type="application/json" if body is not None else None,
+            params=params,
+            headers=headers,
+            referer=referer,
+            cookie=cookie,
+            timeout=timeout,
+            parse_json=True,
+        )
 
     def get_all_pages(
         self,
@@ -936,31 +1638,58 @@ class HttpSession:
         items_key: str = "items",
         limit: int = 100,
         max_pages: int = 100,
+        params: dict[str, Any] | None = None,
         timeout: int = 20,
     ) -> tuple[int, list[Any]]:
-        """Auto-fetch all pages (supports nextOffset, offset/total, page/total, next)."""
-        def _with_params(base: str, updates: dict[str, Any]) -> str:
-            parsed = urllib.parse.urlsplit(base)
-            qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+        """Auto-fetch all pages (supports raw arrays, nextOffset, next_cursor, hasMore, offset/page/total, next)."""
+        base_url = self._build_url(url, params)
+        parsed = urllib.parse.urlsplit(base_url)
+        init_qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+
+        def _with_params(updates: dict[str, Any]) -> str:
+            qs = dict(init_qs)
             for k, v in updates.items():
                 qs[str(k)] = str(v)
             return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs), parsed.fragment))
 
+        eff_limit = int(init_qs["limit"]) if init_qs.get("limit", "").isdigit() else int(limit)
+        offset = int(init_qs["offset"]) if init_qs.get("offset", "").isdigit() else 0
+        page = int(init_qs["page"]) if init_qs.get("page", "").isdigit() else 1
+
+        next_url: str | None = base_url if "limit" in init_qs else _with_params({"limit": eff_limit})
         all_items: list[Any] = []
-        offset = 0
-        page = 1
-        next_url: str | None = _with_params(url, {"limit": limit, "offset": 0})
+        seen_urls: set[str] = set()
+        prev_batch: list[Any] | None = None
         last_status = 0
-        for _ in range(max_pages):
-            if not next_url:
+
+        for page_num in range(1, max_pages + 1):
+            if not next_url or next_url in seen_urls:
                 break
+            seen_urls.add(next_url)
             st, data = self.get_json(next_url, timeout=timeout)
             last_status = st
-            if st >= 400 or isinstance(data, str):
+            if st >= 400 or isinstance(data, str) or data is None:
+                if page_num > 1:
+                    print(
+                        f"[vnpt_kit WARN] get_all_pages stopped at page {page_num} ({next_url}): "
+                        f"status={st} err={str(data)[:200]}",
+                        file=sys.stderr,
+                    )
                 return st, all_items
             if isinstance(data, list):
+                if not data or (prev_batch is not None and data == prev_batch):
+                    break
                 all_items.extend(data)
-                break
+                prev_batch = data
+                if len(data) < eff_limit:
+                    break
+                if "page" in init_qs:
+                    page += 1
+                    next_url = _with_params({"limit": eff_limit, "page": page})
+                else:
+                    offset += len(data)
+                    next_url = _with_params({"limit": eff_limit, "offset": offset})
+                continue
             if not isinstance(data, dict):
                 break
             batch = data.get(items_key)
@@ -973,21 +1702,26 @@ class HttpSession:
                 break
             all_items.extend(batch)
             total = data.get("total")
+            has_more = data.get("hasMore") is True or data.get("has_more") is True
+            next_cursor = data.get("next_cursor") if data.get("next_cursor") not in (None, "") else data.get("nextCursor")
             if data.get("nextOffset") is not None:
                 no = int(data["nextOffset"])
                 if no <= offset:
                     break
                 offset = no
-                next_url = _with_params(url, {"limit": limit, "offset": offset})
+                next_url = _with_params({"limit": eff_limit, "offset": offset})
+            elif next_cursor not in (None, ""):
+                cursor_key = "next_cursor" if "next_cursor" in init_qs else ("nextCursor" if "nextCursor" in init_qs else "cursor")
+                next_url = _with_params({"limit": eff_limit, cursor_key: str(next_cursor)})
             elif isinstance(data.get("next"), str) and data["next"].strip():
                 next_url = urllib.parse.urljoin(next_url, data["next"].strip())
-            elif total is not None and len(all_items) < int(total):
-                if "page" in data:
+            elif (total is not None and len(all_items) < int(total)) or has_more or (total is None and len(batch) >= eff_limit):
+                if "page" in data or "page" in init_qs:
                     page += 1
-                    next_url = _with_params(url, {"limit": limit, "page": page})
+                    next_url = _with_params({"limit": eff_limit, "page": page})
                 else:
                     offset += len(batch)
-                    next_url = _with_params(url, {"limit": limit, "offset": offset})
+                    next_url = _with_params({"limit": eff_limit, "offset": offset})
             else:
                 break
             if total is not None and len(all_items) >= int(total):
@@ -995,20 +1729,20 @@ class HttpSession:
         return last_status, all_items
 
 
-def http_get(url: str, cookie: str | None = None, timeout: int = 20) -> tuple[int, str]:
-    """Perform a simple HTTP GET returning (status_code, body_text)."""
-    hdr = {"Cookie": cookie} if cookie else {}
-    req = urllib.request.Request(url, headers=hdr, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read().decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode("utf-8", "replace")
+def http_get(
+    url: str,
+    cookie: str | None = None,
+    params: dict[str, Any] | None = None,
+    timeout: int = 20,
+) -> tuple[int, str]:
+    """Perform a simple HTTP GET returning (status_code, body_text), reusing /app/.session if present."""
+    sess = HttpSession(cookie=cookie) if cookie is not None else HttpSession.from_session_file("/app/.session")
+    return sess.get(url, params=params, timeout=timeout)
 
 
-def get_json(url: str, timeout: int = 20) -> tuple[int, Any]:
+def get_json(url: str, params: dict[str, Any] | None = None, timeout: int = 20) -> tuple[int, Any]:
     """Shortcut using /app/.session cookie file to GET JSON."""
-    return HttpSession.from_session_file("/app/.session").get_json(url, timeout=timeout)
+    return HttpSession.from_session_file("/app/.session").get_json(url, params=params, timeout=timeout)
 
 
 def post_json(url: str, payload: Any, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, Any]:
@@ -1036,8 +1770,12 @@ def read_file(path: str, sheet: str | None = None) -> Any:
         return read_xml(path)
     if ext == ".json":
         return read_json(path)
+    for enc in ("utf-8-sig", "utf-8", "cp1258", "cp1252"):
+        try:
+            with open(path, "r", encoding=enc, errors="strict") as f:
+                return f.read()
+        except UnicodeDecodeError:
+            continue
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.read()
 '''
-
-

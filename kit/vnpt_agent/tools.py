@@ -5,6 +5,53 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
+            "name": "exec_python",
+            "description": (
+                "Chạy script Python trực tiếp trong container qua upload_file (không lỗi escape bash/WinError 206, "
+                "tự kiểm tra cú pháp trên host trước khi chạy, tự thêm /tmp vào sys.path để import `vnpt_kit`). "
+                "Ưu tiên `exec_python` thay cho `python3 -c` hoặc nhiều lệnh `run_bash` nhỏ lẻ: "
+                "1 script khám phá/tổng hợp, 1 script tính toán + ghi `/app/output/` + tự kiểm chứng."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "Mã nguồn Python hoàn chỉnh cần thực thi."},
+                    "save_as": {"type": "string", "default": "/tmp/solve.py", "description": "Đường dẫn lưu script trong container."},
+                    "timeout_sec": {"type": "integer", "default": 45, "description": "Thời gian chờ tối đa (giây)."},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "extract_vision",
+            "description": (
+                "Trích xuất nguyên văn văn bản tiếng Việt, số liệu, ngày tháng và bảng Markdown "
+                "từ NHIỀU ảnh hoặc trang PDF scan SONG SONG trong 1 lượt (nhanh hơn nhiều so với gọi `view_image` từng tệp; "
+                "trả về văn bản bền vững không bị rơi khỏi ngữ cảnh khi nén lịch sử)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Danh sách đường dẫn ảnh (.png/.jpg/.jpeg/.webp/.gif) hoặc PDF trong container.",
+                    },
+                    "prompt": {"type": "string", "description": "Mô tả các trường, con số hoặc bảng cần trích xuất chính xác."},
+                    "page_start": {"type": "integer", "default": 1, "description": "Trang PDF bắt đầu."},
+                    "page_end": {"type": "integer", "default": 8, "description": "Trang PDF kết thúc."},
+                    "high_precision": {"type": "boolean", "default": False, "description": "True khi ảnh mờ/chữ nhỏ cần độ chính xác cao."},
+                },
+                "required": ["paths"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_bash",
             "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được cắt và lưu bản đầy đủ vào /tmp/cmd_out_*.txt.",
             "parameters": {
@@ -98,7 +145,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "view_image",
-            "description": "Xem trực tiếp ảnh PNG/JPG/JPEG/WEBP/GIF (không dùng cho PDF). Tự kiểm tra magic bytes và resize.",
+            "description": "Xem trực tiếp 1 ảnh PNG/JPG/JPEG/WEBP/GIF (không dùng cho PDF). Nếu có nhiều ảnh hoặc PDF scan, ưu tiên `extract_vision` để chạy song song.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -113,7 +160,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "gui_desktop",
-            "description": "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối).",
+            "description": "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720 có lưới tọa độ. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối). `scroll` chỉ nhận `x, y, dy` (dy != 0).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -134,7 +181,6 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "text": {"type": "string"},
                     "key": {"type": "string"},
                     "keys": {"type": "array", "items": {"type": "string"}},
-                    "dx": {"type": "integer", "default": 0},
                     "dy": {"type": "integer", "default": 0},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
@@ -146,7 +192,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "x11_gui",
-            "description": "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối).",
+            "description": "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp có lưới tọa độ. Truyền `action` đơn lẻ hoặc mảng `actions` để gom chuỗi click/type/key/scroll trong 1 lượt (chỉ chụp 1 ảnh cuối).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -190,89 +236,6 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
-            "name": "escalate_reasoning",
-            "description": "Chuyển bước tiếp theo sang mô hình suy luận sâu (v-pro, reasoning_effort=medium) khi lập kế hoạch nhiều ràng buộc hoặc đối chiếu chéo.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "reason": {"type": "string"},
-                },
-                "required": ["reason"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "start_job",
-            "description": (
-                "Chạy một lệnh tốn thời gian dưới nền (không chặn lượt làm việc hiện tại). "
-                "Tự kiểm tra CPU/RAM trống trước khi khởi chạy; khi xong hệ thống tự báo kết quả vào bước tiếp theo."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Lệnh bash cần chạy dưới nền."},
-                    "label": {"type": "string", "description": "Nhãn ngắn mô tả công việc (vd: 'ocr_hd', 'recalc_xlsx')."},
-                    "mem_mb_est": {"type": "integer", "description": "Ước lượng RAM cần dùng (MB), mặc định 256."},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_jobs",
-            "description": "Xem trạng thái và phần cuối output của các tác vụ nền đang chạy hoặc đã hoàn tất.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "job_id": {"type": "string", "description": "ID cụ thể (bỏ trống để xem tất cả)."},
-                    "tail_lines": {"type": "integer", "description": "Số dòng cuối muốn đọc, mặc định 80."},
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "kill_job",
-            "description": "Dừng một tác vụ nền bị treo hoặc không còn cần thiết.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "job_id": {"type": "string", "description": "ID tác vụ nền cần dừng."},
-                },
-                "required": ["job_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_parallel",
-            "description": (
-                "Chạy đồng thời nhiều lệnh độc lập (chỉ nên dùng cho lệnh đọc/kiểm tra/tính toán an toàn, "
-                "không dùng để gửi trùng POST). Hệ thống tự giới hạn số tiến trình theo CPU/RAM thực tế."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "commands": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Danh sách lệnh bash độc lập (tối đa 4 lệnh/lượt).",
-                    },
-                    "timeout_sec": {"type": "integer", "description": "Thời gian chờ tối đa mỗi lệnh (giây), mặc định 40."},
-                },
-                "required": ["commands"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "finish",
             "description": "Kết thúc tác vụ. Harness tự kiểm tra SHA-256 dữ liệu gốc, cấu trúc JSON/CSV/XLSX trong /app/output trước khi cho phép kết thúc.",
             "parameters": {
@@ -290,13 +253,13 @@ TOOL_SCHEMAS: list[dict] = _BASE_TOOL_SCHEMAS
 
 SYSTEM_PROMPT = """Bạn là kỹ sư AI tự chủ giải quyết bài toán VNPT Track 2 (Linux, dữ liệu `/app`, đầu ra `/app/output/`).
 
-Quy tắc:
+Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Đọc tệp:** dùng `read_file` cho mọi loại tệp; không `cat /tmp/cmd_out_*.txt`.
-3. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PIL`, `requests`, `numpy`, `cv2` — `sys.path.append('/tmp'); import vnpt_kit` (thuần stdlib):
-   - Tệp/bảng: `read_pdf(path, page_start, page_end)`, `read_table(path, sheet)`, `read_docx`, `read_xml`, `search_files(root, contains, exts)`, `read_xlsx_sheets`, `update_xlsx_cells(path, sheet, updates, out_path)`, `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx`, `read_json`, `write_json`, `write_csv`, `parse_vn_date`, `parse_vn_number`, `normalize_nfc`.
-   - Web/HTML: `http_forms(html)`, `extract_tables(html)`, `HttpSession.from_session_file('/app/.session')` (`get`/`post_form` → `(status, text)`, `get_json`/`post_json` → `(status, data)`, `get_all_pages` → `(status, list)`, `post(url, data, json)`); hoặc gọi tắt `get_json`/`post_json`/`post_form`/`http_get`/`read_file` (không dùng cho ảnh).
-4. **Ghim quy chế:** sau khi đọc yêu cầu/quy chế/bảng nguồn, gọi `pin_fact(key, fact)` để giữ đủ điều kiện và số liệu khi lịch sử bị nén; dùng lại `key` để cập nhật.
-5. **Code & tốc độ:** tạo/sửa `.py` bằng `write_file`/`edit_file` kèm `verify_cmd="python3 <path>"` (tránh `python3 -c` nhiều dòng). Gọi nhiều `read_file` cùng lượt, dùng `run_parallel` cho lệnh đọc độc lập và `start_job` cho việc nặng (OCR, recalc).
-6. **Web/API & GUI:** đọc form thật bằng `http_forms()` trước `POST`; kiểm tra phân trang (`total`/`page`/`next`/`offset`); `POST` timeout thì `GET` kiểm tra trước khi thử lại. Với GUI (`gui_desktop`/`x11_gui`), xem ảnh mới nhất trước khi thao tác và gom các bước đã biết vào `actions`.
-7. **Trước `finish`:** kiểm tra đúng định dạng, tên sheet, giá trị công thức đã tính (không để `None`), không dư dòng trống. Xem `[CHỈ MỤC HIỆN TẠI]` ở cuối mỗi lượt và luôn gọi công cụ."""
+2. **Code-as-Action (`exec_python`):** ưu tiên viết script Python hoàn chỉnh qua `exec_python` thay cho `python3 -c` hay hàng chục lệnh `run_bash`/`curl` rời rạc — mục tiêu: 1 script khám phá/tổng hợp, 1 script tính toán + ghi `/app/output/` + tự kiểm chứng. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/cmd_out_*.txt`).
+3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt để trích xuất song song văn bản tiếng Việt, số liệu, ngày tháng và bảng Markdown (lưu thành text bền vững, không mất khi nén).
+4. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PIL`, `requests`, `numpy`, `cv2` (`exec_python` đã thêm `/tmp` vào `sys.path`, chỉ cần `import vnpt_kit`):
+   - Tệp/bảng: `read_pdf(path, page_start, page_end)`, `read_table(path, sheet)`, `read_docx(path)`, `read_xml(path)`, `search_files(root, contains, exts)`, `read_xlsx_sheets(path, sheet)`, `update_xlsx_cells(path, sheet, updates, out_path)`, `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx(path)`, `read_json(path)`, `write_json(path, data)`, `write_csv(path, rows)`, `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`.
+   - Web/HTML: `http_forms(html)`, `extract_tables(html)`, `HttpSession.from_session_file('/app/.session')` (`get`/`post_form`/`put`/`patch`/`delete` → `(status, text)`, `get_json`/`post_json` → `(status, data)`, `get_all_pages` → `(status, list)`, `post(url, data, json)`), cùng hàm tắt `http_get`/`get_json`/`post_json`/`post_form`/`read_file` (không dùng cho ảnh).
+5. **Ghim quy chế:** sau khi đọc yêu cầu/quy chế/bảng nguồn, gọi `pin_fact(key, fact)` để giữ đủ ngoại lệ và công thức; dùng lại `key` để cập nhật.
+6. **Web/API & GUI:** đọc form thật bằng `http_forms()` trước khi ghi; dùng `get_all_pages` và kiểm tra `len(items) == total`; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước khi thử lại. Với GUI (`gui_desktop`/`x11_gui`), đọc nhãn lưới tọa độ trên mép ảnh chụp mới nhất để click đúng `(x, y)` và gom các bước chắc chắn vào mảng `actions` (`gui_desktop` dùng `"type"`, `scroll` chỉ nhận `x, y, dy` với `dy != 0`, `key` dùng `"keys"`).
+7. **Read-back trước `finish`:** kiểm tra lại trạng thái API thật sau mọi thao tác ghi, kiểm tra `len == total`, định dạng/tên sheet/công thức đã có giá trị tính sẵn (không `None`), không dư dòng trống và chuẩn hóa Unicode NFC. Xem `[CHỈ MỤC HIỆN TẠI]` ở cuối mỗi lượt và luôn gọi công cụ."""

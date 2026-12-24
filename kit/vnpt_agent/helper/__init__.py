@@ -6,6 +6,7 @@ from .compaction import (
     _build_windowed_messages,
     _compact_messages,
     _compact_tool_output,
+    _copy_message_shallow,
     _detect_image_mime,
     _estimate_chars,
     _head_tail,
@@ -34,10 +35,12 @@ from .guards import (
     _select_route_v3,
     _should_block_pdf_retry,
     _timeout_hint,
+    format_mutation_receipts,
 )
 from .inspectors import (
     build_docx_inspect_py,
     build_excel_inspect_py,
+    build_grid_overlay_py,
     build_text_query_py,
     build_text_read_py,
     can_spawn_job,
@@ -55,5 +58,7 @@ from .probe import (
     _extract_probe_surfaces,
     _format_env_probe,
     _safe_int,
+    extract_probe_dossier,
+    extract_probe_images,
 )
 from .workspace import WorkspaceIndex

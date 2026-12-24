@@ -70,6 +70,7 @@ from .helper import (
     _check_py_syntax,
     _checkpoint_prompt,
     _compact_messages,
+    _copy_message_shallow,
     _detect_image_mime,
     _error_hint,
     _estimate_chars,
@@ -95,14 +96,96 @@ from .helper import (
     _truncate,
     build_docx_inspect_py,
     build_excel_inspect_py,
+    build_grid_overlay_py,
     build_text_query_py,
     build_text_read_py,
     can_spawn_job,
+    extract_probe_dossier,
+    extract_probe_images,
     format_job_notifications,
+    format_mutation_receipts,
     parse_resource_probe,
 )
 from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS
 from .trajectory import TrajectoryWriter
+
+
+def _coord_int(value: Any, default: int = 0) -> int:
+    if value is None:
+        return default
+    try:
+        return int(round(float(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_last_click_xy(args: dict[str, Any]) -> tuple[int, int] | None:
+    raw_actions = args.get("actions")
+    seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
+    last_xy: tuple[int, int] | None = None
+    for item in seq:
+        act = str(item.get("action") or item.get("type") or "")
+        if act in ("click", "double_click", "drag") and item.get("x") is not None and item.get("y") is not None:
+            last_xy = (_coord_int(item.get("x"), 0), _coord_int(item.get("y"), 0))
+    return last_xy
+
+
+_X11_KEY_ALIASES: dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "kp_enter": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "tab": "Tab",
+    "space": "space",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "pgdn": "Page_Down",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "pgup": "Page_Up",
+    "home": "Home",
+    "end": "End",
+    "up": "Up",
+    "down": "Down",
+    "left": "Left",
+    "right": "Right",
+    "ctrl": "ctrl",
+    "control": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "alt": "alt",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "shift": "shift",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "super": "super",
+    "meta": "super",
+}
+
+
+def _normalize_x11_key(item: dict[str, Any]) -> str:
+    raw_keys = item.get("keys")
+    if isinstance(raw_keys, list) and raw_keys:
+        parts = [str(k).strip() for k in raw_keys if str(k).strip()]
+    else:
+        key_str = str(item.get("key") or raw_keys or "Return").strip()
+        parts = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else ["Return"])
+    mapped = [_X11_KEY_ALIASES.get(p.lower(), p) for p in parts]
+    return "+".join(mapped) if mapped else "Return"
 
 
 class VNPTBuilderAgent(BaseAgent):
@@ -170,11 +253,39 @@ class VNPTBuilderAgent(BaseAgent):
             return {}
 
 
-    async def _run_x11_gui(self, env: BaseEnvironment, args: dict[str, Any]) -> tuple[str, str | None]:
+    async def _overlay_grid_and_read(
+        self,
+        env: BaseEnvironment,
+        raw_path: str,
+        grid_path: str,
+        *,
+        click_xy: tuple[int, int] | None = None,
+        max_dim: int = 1280,
+    ) -> tuple[str | None, str]:
+        read_path = raw_path
+        try:
+            ov_py = build_grid_overlay_py(raw_path, grid_path, click_xy=click_xy)
+            orc, oout, _ = await self._exec(env, f"python3 -c {shlex.quote(ov_py)}", timeout_sec=12)
+            if orc == 0 and "GRID=OK" in (oout or ""):
+                read_path = grid_path
+        except Exception:
+            read_path = raw_path
+        return await self._read_image_data_url(env, read_path, max_dim=max_dim)
+
+    async def _run_x11_gui(
+        self,
+        env: BaseEnvironment,
+        args: dict[str, Any],
+        *,
+        display: str = ":99",
+        click_xy: tuple[int, int] | None = None,
+        raw_hash_out: list[str] | None = None,
+    ) -> tuple[str, str | None]:
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
         take_shot = bool(args.get("take_screenshot", True))
-        cmds = ["export DISPLAY=:99"]
+        disp = display.strip() if isinstance(display, str) and display.strip() else ":99"
+        cmds = [f"export DISPLAY={shlex.quote(disp)}"]
         need_shot = take_shot
         for i, item in enumerate(seq):
             action = str(item.get("action") or item.get("type") or "screenshot")
@@ -182,45 +293,52 @@ class VNPTBuilderAgent(BaseAgent):
                 need_shot = True
                 continue
             if action == "click":
-                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click 1")
+                cmds.append(f"xdotool mousemove {_coord_int(item.get('x'), 0)} {_coord_int(item.get('y'), 0)} click 1")
             elif action == "double_click":
-                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))} click --repeat 2 1")
+                cmds.append(f"xdotool mousemove {_coord_int(item.get('x'), 0)} {_coord_int(item.get('y'), 0)} click --repeat 2 1")
             elif action == "move":
-                cmds.append(f"xdotool mousemove {int(item.get('x', 0))} {int(item.get('y', 0))}")
+                cmds.append(f"xdotool mousemove {_coord_int(item.get('x'), 0)} {_coord_int(item.get('y'), 0)}")
             elif action == "type":
                 cmds.append(f"xdotool type --delay 20 -- {shlex.quote(str(item.get('text', '')))}")
             elif action == "key":
-                cmds.append(f"xdotool key -- {shlex.quote(str(item.get('key', 'Return')))}")
+                cmds.append(f"xdotool key -- {shlex.quote(_normalize_x11_key(item))}")
             elif action == "scroll":
                 sdir = item.get("scroll_dir")
                 dy_raw = item.get("dy")
                 if not sdir and dy_raw is not None:
-                    try:
-                        dy_int = int(float(dy_raw))
-                    except (TypeError, ValueError):
-                        dy_int = -3
+                    dy_int = _coord_int(dy_raw, -3)
                     btn = "4" if dy_int > 0 else "5"
                     n = max(1, min(abs(dy_int) or 3, 20))
                 else:
                     btn = "4" if sdir == "up" else "5"
-                    n = max(1, min(int(item.get("scroll_clicks", 3)), 20))
+                    n = max(1, min(_coord_int(item.get("scroll_clicks"), 3), 20))
                 if item.get("x") is not None and item.get("y") is not None:
-                    cmds.append(f"xdotool mousemove {int(item['x'])} {int(item['y'])}")
+                    cmds.append(f"xdotool mousemove {_coord_int(item.get('x'), 0)} {_coord_int(item.get('y'), 0)}")
                 cmds.append(f"xdotool click --repeat {n} {btn}")
             elif action == "wait":
-                cmds.append(f"sleep {max(0.1, min(float(item.get('seconds', 0.5)), 10.0))}")
+                cmds.append(f"sleep {max(0.1, min(_safe_float(item.get('seconds'), 0.5), 10.0))}")
             if i + 1 < len(seq):
                 cmds.append("sleep 0.12")
         if need_shot:
-            cmds.append("sleep 0.25 && import -window root /tmp/x11_shot.png && echo SHOT_OK")
+            cmds.append(
+                "sleep 0.25 && import -window root /tmp/x11_shot.png && "
+                "sha256sum /tmp/x11_shot.png | awk '{print \"RAW_SHA=\"$1}' && echo SHOT_OK"
+            )
         rc, out, err = await self._exec(env, " && ".join(cmds), timeout_sec=min(45, 25 + 3 * len(seq)))
         if rc != 0:
             return f"x11_gui lỗi (rc={rc}): {(out + err)[:1500]}", None
+        if raw_hash_out is not None:
+            for ln in out.splitlines():
+                if ln.startswith("RAW_SHA="):
+                    raw_hash_out.append(ln.split("=", 1)[1].strip())
+                    break
         data_url = None
         if "SHOT_OK" in out:
-            data_url, info = await self._read_image_data_url(env, "/tmp/x11_shot.png", max_dim=1280)
+            data_url, info = await self._overlay_grid_and_read(
+                env, "/tmp/x11_shot.png", "/tmp/x11_shot_grid.png", click_xy=click_xy, max_dim=1280,
+            )
             out = f"{out.strip()}\n{info}"
-        return _truncate(out.strip(), 1500), data_url
+        return _truncate(out.strip() or "(x11_gui ok)", 1500), data_url
 
 
     async def _edit_file(
@@ -301,16 +419,16 @@ class VNPTBuilderAgent(BaseAgent):
         action = str(item.get("action") or item.get("type") or "screenshot")
         payload: dict[str, Any] = {"type": action}
         if action in ("click", "double_click", "move"):
-            payload["x"] = int(item.get("x", 0))
-            payload["y"] = int(item.get("y", 0))
+            payload["x"] = _coord_int(item.get("x"), 0)
+            payload["y"] = _coord_int(item.get("y"), 0)
             if action != "move" and item.get("button"):
                 payload["button"] = item["button"]
         elif action == "drag":
             payload.update({
-                "x": int(item.get("x", 0)),
-                "y": int(item.get("y", 0)),
-                "end_x": int(item.get("end_x", 0)),
-                "end_y": int(item.get("end_y", 0)),
+                "x": _coord_int(item.get("x"), 0),
+                "y": _coord_int(item.get("y"), 0),
+                "end_x": _coord_int(item.get("end_x"), 0),
+                "end_y": _coord_int(item.get("end_y"), 0),
             })
         elif action == "type":
             payload["text"] = str(item.get("text", ""))
@@ -332,17 +450,24 @@ class VNPTBuilderAgent(BaseAgent):
                 parts = [k.strip() for k in key_str.split("+") if k.strip()] if "+" in key_str else ([key_str] if key_str else [])
             payload["keys"] = [key_alias.get(p.lower(), p.lower() if len(p) > 1 else p) for p in parts]
         elif action == "scroll":
-            dy_val = int(item.get("dy", -3))
+            dy_val = _coord_int(item.get("dy"), -3)
             payload.update({
-                "x": int(item.get("x", 640)),
-                "y": int(item.get("y", 360)),
+                "x": _coord_int(item.get("x"), 640),
+                "y": _coord_int(item.get("y"), 360),
                 "dy": dy_val if dy_val != 0 else -3,
             })
         elif action == "wait":
-            payload["seconds"] = float(item.get("seconds", 0.5))
+            payload["seconds"] = max(0.05, min(_safe_float(item.get("seconds"), 0.5), 10.0))
         return action, payload
 
-    async def _run_gui_desktop(self, env: BaseEnvironment, args: dict[str, Any]) -> tuple[str, str | None]:
+    async def _run_gui_desktop(
+        self,
+        env: BaseEnvironment,
+        args: dict[str, Any],
+        *,
+        click_xy: tuple[int, int] | None = None,
+        raw_hash_out: list[str] | None = None,
+    ) -> tuple[str, str | None]:
         """Override gui_desktop to match strict gui.local:8000 schema and support batch `actions`."""
         raw_actions = args.get("actions")
         seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
@@ -352,7 +477,7 @@ class VNPTBuilderAgent(BaseAgent):
         need_shot = take_shot or any(act == "screenshot" for act, _ in payloads)
 
         py = (
-            "import json, os, time, urllib.error, urllib.request\n"
+            "import hashlib, json, os, time, urllib.error, urllib.request\n"
             "if not os.path.exists('/app/.gui_token'):\n"
             "  print('NO_GUI_TOKEN: Môi trường này không có dịch vụ gui.local:8000 (/app/.gui_token không tồn tại). Hãy dùng run_bash/HTTP API hoặc x11_gui nếu có DISPLAY=:99.')\n"
             "  raise SystemExit(2)\n"
@@ -371,15 +496,24 @@ class VNPTBuilderAgent(BaseAgent):
             f"if {need_shot!r}:\n"
             "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
             "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
-            "    open('/tmp/gui_shot.png', 'wb').write(r2.read())\n"
+            "    raw_bytes = r2.read()\n"
+            "    open('/tmp/gui_shot.png', 'wb').write(raw_bytes)\n"
+            "    print('RAW_SHA=' + hashlib.sha256(raw_bytes).hexdigest())\n"
             "  print('SHOT_OK')\n"
         )
         rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=min(55, 30 + 3 * len(non_shot_payloads)))
         if rc != 0:
             return f"gui_desktop lỗi (rc={rc}): {(out + err)[:1500]}", None
+        if raw_hash_out is not None:
+            for ln in out.splitlines():
+                if ln.startswith("RAW_SHA="):
+                    raw_hash_out.append(ln.split("=", 1)[1].strip())
+                    break
         data_url = None
-        if need_shot:
-            data_url, shot_info = await self._read_image_data_url(env, "/tmp/gui_shot.png", max_dim=1280)
+        if need_shot and "SHOT_OK" in out:
+            data_url, shot_info = await self._overlay_grid_and_read(
+                env, "/tmp/gui_shot.png", "/tmp/gui_shot_grid.png", click_xy=click_xy, max_dim=1280,
+            )
             out = (out.strip() + "\n" + shot_info).strip()
         return out.strip() or "(gui_desktop ok)", data_url
 
@@ -455,11 +589,12 @@ class VNPTBuilderAgent(BaseAgent):
         return f"data:{mime};base64,{b64}", f"Đã tải ảnh {path} ({info})"
 
     async def _validate_outputs(self, env: BaseEnvironment, expected_outputs: list[str] | None = None) -> str:
-        """Check JSON/CSV (including trailing blank rows)/XLSX (including uncached formulas) and expected paths in /app/output."""
+        """Check JSON/CSV (including trailing blank rows)/XLSX (with stdlib fallback & formula error scan) in /app/output."""
         exp_json = json.dumps(expected_outputs or [], ensure_ascii=False)
         py = (
-            "import csv, json, os\n"
+            "import csv, json, os, sys, zipfile, xml.etree.ElementTree as ET\n"
             "root = '/app/output'\n"
+            "ERR_TOKS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#SPILL!', '#CALC!', '#NULL!')\n"
             f"expected = json.loads({exp_json!r})\n"
             "if not os.path.isdir(root): print('NO_OUTPUT_DIR'); raise SystemExit(0)\n"
             "issues, files, found_set = [], [], set()\n"
@@ -492,18 +627,58 @@ class VNPTBuilderAgent(BaseAgent):
             "        wb_f = openpyxl.load_workbook(p, read_only=True, data_only=False)\n"
             "        wb_v = openpyxl.load_workbook(p, read_only=True, data_only=True)\n"
             "        info = ', '.join(f'{s}:{wb_f[s].max_row}r' for s in wb_f.sheetnames[:4])\n"
-            "        uncached = 0\n"
+            "        uncached, ferrs = 0, []\n"
             "        for s in wb_f.sheetnames[:6]:\n"
             "          ws_f, ws_v = wb_f[s], wb_v[s]\n"
             "          for rf, rv in zip(ws_f.iter_rows(max_row=500, values_only=True), ws_v.iter_rows(max_row=500, values_only=True)):\n"
             "            for cf, cv in zip(rf, rv):\n"
             "              if isinstance(cf, str) and cf.startswith('=') and cv is None:\n"
             "                uncached += 1\n"
+            "              elif isinstance(cv, str) and any(tok in cv for tok in ERR_TOKS):\n"
+            "                if len(ferrs) < 5: ferrs.append(f'{s}:{cv}')\n"
             "        wb_f.close(); wb_v.close()\n"
             "        files[-1] += f' sheets=[{info}]'\n"
             "        if uncached:\n"
             "          issues.append(f'{p}: có {uncached} ô công thức chưa có giá trị tính sẵn (cần chạy vnpt_kit.recalc_xlsx hoặc ghi số trực tiếp)')\n"
-            "      except ImportError: files[-1] += ' (bỏ qua check xlsx: thiếu openpyxl)'\n"
+            "        if ferrs:\n"
+            "          issues.append(f'{p}: có lỗi công thức Excel ({\", \".join(ferrs)})')\n"
+            "      except ImportError:\n"
+            "        try:\n"
+            "          if '/tmp' not in sys.path: sys.path.append('/tmp')\n"
+            "          import vnpt_kit\n"
+            "          smap = vnpt_kit.read_xlsx_sheets(p)\n"
+            "          info = ', '.join(f\"{s}:{smap[s]['max_row']}r\" for s in list(smap.keys())[:4])\n"
+            "          uncached, ferrs = 0, []\n"
+            "          for s, sd in list(smap.items())[:6]:\n"
+            "            cells = sd.get('cells', {})\n"
+            "            for ref in sd.get('formulas', {}):\n"
+            "              if cells.get(ref) is None: uncached += 1\n"
+            "            for ref, cv in cells.items():\n"
+            "              if isinstance(cv, str) and any(tok in cv for tok in ERR_TOKS):\n"
+            "                if len(ferrs) < 5: ferrs.append(f'{s}!{ref}:{cv}')\n"
+            "          files[-1] += f' sheets(stdlib)=[{info}]'\n"
+            "          if uncached:\n"
+            "            issues.append(f'{p}: có {uncached} ô công thức chưa có giá trị tính sẵn (cần chạy vnpt_kit.recalc_xlsx hoặc ghi số trực tiếp)')\n"
+            "          if ferrs:\n"
+            "            issues.append(f'{p}: có lỗi công thức Excel ({\", \".join(ferrs)})')\n"
+            "        except Exception:\n"
+            "          try:\n"
+            "            ns_m = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'\n"
+            "            with zipfile.ZipFile(p, 'r') as zf:\n"
+            "              ws_names = [n for n in sorted(zf.namelist()) if n.startswith('xl/worksheets/sheet') and n.endswith('.xml')]\n"
+            "              uncached, ferrs = 0, []\n"
+            "              for wn in ws_names[:6]:\n"
+            "                root_ws = ET.fromstring(zf.read(wn))\n"
+            "                for c_el in root_ws.iter(f'{ns_m}c'):\n"
+            "                  f_el = c_el.find(f'{ns_m}f')\n"
+            "                  v_el = c_el.find(f'{ns_m}v')\n"
+            "                  if f_el is not None and (v_el is None or v_el.text is None): uncached += 1\n"
+            "                  if v_el is not None and v_el.text and any(tok in v_el.text for tok in ERR_TOKS):\n"
+            "                    if len(ferrs) < 5: ferrs.append(f\"{wn}:{c_el.attrib.get('r','?')}:{v_el.text}\")\n"
+            "              files[-1] += f' sheets(zip)={len(ws_names)}'\n"
+            "              if uncached: issues.append(f'{p}: có {uncached} ô công thức chưa có giá trị tính sẵn')\n"
+            "              if ferrs: issues.append(f'{p}: có lỗi công thức Excel ({\", \".join(ferrs)})')\n"
+            "          except Exception as e2: issues.append(f'{p}: XLSX lỗi ({e2})')\n"
             "      except Exception as e: issues.append(f'{p}: XLSX lỗi ({e})')\n"
             "missing_exp = [ep for ep in expected if ep not in found_set]\n"
             "if missing_exp:\n"
@@ -543,9 +718,10 @@ class VNPTBuilderAgent(BaseAgent):
         force_tool: bool = False,
         pinned_indices: set[int] | None = None,
     ) -> Any:
+        working_messages = messages
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": working_messages,
             "tools": tools if tools is not None else TOOL_SCHEMAS,
             "tool_choice": "required" if force_tool else "auto",
             "temperature": 0,
@@ -564,14 +740,18 @@ class VNPTBuilderAgent(BaseAgent):
             except BadRequestError as e:
                 msg = str(e).lower()
                 if ("context" in msg or "token" in msg or "length" in msg) and attempt < 2:
-                    _compact_messages(messages, aggressive=True, pinned_indices=pinned_indices)
+                    working_messages = [_copy_message_shallow(m) for m in working_messages]
+                    _compact_messages(working_messages, aggressive=True, pinned_indices=set())
+                    kwargs["messages"] = working_messages
                     last_exc = e
                     continue
                 raise
             except (RateLimitError, InternalServerError, APIConnectionError) as e:
                 last_exc = e
                 if isinstance(e, InternalServerError) and "cannot identify image" in str(e).lower():
-                    _strip_last_image(messages)
+                    working_messages = [_copy_message_shallow(m) for m in working_messages]
+                    _strip_last_image(working_messages)
+                    kwargs["messages"] = working_messages
                 if attempt >= max_attempts - 1:
                     raise
                 delay = RATE_LIMIT_BACKOFF_SEC[attempt] if isinstance(e, RateLimitError) else (1.5 * (2 ** min(attempt, 3)))
@@ -600,8 +780,10 @@ class VNPTBuilderAgent(BaseAgent):
         instruction: str,
         query: str | None,
         cache: dict[tuple[str, int, str, str], str] | None = None,
+        *,
+        remaining_sec: float = 120.0,
     ) -> tuple[str, int, int]:
-        """Semantic extraction via chunked LLM calls with retry/backoff and caching."""
+        """Semantic extraction via chunked LLM calls with bounded timeouts, retry/backoff, and caching."""
         if len((text or "").strip()) <= 6000:
             return f"[Toàn văn tệp ngắn ({len(text)} ký tự) — trả nguyên văn để giữ đủ quy định/con số.]\n{text.strip()}", 0, 0
         focus = query.strip() if query else instruction[:400]
@@ -625,17 +807,24 @@ class VNPTBuilderAgent(BaseAgent):
             else ""
         )
 
+        t_sum_start = time.monotonic()
+
         async def _call_once(prompt: str) -> tuple[str, int, int]:
             last_exc: Exception | None = None
-            max_attempts = len(RATE_LIMIT_BACKOFF_SEC) + 1
+            max_attempts = min(3, len(RATE_LIMIT_BACKOFF_SEC) + 1)
             for attempt in range(max_attempts):
+                rem_left = max(5.0, remaining_sec - (time.monotonic() - t_sum_start))
+                call_timeout = min(40.0, rem_left)
                 try:
-                    resp = await client.chat.completions.create(
-                        model=model,
-                        messages=[{"role": "user", "content": prompt}],
-                        temperature=0,
-                        stream=False,
-                        max_tokens=2048,
+                    resp = await asyncio.wait_for(
+                        client.chat.completions.create(
+                            model=model,
+                            messages=[{"role": "user", "content": prompt}],
+                            temperature=0,
+                            stream=False,
+                            max_tokens=2048,
+                        ),
+                        timeout=call_timeout,
                     )
                     content = (resp.choices[0].message.content or "").strip()
                     usage = getattr(resp, "usage", None)
@@ -644,17 +833,20 @@ class VNPTBuilderAgent(BaseAgent):
                         int(getattr(usage, "prompt_tokens", 0) or 0),
                         int(getattr(usage, "completion_tokens", 0) or 0),
                     )
+                except asyncio.TimeoutError as e:
+                    last_exc = e
+                    break
                 except (RateLimitError, InternalServerError, APIConnectionError) as e:
                     last_exc = e
                     if attempt >= max_attempts - 1:
                         break
                     delay = RATE_LIMIT_BACKOFF_SEC[attempt] if isinstance(e, RateLimitError) else (1.5 * (2 ** min(attempt, 3)))
-                    await asyncio.sleep(delay + random.uniform(0.2, 1.0))
+                    await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), max(0.5, remaining_sec - (time.monotonic() - t_sum_start))))
                 except APIStatusError as e:
                     last_exc = e
                     if e.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                         delay = RATE_LIMIT_BACKOFF_SEC[attempt] if e.status_code == 429 else (1.5 * (2 ** min(attempt, 3)))
-                        await asyncio.sleep(delay + random.uniform(0.2, 1.0))
+                        await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), max(0.5, remaining_sec - (time.monotonic() - t_sum_start))))
                         continue
                     break
             raise last_exc if last_exc is not None else RuntimeError("summarize failed")
@@ -663,6 +855,9 @@ class VNPTBuilderAgent(BaseAgent):
         total_ct = 0
         parts: list[str] = []
         for idx, ch in enumerate(chunks, 1):
+            if idx > 1 and (remaining_sec - (time.monotonic() - t_sum_start)) < 8.0:
+                parts.append(f"(Dừng tóm tắt ở phần {idx}/{len(chunks)} do sát ngưỡng thời gian.)")
+                break
             label = f"phần {idx}/{len(chunks)}" if len(chunks) > 1 else "toàn văn"
             prompt = (
                 f"Trích xuất đầy đủ và chính xác các quy định, con số, điều kiện ngoại lệ, định dạng đầu ra "
@@ -670,7 +865,11 @@ class VNPTBuilderAgent(BaseAgent):
                 f"Trả lời ngắn gọn dạng gạch đầu dòng, giữ nguyên mã hiệu và con số gốc. "
                 f"Không suy diễn thêm ngoài văn bản:\n\n{ch}"
             )
-            c_txt, pt, ct = await _call_once(prompt)
+            try:
+                c_txt, pt, ct = await _call_once(prompt)
+            except asyncio.TimeoutError:
+                parts.append(f"(Timeout tóm tắt {label} — dùng `read_file(..., query=...)` để đọc trực tiếp.)")
+                break
             total_pt += pt
             total_ct += ct
             if c_txt:
@@ -678,7 +877,7 @@ class VNPTBuilderAgent(BaseAgent):
         merged = "\n".join(parts).strip() + truncated_note
         if not merged:
             merged = "(Không trích xuất được nội dung tóm tắt — hãy dùng `query` hoặc đọc trực tiếp theo dòng.)"
-        if cache is not None:
+        if cache is not None and "Timeout tóm tắt" not in merged:
             cache[cache_key] = merged
         return merged, total_pt, total_ct
 
@@ -691,6 +890,8 @@ class VNPTBuilderAgent(BaseAgent):
         args: dict[str, Any],
         failed_pdf_paths: set[str],
         summary_cache: dict[tuple[str, int, str, str], str] | None = None,
+        *,
+        remaining_sec: float = 120.0,
     ) -> tuple[str, list[tuple[str, str]], bool, int, int]:
         """Single read_file handling images, PDFs (with OCR fallback), Word (.docx), Excel, JSON, CSV, XML, and text."""
         p = str(args.get("path", "")).strip()
@@ -723,7 +924,9 @@ class VNPTBuilderAgent(BaseAgent):
             if rc != 0:
                 return f"Lỗi đọc .docx (rc={rc}): {err or out}", [], False, 0, 0
             if summarize and len(out) > 1200:
-                summary, pt, ct = await self._llm_summarize_text(client, summary_model, p, out, instruction, query, summary_cache)
+                summary, pt, ct = await self._llm_summarize_text(
+                    client, summary_model, p, out, instruction, query, summary_cache, remaining_sec=remaining_sec,
+                )
                 return f"[TÓM TẮT NGỮ NGHĨA `{p}`]\n{summary}", [], True, pt, ct
             return _truncate(out), [], True, 0, 0
 
@@ -790,7 +993,9 @@ class VNPTBuilderAgent(BaseAgent):
 
             more_pg = f" — còn trang {p_end + 1}–{total_pages}" if (total_pages and p_end < total_pages) else ""
             if summarize and len(raw_text) > 1200:
-                summary, pt, ct = await self._llm_summarize_text(client, summary_model, p, raw_text, instruction, query, summary_cache)
+                summary, pt, ct = await self._llm_summarize_text(
+                    client, summary_model, p, raw_text, instruction, query, summary_cache, remaining_sec=remaining_sec,
+                )
                 return (
                     f"[TÓM TẮT NGỮ NGHĨA `{p}` trang {p_start}–{p_end}{pg_note} ({len(raw_text)} ký tự gốc){more_pg}]\n{summary}\n"
                     "(Lưu ý: dùng `query` trên tệp gốc để kiểm chứng lại con số hoặc điều kiện biên trước khi chốt kết quả.)",
@@ -827,7 +1032,9 @@ class VNPTBuilderAgent(BaseAgent):
             )
             if rc != 0:
                 return f"Lỗi đọc tệp (rc={rc}): {err or out}", [], False, 0, 0
-            summary, pt, ct = await self._llm_summarize_text(client, summary_model, p, out, instruction, query, summary_cache)
+            summary, pt, ct = await self._llm_summarize_text(
+                client, summary_model, p, out, instruction, query, summary_cache, remaining_sec=remaining_sec,
+            )
             return f"[TÓM TẮT NGỮ NGHĨA `{p}`]\n{summary}", [], True, pt, ct
 
         if p_l.endswith(".json") and sline == 1:
@@ -1022,18 +1229,19 @@ class VNPTBuilderAgent(BaseAgent):
         return f"PARALLEL_DONE count={len(cmds)} concurrency={max_c}\n" + "\n".join(results)
 
     async def _probe_web_apis(self, env: BaseEnvironment, hosts: list[str]) -> str:
-        """One-shot zero-token API discovery for web/biz-app tasks with /app/.session."""
-        local_hosts = [h for h in hosts if h.endswith(".local") and "gui" not in h.lower()][:3]
+        """One-shot zero-token API discovery across all local web/biz-app hosts (with or without /app/.session)."""
+        local_hosts = [h for h in hosts if h.endswith(".local") and "gui" not in h.lower()][:4]
         if not local_hosts:
             return ""
         hosts_json = json.dumps(local_hosts, ensure_ascii=False)
         py = (
             "import json, os, re, urllib.request\n"
-            "if not os.path.exists('/app/.session'): raise SystemExit(0)\n"
-            "ck = open('/app/.session', encoding='utf-8', errors='replace').read().strip()\n"
-            "if not ck: raise SystemExit(0)\n"
+            "ck = ''\n"
+            "if os.path.exists('/app/.session'):\n"
+            "  ck = open('/app/.session', encoding='utf-8', errors='replace').read().strip()\n"
+            "ck_lbl = '/app/.session' if ck else 'none'\n"
             f"hosts = json.loads({hosts_json!r})\n"
-            "hdr = {'Cookie': ck}\n"
+            "hdr = {'Cookie': ck} if ck else {}\n"
             "for h in hosts:\n"
             "  for port in (8080, 80, 8000):\n"
             "    base = f'http://{h}:{port}' if port != 80 else f'http://{h}'\n"
@@ -1057,28 +1265,327 @@ class VNPTBuilderAgent(BaseAgent):
             "        except Exception: pass\n"
             "      if eps:\n"
             "        ep_list = sorted(eps)[:35]\n"
-            "        print(f'BASE={base} COOKIE_FILE=/app/.session METHODS={\",\".join(sorted(methods) or [\"GET\",\"POST\"])}')\n"
+            "        print(f'BASE={base} COOKIE_FILE={ck_lbl} METHODS={\",\".join(sorted(methods) or [\"GET\",\"POST\"])}')\n"
             "        print('ENDPOINTS=' + ', '.join(ep_list))\n"
-            "        raise SystemExit(0)\n"
+            "        break\n"
             "      links = sorted({m.split('#')[0] for m in re.findall(r'href=[\"\'](/[^\"\'\\s>]+)[\"\']', html) if not re.search(r'\\.(?:css|js|png|jpg|jpeg|svg|ico|woff2?|ttf)(?:\\?|$)', m, re.I)})[:25]\n"
             "      forms = sorted(set(re.findall(r'<form[^>]*action=[\"\']([^\"\'\\s>]+)[\"\']', html, re.I)))[:10]\n"
             "      if links or forms:\n"
-            "        print(f'BASE={base} COOKIE_FILE=/app/.session TYPE=HTML')\n"
+            "        print(f'BASE={base} COOKIE_FILE={ck_lbl} TYPE=HTML')\n"
             "        if links: print('ROUTES=' + ', '.join(links))\n"
             "        if forms: print('FORMS=' + ', '.join(forms))\n"
-            "        raise SystemExit(0)\n"
+            "        break\n"
             "    except Exception: continue\n"
         )
-        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=12)
+        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=14)
         if rc != 0 or not out.strip():
             return ""
-        return out.strip()[:1200]
+        return out.strip()[:1800]
+
+    async def _exec_python(
+        self,
+        env: BaseEnvironment,
+        args: dict[str, Any],
+        *,
+        remaining_sec: float,
+        finalize_mode: bool,
+        step_idx: int,
+        cmd_counter: int,
+        ws_index: WorkspaceIndex,
+        recent_sigs: list[str],
+        mutations_line_count: int = 0,
+    ) -> tuple[str, bool, bool, int, int]:
+        """Upload & execute a Python script in one container call with host syntax check and output/mutation footer.
+
+        Returns: (tool_text, ok, noise_this, new_cmd_counter, new_mutations_line_count)
+        """
+        code = str(args.get("code") or "")
+        save_as = str(args.get("save_as") or "/tmp/solve.py").strip() or "/tmp/solve.py"
+        if await self._is_protected_in_container(env, save_as):
+            return (
+                f"CHẶN GHI TỆP GỐC (g.gate): `{save_as}` nằm trong thư mục dữ liệu gốc được bảo vệ.",
+                False,
+                True,
+                cmd_counter,
+                mutations_line_count,
+            )
+        syn_path = save_as if save_as.lower().endswith(".py") else f"{save_as}.py"
+        syn_err = _check_py_syntax(syn_path, code)
+        if syn_err:
+            ws_index.record_action(step_idx, f"exec_python {os.path.basename(save_as)} => SYNTAX_ERR")
+            return syn_err, False, True, cmd_counter, mutations_line_count
+
+        await self._upload_text(env, save_as, code)
+        nbytes = len(code.encode("utf-8"))
+        ws_index.record_file(save_as, f"{nbytes}B, bước {step_idx}")
+        _bname = os.path.basename(save_as)
+        recent_sigs[:] = [s for s in recent_sigs if save_as not in s and (len(_bname) < 4 or _bname not in s)]
+
+        cmd_counter += 1
+        cap = 15 if finalize_mode else 60
+        tsec = _cap_timeout(args.get("timeout_sec"), remaining_sec, default=min(45, cap), hard_cap=cap)
+        sentinel = "___VNPT_EXEC_META___"
+        start_ln = max(1, mutations_line_count + 1)
+        run_cmd = (
+            f"PYTHONPATH=/tmp python3 {shlex.quote(save_as)}; __rc=$?; "
+            f"printf '\\n{sentinel}\\nRC=%s\\n' \"$__rc\"; "
+            "find /app/output -type f -printf '%p (%sB)\\n' 2>/dev/null | sort | head -n 12 | sed 's/^/OUT=/'; "
+            f"if [ -f /tmp/vnpt_ws/mutations.jsonl ]; then tail -n +{start_ln} /tmp/vnpt_ws/mutations.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi; "
+            "exit \"$__rc\""
+        )
+        rc, out, err = await self._exec(env, run_cmd, timeout_sec=tsec)
+
+        out_files: list[str] = []
+        new_mut_lines: list[str] = []
+        body_out = out
+        if sentinel in out:
+            head, meta = out.rsplit(sentinel, 1)
+            body_out = head.rstrip("\n")
+            for ln in meta.splitlines():
+                if ln.startswith("OUT="):
+                    out_files.append(ln[4:].strip())
+                elif ln.startswith("MUT="):
+                    ml = ln[4:].strip()
+                    if ml:
+                        new_mut_lines.append(ml)
+
+        if out_files:
+            real_out_paths = [x.split(" (", 1)[0].strip() for x in out_files if x.strip()]
+            ws_index.sync_real_files(real_out_paths, step_idx)
+
+        new_mut_count = mutations_line_count
+        receipt_block = ""
+        if new_mut_lines:
+            new_mut_count += len(new_mut_lines)
+            raw_mut = "\n".join(new_mut_lines)
+            receipt_block = format_mutation_receipts(raw_mut)
+            for ml in new_mut_lines:
+                try:
+                    rec = json.loads(ml)
+                    st = rec.get("status")
+                    if isinstance(st, int) and 200 <= st < 400:
+                        ws_index.record_mutation(step_idx, f"{rec.get('method', 'POST')} {rec.get('url', '')}", 0)
+                except ValueError:
+                    pass
+
+        combined = body_out + (f"\n[STDERR]\n{err}" if err else "")
+        soft_err = _is_soft_html_or_api_error(rc, combined)
+        if len(combined) > MAX_TOOL_OUT_CHARS:
+            overflow_path = f"/tmp/cmd_out_{cmd_counter}.txt"
+            trunc_tail = f" (đã cắt 200000/{len(combined)} ký tự)" if len(combined) > 200000 else ""
+            await self._upload_text(env, overflow_path, combined[:200000])
+            ws_index.record_overflow(overflow_path, len(combined))
+            combined_shown = (
+                _truncate(combined)
+                + f"\n(Bản đầy đủ{trunc_tail} tại {overflow_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
+            )
+        else:
+            combined_shown = combined.strip() or "(empty output)"
+
+        tool_text = f"exit_code={rc} (script={save_as}, {nbytes}B)\n{combined_shown}"
+        if out_files:
+            tool_text += "\n[Đầu ra /app/output]: " + ", ".join(out_files[:8])
+        if receipt_block:
+            tool_text += f"\n{receipt_block}"
+        tool_text += _error_hint(combined)
+        if "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower():
+            tool_text += ws_index.file_hint()
+            tool_text += ws_index.suggest_similar_paths(combined)
+
+        ok = (rc == 0) and not soft_err
+        ws_index.record_action(step_idx, f"exec_python {os.path.basename(save_as)} rc={rc} => {_result_gist(combined, 40)}")
+        return tool_text, ok, (not ok), cmd_counter, new_mut_count
+
+    async def _extract_vision(
+        self,
+        env: BaseEnvironment,
+        client: AsyncOpenAI,
+        models: dict[str, str],
+        args: dict[str, Any],
+        *,
+        remaining_sec: float,
+        vision_cache: dict[tuple[str, int, int], str],
+    ) -> tuple[str, bool, int, int]:
+        """Batch parallel OCR/vision extraction across images and PDFs with (path, size, mtime) caching."""
+        raw_paths = args.get("paths")
+        paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
+        if not paths:
+            return "Lỗi `extract_vision`: danh sách `paths` rỗng.", False, 0, 0
+        prompt_extra = str(args.get("prompt") or "").strip()
+        p_start = max(1, _safe_int(args.get("page_start"), 1))
+        p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
+        high_precision = bool(args.get("high_precision", False))
+        max_items = 10
+
+        stat_py = (
+            "import json, os\n"
+            f"paths = json.loads({json.dumps(paths, ensure_ascii=False)!r})\n"
+            "res = {}\n"
+            "for p in paths:\n"
+            "  if os.path.isfile(p):\n"
+            "    st = os.stat(p)\n"
+            "    res[p] = [int(st.st_size), int(st.st_mtime)]\n"
+            "print(json.dumps(res))\n"
+        )
+        src_stats: dict[str, tuple[int, int]] = {}
+        rc_st, out_st, _ = await self._exec(env, f"python3 -c {shlex.quote(stat_py)}", timeout_sec=10)
+        if rc_st == 0 and out_st.strip():
+            try:
+                parsed = json.loads(out_st.strip().splitlines()[-1])
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(v, list) and len(v) == 2:
+                            src_stats[k] = (int(v[0]), int(v[1]))
+            except ValueError:
+                pass
+
+        items: list[tuple[str, str, tuple[str, int, int]]] = []
+        errors: list[str] = []
+        capped_note = ""
+        for p in paths:
+            if len(items) >= max_items:
+                capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — gọi thêm `extract_vision` cho phần còn lại.)"
+                break
+            if p not in src_stats:
+                errors.append(f"=== {p} ===\n(Không tìm thấy tệp `{p}` trong container.)")
+                continue
+            sz, mtime = src_stats[p]
+            if p.lower().endswith(".pdf"):
+                rem_slots = max_items - len(items)
+                eff_end = min(p_end, p_start + rem_slots - 1)
+                ocr_dir = f"/tmp/vnpt_pdf_{uuid.uuid4().hex[:8]}"
+                prefix = f"{ocr_dir}/p"
+                rc_pdf, out_pdf, err_pdf = await self._exec(
+                    env,
+                    f"mkdir -p {ocr_dir} && pdftoppm -jpeg -r 140 -f {p_start} -l {eff_end} {shlex.quote(p)} {prefix} && ls -1 {prefix}*.jpg 2>/dev/null || true",
+                    timeout_sec=30,
+                )
+                jpgs = sorted(ln.strip() for ln in out_pdf.splitlines() if ln.strip().endswith((".jpg", ".jpeg")))
+                if not jpgs:
+                    errors.append(f"=== {p} ===\n(Lỗi chuyển PDF sang ảnh rc={rc_pdf}: {(err_pdf or out_pdf)[:200]})")
+                    continue
+                for idx_pg, jpg in enumerate(jpgs[:rem_slots]):
+                    pg_num = p_start + idx_pg
+                    label = f"{p} (trang {pg_num})"
+                    items.append((label, jpg, (f"{p}#p{pg_num}", sz, mtime)))
+                if eff_end < p_end:
+                    capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+            else:
+                items.append((p, p, (p, sz, mtime)))
+
+        if not items:
+            return "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất.", False, 0, 0
+
+        vision_model = models["pro"] if high_precision else models["swift"]
+        base_prompt = (
+            "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ đúng dấu, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
+            "và trình bày lại mọi bảng biểu thành bảng Markdown chuẩn. Không bịa thêm dữ liệu, đánh dấu `[mờ]` nếu không đọc rõ."
+        )
+        if prompt_extra:
+            base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
+
+        sem = asyncio.Semaphore(3)
+        t_vis_start = time.monotonic()
+
+        async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int]) -> tuple[str, int, int, bool]:
+            if ckey in vision_cache:
+                return f"=== {label} (cache) ===\n{vision_cache[ckey]}", 0, 0, True
+            async with sem:
+                data_url, info = await self._read_image_data_url(env, img_path, max_dim=1400)
+                if not data_url:
+                    return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
+                rem_left = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                kwargs: dict[str, Any] = {
+                    "model": vision_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": base_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        }
+                    ],
+                    "temperature": 0,
+                    "stream": False,
+                    "max_tokens": 2048,
+                }
+                if not high_precision and "pro" not in vision_model.lower():
+                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                try:
+                    resp = await asyncio.wait_for(
+                        client.chat.completions.create(**kwargs),
+                        timeout=min(40.0, rem_left),
+                    )
+                    content = (resp.choices[0].message.content or "").strip() or "(Trống)"
+                    usage = getattr(resp, "usage", None)
+                    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                    vision_cache[ckey] = content
+                    return f"=== {label} ===\n{content}", pt, ct, True
+                except Exception as exc:
+                    return f"=== {label} ===\n(Lỗi trích xuất vision: {exc})", 0, 0, False
+
+        results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
+        blocks = list(errors)
+        total_pt = 0
+        total_ct = 0
+        any_ok = False
+        for blk, pt, ct, ok_i in results:
+            blocks.append(blk)
+            total_pt += pt
+            total_ct += ct
+            if ok_i:
+                any_ok = True
+        merged = "\n\n".join(blocks) + capped_note
+        return merged, any_ok, total_pt, total_ct
+
+    async def _check_finish(
+        self,
+        env: BaseEnvironment,
+        initial_hashes: dict[str, str],
+        expected_outputs: list[str],
+        bg_jobs: dict[str, dict[str, Any]],
+        *,
+        summary: str,
+        finalize_mode: bool,
+        active_model: str,
+        pro_model: str,
+        step_idx: int,
+        remaining_sec: float,
+        finish_audit_bounces: int,
+    ) -> tuple[bool, str, bool, int]:
+        """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; cap only v-pro bounce.
+
+        Returns: (accepted, tool_text, should_bounce_pro, new_finish_audit_bounces)
+        """
+        still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
+        now_hashes = await self._snapshot_hashes(env)
+        changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
+        out_check = await self._validate_outputs(env, expected_outputs=expected_outputs)
+        if (still_running and not finalize_mode) or changed or "ISSUES:" in out_check:
+            tool_text = (
+                "CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
+                f"- Tác vụ nền còn chạy: {', '.join(still_running) if still_running else 'không'}\n"
+                f"- Tệp gốc bị đổi/xóa: {changed[:10] if changed else 'không'}\n"
+                f"- Kiểm tra `/app/output`: {out_check}\n"
+                "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
+            )
+            return False, tool_text, False, finish_audit_bounces
+        if active_model != pro_model and finish_audit_bounces < 1 and step_idx <= MAX_STEPS - 4 and remaining_sec >= 60.0:
+            tool_text = (
+                f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối "
+                "(phân trang total, quy chế/ngoại lệ, read-back) trước khi chốt."
+            )
+            return False, tool_text, True, finish_audit_bounces + 1
+        tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}"
+        return True, tool_text, False, finish_audit_bounces
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
-        route_mode = os.environ.get("VNPT_ROUTE_MODE", "pro").strip().lower()
+        route_mode = os.environ.get("VNPT_ROUTE_MODE", "balanced").strip().lower()
 
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
@@ -1093,27 +1600,41 @@ class VNPTBuilderAgent(BaseAgent):
             timeout_sec=15,
         )
         ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
-        probe_files = _extract_probe_files(probe_raw)
-        surf_probed, has_gui_api, has_x11 = _extract_probe_surfaces(probe_raw)
+        dossier = extract_probe_dossier(probe_raw)
+        probe_files = dossier["files"]
+        surf_probed, has_gui_api, has_x11 = dossier["probed"], dossier["has_gui_api"], dossier["has_x11"]
+        x11_display = dossier["x11_display"] or ":99"
         active_tools = [
             t for t in TOOL_SCHEMAS
             if not (surf_probed and not has_gui_api and t.get("function", {}).get("name") == "gui_desktop")
             and not (surf_probed and not has_x11 and t.get("function", {}).get("name") == "x11_gui")
         ]
-        probe_hosts = _extract_probe_hosts(probe_raw)
-        file_schema = _extract_probe_schema(probe_raw)
+        probe_hosts = dossier["hosts"]
+        file_schema = dossier["schema"]
+        probe_imgs = extract_probe_images(probe_raw)
         api_map = ""
-        if probe_hosts and "session=/app/.session" in env_intro:
+        if any(h.endswith(".local") and "gui" not in h.lower() for h in probe_hosts):
             api_map = await self._probe_web_apis(environment, probe_hosts)
         expected_outputs = _extract_expected_outputs(instruction)
+
+        vision_hint = ""
+        if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
+            img_preview = ", ".join(probe_imgs[:6]) + (f" (+{len(probe_imgs) - 6})" if len(probe_imgs) > 6 else "")
+            vision_hint = (
+                f"### Gợi ý OCR song song:\nPhát hiện {len(probe_imgs)} ảnh"
+                + (f" ({img_preview})" if img_preview else "")
+                + (" và PDF scan" if "SCANNED" in file_schema else "")
+                + " — gọi `extract_vision(paths=[...])` 1 lượt song song thay vì `view_image` từng tệp.\n"
+            )
 
         user_intro = (
             f"### Nhiệm vụ:\n{instruction}\n\n"
             f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
             + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
+            + vision_hint
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
-            + "Đã cài sẵn `/tmp/vnpt_kit.py`. Hãy dùng `read_file` cho mọi loại tệp và ghim quy chế bằng `pin_fact`."
+            + "Đã cài sẵn `/tmp/vnpt_kit.py`. Ưu tiên `exec_python` cho khám phá/xử lý/ghi kết quả, `extract_vision` cho nhiều ảnh/PDF scan, `read_file` cho từng tệp cụ thể và `pin_fact` để ghim quy chế."
         )
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -1128,7 +1649,6 @@ class VNPTBuilderAgent(BaseAgent):
         traj.add_step(source="user", message=instruction)
 
         cmd_counter = 0
-        job_counter = 0
         bg_jobs: dict[str, dict[str, Any]] = {}
         consecutive_errors = 0
         recent_sigs: list[str] = []
@@ -1139,11 +1659,14 @@ class VNPTBuilderAgent(BaseAgent):
         gui_stuck_count = 0
         unchanged_img_count = 0
         last_click_xy: tuple[int, int] | None = None
+        last_gui_click_xy: tuple[int, int] | None = None
         escalate_next = False
         saw_image_next = False
+        force_medium_next = False
         pro_cooldown = 0
-        finish_audit_used = False
-        pro_finish_bounces = 0
+        finish_audit_bounces = 0
+        last_turn_image_msgs = 0
+        mutations_line_count = 0
         step_warn_sent = False
         finalize_mode_sent = False
         failed_pdf_paths: set[str] = set()
@@ -1151,6 +1674,7 @@ class VNPTBuilderAgent(BaseAgent):
         completed_mutation_fps: set[str] = set()
         uncertain_mutation_fps: set[str] = set()
         summary_cache: dict[tuple[str, int, str, str], str] = {}
+        vision_cache: dict[tuple[str, int, int], str] = {}
         read_file_counts: dict[str, int] = {}
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
@@ -1199,23 +1723,43 @@ class VNPTBuilderAgent(BaseAgent):
                         "content": f"Lưu ý: còn {MAX_STEPS - step_idx} bước. Hãy ưu tiên ghi kết quả vào `/app/output/`, kiểm tra ngắn gọn và gọi `finish`.",
                     })
 
-                _compact_messages(
-                    messages,
-                    aggressive=False,
-                    pinned_indices=pinned_indices,
-                    immutable_indices=immutable_indices,
-                    noise_indices=noise_indices,
-                    keep_images=1,
-                )
-                if _estimate_chars(messages) > MAX_HISTORY_CHARS:
+                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 44:
                     _compact_messages(
                         messages,
-                        aggressive=True,
+                        aggressive=False,
                         pinned_indices=pinned_indices,
                         immutable_indices=immutable_indices,
                         noise_indices=noise_indices,
                         keep_images=1,
+                        protect_last_image_msgs=last_turn_image_msgs,
                     )
+                    if _estimate_chars(messages) > MAX_HISTORY_CHARS:
+                        _compact_messages(
+                            messages,
+                            aggressive=True,
+                            pinned_indices=pinned_indices,
+                            immutable_indices=immutable_indices,
+                            noise_indices=noise_indices,
+                            keep_images=1,
+                            protect_last_image_msgs=last_turn_image_msgs,
+                        )
+                else:
+                    # Keep prefix append-only while under budget, only pruning stale old image payloads.
+                    img_keep = max(1, last_turn_image_msgs)
+                    img_idxs = [
+                        i for i, m in enumerate(messages)
+                        if m.get("role") == "user"
+                        and isinstance(m.get("content"), list)
+                        and any(pt.get("type") == "image_url" for pt in m["content"])
+                    ]
+                    if len(img_idxs) > img_keep:
+                        for i in img_idxs[:-img_keep]:
+                            messages[i]["content"] = [
+                                {"type": "text", "text": "[ảnh cũ đã rút gọn để tiết kiệm ngữ cảnh]"}
+                                if pt.get("type") == "image_url"
+                                else pt
+                                for pt in messages[i]["content"]
+                            ]
 
                 active_model, use_pro_effort, force_tool = _select_route_v3(
                     models,
@@ -1233,10 +1777,11 @@ class VNPTBuilderAgent(BaseAgent):
                     or escalate_next
                     or pro_cooldown > 0
                     or consecutive_errors >= 1
-                    or finish_audit_used
+                    or force_medium_next
                 ) else "low"
                 escalate_next = False
                 saw_image_next = False
+                force_medium_next = False
                 if pro_cooldown > 0:
                     pro_cooldown -= 1
 
@@ -1295,17 +1840,11 @@ class VNPTBuilderAgent(BaseAgent):
                 except asyncio.TimeoutError:
                     resp = None
                     rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                    for round_idx in range(2):
-                        if round_idx > 0:
-                            if rem_after < 75.0:
-                                break
-                            await asyncio.sleep(3.0)
-                            rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                        for fb_key in ("swift", "flash"):
+                    if rem_after >= 60.0:
+                        for fb_key, fb_cap in (("swift", 35.0), ("flash", 30.0)):
                             fb_model = models.get(fb_key)
-                            if not fb_model or rem_after < 45.0:
-                                continue
-                            if round_idx == 0 and fb_model == active_model:
+                            rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                            if not fb_model or fb_model == active_model or rem_after < 25.0:
                                 continue
                             active_model = fb_model
                             try:
@@ -1320,20 +1859,18 @@ class VNPTBuilderAgent(BaseAgent):
                                         force_tool=force_tool,
                                         pinned_indices=pinned_indices,
                                     ),
-                                    timeout=min(45.0, rem_after - 10.0),
+                                    timeout=min(fb_cap, max(10.0, rem_after - 10.0)),
                                 )
                                 break
                             except asyncio.TimeoutError:
-                                rem_after = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
                                 continue
-                        if resp is not None:
-                            break
                     if resp is None:
                         traj.add_step(
                             source="system",
-                            message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback x2) ở bước {step_idx} — dừng an toàn.",
+                            message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback) ở bước {step_idx} — dừng an toàn.",
                         )
                         break
+                last_turn_image_msgs = 0
                 choice = resp.choices[0]
                 finish_reason = getattr(choice, "finish_reason", None)
                 msg = choice.message
@@ -1368,7 +1905,7 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                     messages.append({
                         "role": "user",
-                        "content": "Hãy gọi công cụ (ví dụ `read_file`, `run_bash`, `edit_file`, `start_job`, `run_parallel`, hoặc `finish`). Có thể gọi nhiều `read_file` độc lập trong cùng một lượt.",
+                        "content": "Hãy gọi công cụ (ví dụ `exec_python`, `extract_vision`, `read_file`, `run_bash`, `edit_file`, hoặc `finish`). Có thể gọi nhiều `read_file` độc lập trong cùng một lượt.",
                     })
                     continue
 
@@ -1390,9 +1927,11 @@ class VNPTBuilderAgent(BaseAgent):
                         except json.JSONDecodeError:
                             pass
                     if len(read_jobs) >= 2:
+                        rem_read = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                         res_list = await asyncio.gather(*(
                             self._unified_read_file(
                                 environment, client, models["swift"], instruction, pa, failed_pdf_paths, summary_cache,
+                                remaining_sec=rem_read,
                             )
                             for _, pa in read_jobs
                         ))
@@ -1435,7 +1974,7 @@ class VNPTBuilderAgent(BaseAgent):
                     recent_sigs.append(call_sig)
                     if len(recent_sigs) > 10:
                         recent_sigs.pop(0)
-                    if fn_name not in ("gui_desktop", "x11_gui", "view_image", "finish", "check_jobs") and recent_sigs.count(call_sig) >= 3:
+                    if fn_name not in ("gui_desktop", "x11_gui", "view_image", "finish") and recent_sigs.count(call_sig) >= 3:
                         tool_text = f"CHẶN LẶP LỆNH: `{fn_name}` với tham số giống hệt đã gọi >=3 lần. Hãy đổi hướng."
                         consecutive_errors += 1
                         escalate_next = True
@@ -1490,8 +2029,10 @@ class VNPTBuilderAgent(BaseAgent):
                         if tc.id in prefetched_reads:
                             tool_text, imgs, ok, sp, sc = prefetched_reads[tc.id]
                         else:
+                            rem_rf = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             tool_text, imgs, ok, sp, sc = await self._unified_read_file(
                                 environment, client, models["swift"], instruction, args, failed_pdf_paths, summary_cache,
+                                remaining_sec=rem_rf,
                             )
                         total_in += sp
                         total_out += sc
@@ -1520,86 +2061,49 @@ class VNPTBuilderAgent(BaseAgent):
                         ):
                             tool_text += "\n[Gợi ý: nếu tệp chứa quy tắc/số liệu cần dùng lại, gọi pin_fact(key, fact) để không bị nén mất.]"
 
-                    elif fn_name == "start_job":
-                        job_cmd = str(args.get("command", ""))
-                        blocked_j, _ = _check_bash_guards(job_cmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
-                        if blocked_j:
-                            tool_text = blocked_j
+                    elif fn_name == "exec_python":
+                        rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+                        prev_muts = len(ws_index.mutations)
+                        tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
+                            environment,
+                            args,
+                            remaining_sec=rem_py,
+                            finalize_mode=finalize_mode,
+                            step_idx=step_idx,
+                            cmd_counter=cmd_counter,
+                            ws_index=ws_index,
+                            recent_sigs=recent_sigs,
+                            mutations_line_count=mutations_line_count,
+                        )
+                        noise_this = noise_py
+                        if ok_py:
+                            consecutive_errors = 0
+                            recent_err_outs.clear()
+                            if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
+                                pin_this = True
+                        else:
+                            consecutive_errors += 1
+
+                    elif fn_name == "extract_vision":
+                        rem_vis = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+                        tool_text, ok_vis, vpt, vct = await self._extract_vision(
+                            environment,
+                            client,
+                            models,
+                            args,
+                            remaining_sec=rem_vis,
+                            vision_cache=vision_cache,
+                        )
+                        total_in += vpt
+                        total_out += vct
+                        n_paths = len(args.get("paths") or []) if isinstance(args.get("paths"), list) else 0
+                        ws_index.record_action(step_idx, f"extract_vision ({n_paths}p) => {'OK' if ok_vis else 'ERR'}: {_result_gist(tool_text, 36)}")
+                        if ok_vis:
+                            consecutive_errors = 0
+                            pin_this = True
+                        else:
                             consecutive_errors += 1
                             noise_this = True
-                        else:
-                            job_counter += 1
-                            ok, tool_text, _ = await self._start_bg_job(
-                                environment,
-                                bg_jobs,
-                                job_counter,
-                                job_cmd,
-                                str(args.get("label", "") or ""),
-                                _safe_int(args.get("mem_mb_est"), 256),
-                            )
-                            consecutive_errors = 0 if ok else consecutive_errors + 1
-                            ws_index.record_action(step_idx, f"start_job {args.get('label') or ''} => {'OK' if ok else 'ERR'}: {_result_gist(tool_text, 34)}")
-
-                    elif fn_name == "check_jobs":
-                        jid_filter = str(args.get("job_id") or "").strip() or None
-                        tlines = max(10, min(_safe_int(args.get("tail_lines"), 80), 200))
-                        polled_done = await self._poll_bg_jobs(environment, bg_jobs, tail_lines=tlines)
-                        for ev in polled_done:
-                            ev.setdefault("done_step", step_idx)
-                        items = [bg_jobs[jid_filter]] if (jid_filter and jid_filter in bg_jobs) else list(bg_jobs.values())
-                        if not items:
-                            tool_text = "Không có tác vụ nền nào."
-                        else:
-                            lines = []
-                            for j in items:
-                                tail_txt = j.get("tail") or ""
-                                if j["status"] == "running":
-                                    trc, tout, _ = await self._exec(
-                                        environment,
-                                        f"tail -n {tlines} {shlex.quote(j['out_path'])} 2>/dev/null || true",
-                                        timeout_sec=8,
-                                    )
-                                    if trc == 0 and tout.strip():
-                                        tail_txt = tout.strip()
-                                lines.append(
-                                    f"- {j['id']} ({j['label'] or 'job'}) status={j['status']} rc={j.get('rc')} log={j['out_path']} tail={tail_txt[-600:]}"
-                                )
-                            tool_text = "\n".join(lines)
-                        ws_index.record_action(step_idx, f"check_jobs => {len(items)} job(s)")
-                        consecutive_errors = 0
-
-                    elif fn_name == "kill_job":
-                        jid = str(args.get("job_id", "")).strip()
-                        j = bg_jobs.get(jid)
-                        if not j:
-                            tool_text = f"Không tìm thấy tác vụ nền `{jid}`."
-                            consecutive_errors += 1
-                        else:
-                            await self._exec(environment, f"kill -TERM -{j['pid']} 2>/dev/null || kill -TERM {j['pid']} 2>/dev/null || true", timeout_sec=8)
-                            j["status"] = "killed"
-                            tool_text = f"Đã dừng tác vụ nền `{jid}` (pid={j['pid']})."
-                            ws_index.record_action(step_idx, f"kill_job {jid} => OK")
-                            consecutive_errors = 0
-
-                    elif fn_name == "run_parallel":
-                        remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                        cap = 10 if finalize_mode else 45
-                        tsec = _cap_timeout(args.get("timeout_sec"), remaining, default=min(40, cap), hard_cap=cap)
-                        oc = [cmd_counter]
-                        tool_text = await self._run_parallel(
-                            environment,
-                            list(args.get("commands") or []),
-                            tsec,
-                            step_idx=step_idx,
-                            ws_index=ws_index,
-                            failed_pdf_paths=failed_pdf_paths,
-                            global_pdf_tripped=global_pdf_tripped,
-                            completed_mutation_fps=completed_mutation_fps,
-                            uncertain_mutation_fps=uncertain_mutation_fps,
-                            overflow_counter=oc,
-                        )
-                        cmd_counter = oc[0]
-                        consecutive_errors = 0
 
                     elif fn_name == "run_bash":
                         cmd_counter += 1
@@ -1636,17 +2140,50 @@ class VNPTBuilderAgent(BaseAgent):
                             soft_api_err = _is_soft_html_or_api_error(rc, combined)
                             cmd_l = cmd.lower()
                             is_fnf = "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower()
-                            if (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf:
-                                _, ls_out, _ = await self._exec(
-                                    environment,
-                                    "find /app/output -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 6 | cut -d' ' -f2-; find /tmp -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 8 | cut -d' ' -f2-",
-                                    timeout_sec=5,
-                                )
-                                real_paths = [ln for ln in (ls_out or "").splitlines() if ln.strip()]
-                                ws_index.sync_real_files(real_paths, step_idx)
+                            check_mut_file = rc == 0 and any(tok in cmd_l for tok in ("python", "vnpt_kit", "post", "put", "patch", "delete"))
+                            need_file_sync = (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf
+                            if need_file_sync or check_mut_file:
+                                start_ml = max(1, mutations_line_count + 1)
+                                sync_parts: list[str] = []
+                                if need_file_sync:
+                                    sync_parts.append(
+                                        "find /app/output -type f -printf 'F=%T@ %p\\n' 2>/dev/null | sort -rn | head -n 6; "
+                                        "find /tmp -maxdepth 2 -type f -printf 'F=%T@ %p\\n' 2>/dev/null | sort -rn | head -n 8"
+                                    )
+                                if check_mut_file:
+                                    sync_parts.append(
+                                        f"if [ -f /tmp/vnpt_ws/mutations.jsonl ]; then tail -n +{start_ml} /tmp/vnpt_ws/mutations.jsonl 2>/dev/null | head -n 50 | sed 's/^/MUT=/'; fi"
+                                    )
+                                _, sync_out, _ = await self._exec(environment, "; ".join(sync_parts), timeout_sec=5)
+                                real_paths: list[str] = []
+                                bash_muts: list[str] = []
+                                for ln in (sync_out or "").splitlines():
+                                    if ln.startswith("F="):
+                                        parts_f = ln[2:].split(" ", 1)
+                                        if len(parts_f) == 2 and parts_f[1].strip():
+                                            real_paths.append(parts_f[1].strip())
+                                    elif ln.startswith("MUT="):
+                                        ml = ln[4:].strip()
+                                        if ml:
+                                            bash_muts.append(ml)
+                                if real_paths:
+                                    ws_index.sync_real_files(real_paths, step_idx)
                                 if is_fnf:
                                     tool_text += ws_index.file_hint()
                                     tool_text += ws_index.suggest_similar_paths(combined)
+                                if bash_muts:
+                                    mutations_line_count += len(bash_muts)
+                                    receipt_b = format_mutation_receipts("\n".join(bash_muts))
+                                    if receipt_b:
+                                        tool_text += f"\n{receipt_b}"
+                                    for ml in bash_muts:
+                                        try:
+                                            rec = json.loads(ml)
+                                            st = rec.get("status")
+                                            if isinstance(st, int) and 200 <= st < 400:
+                                                ws_index.record_mutation(step_idx, f"{rec.get('method', 'POST')} {rec.get('url', '')}", 0)
+                                        except ValueError:
+                                            pass
                             ws_index.record_action(step_idx, f"bash rc={rc} {cmd[:30]} => {_result_gist(combined, 42)}")
                             tool_text += _timeout_hint(cmd_l, rc)
                             tool_text += _error_hint(combined)
@@ -1833,31 +2370,52 @@ class VNPTBuilderAgent(BaseAgent):
                         if surf_probed and not has_gui_api:
                             tool_text = (
                                 "KHÔNG CÓ `gui_desktop` trong container này (`/app/.gui_token` không tồn tại khi dò đầu bài). "
-                                "Đừng gọi lại `gui_desktop` — hãy dùng `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
+                                "Đừng gọi lại `gui_desktop` — hãy dùng `exec_python` / `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
                             )
                             ws_index.record_action(step_idx, "gui_desktop blocked (no gui_token)")
                             consecutive_errors += 1
                             noise_this = True
                         else:
                             ws_index.record_gui_click(step_idx, args)
+                            cur_gui_xy = _extract_last_click_xy(args)
+                            raw_actions_g = args.get("actions")
+                            seq_g = [a for a in raw_actions_g if isinstance(a, dict)] if isinstance(raw_actions_g, list) and raw_actions_g else [args]
+                            need_shot_g = bool(args.get("take_screenshot", True)) or any(
+                                str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_g
+                            )
                             rem_gui = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             cap_gui = min(15.0 if finalize_mode else 45.0, rem_gui)
+                            raw_hash_g: list[str] = []
                             try:
-                                tool_text, data_url = await asyncio.wait_for(self._run_gui_desktop(environment, args), timeout=cap_gui)
+                                tool_text, data_url = await asyncio.wait_for(
+                                    self._run_gui_desktop(
+                                        environment,
+                                        args,
+                                        click_xy=cur_gui_xy or last_gui_click_xy,
+                                        raw_hash_out=raw_hash_g,
+                                    ),
+                                    timeout=cap_gui,
+                                )
                             except asyncio.TimeoutError:
                                 tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
                             if data_url:
-                                img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                                img_sig = raw_hash_g[0] if raw_hash_g else f"{len(data_url)}:{data_url[-64:]}"
                                 if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
                                     await asyncio.sleep(0.6)
+                                    settle_hash_g: list[str] = []
                                     try:
                                         _, settle_url = await asyncio.wait_for(
-                                            self._run_gui_desktop(environment, {"action": "screenshot", "take_screenshot": True}),
+                                            self._run_gui_desktop(
+                                                environment,
+                                                {"action": "screenshot", "take_screenshot": True},
+                                                click_xy=cur_gui_xy or last_gui_click_xy,
+                                                raw_hash_out=settle_hash_g,
+                                            ),
                                             timeout=10.0,
                                         )
                                         if settle_url:
                                             data_url = settle_url
-                                            img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                                            img_sig = settle_hash_g[0] if settle_hash_g else f"{len(data_url)}:{data_url[-64:]}"
                                     except asyncio.TimeoutError:
                                         pass
                                 pending_images.append(("gui_desktop_screenshot", data_url))
@@ -1870,7 +2428,13 @@ class VNPTBuilderAgent(BaseAgent):
                                         escalate_next = True
                                 else:
                                     gui_stuck_count = 0
+                                if cur_gui_xy is not None:
+                                    last_gui_click_xy = cur_gui_xy
                                 last_gui_sig, last_gui_img_sig = call_sig, img_sig
+                            elif not need_shot_g and not tool_text.startswith("gui_desktop lỗi"):
+                                consecutive_errors = 0
+                                if cur_gui_xy is not None:
+                                    last_gui_click_xy = cur_gui_xy
                             else:
                                 consecutive_errors += 1
 
@@ -1878,7 +2442,7 @@ class VNPTBuilderAgent(BaseAgent):
                         if surf_probed and not has_x11:
                             tool_text = (
                                 "KHÔNG CÓ `x11_gui` trong container này (biến môi trường `DISPLAY` trống khi dò đầu bài). "
-                                "Đừng gọi lại `x11_gui` — hãy dùng `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
+                                "Đừng gọi lại `x11_gui` — hãy dùng `exec_python` / `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
                             )
                             ws_index.record_action(step_idx, "x11_gui blocked (no DISPLAY)")
                             consecutive_errors += 1
@@ -1887,7 +2451,7 @@ class VNPTBuilderAgent(BaseAgent):
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             noise_indices.add(len(messages) - 1)
                             continue
-                        cur_xy = (int(args["x"]), int(args["y"])) if str(args.get("action") or "") in ("click", "double_click") and "x" in args and "y" in args else None
+                        cur_xy = _extract_last_click_xy(args)
                         if (
                             cur_xy is not None
                             and last_click_xy is not None
@@ -1905,25 +2469,47 @@ class VNPTBuilderAgent(BaseAgent):
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             continue
                         ws_index.record_gui_click(step_idx, args)
+                        raw_actions_x = args.get("actions")
+                        seq_x = [a for a in raw_actions_x if isinstance(a, dict)] if isinstance(raw_actions_x, list) and raw_actions_x else [args]
+                        need_shot_x = bool(args.get("take_screenshot", True)) or any(
+                            str(a.get("action") or a.get("type") or "") == "screenshot" for a in seq_x
+                        )
                         rem_x11 = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                         cap_x11 = min(15.0 if finalize_mode else 30.0, rem_x11)
+                        raw_hash_x: list[str] = []
                         try:
-                            tool_text, data_url = await asyncio.wait_for(self._run_x11_gui(environment, args), timeout=cap_x11)
+                            tool_text, data_url = await asyncio.wait_for(
+                                self._run_x11_gui(
+                                    environment,
+                                    args,
+                                    display=x11_display,
+                                    click_xy=cur_xy or last_click_xy,
+                                    raw_hash_out=raw_hash_x,
+                                ),
+                                timeout=cap_x11,
+                            )
                         except asyncio.TimeoutError:
                             tool_text, data_url = f"x11_gui lỗi (rc=124): Quá thời gian chờ ({int(cap_x11)}s)", None
                         if data_url:
                             is_action = bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"
-                            img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                            img_sig = raw_hash_x[0] if raw_hash_x else f"{len(data_url)}:{data_url[-64:]}"
                             if img_sig == last_gui_img_sig and is_action:
                                 await asyncio.sleep(0.6)
+                                settle_hash_x: list[str] = []
                                 try:
                                     _, settle_url = await asyncio.wait_for(
-                                        self._run_x11_gui(environment, {"action": "screenshot"}),
+                                        self._run_x11_gui(
+                                            environment,
+                                            {"action": "screenshot"},
+                                            display=x11_display,
+                                            click_xy=cur_xy or last_click_xy,
+                                            raw_hash_out=settle_hash_x,
+                                        ),
                                         timeout=10.0,
                                     )
                                     if settle_url:
                                         data_url = settle_url
-                                        img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                                        img_sig = settle_hash_x[0] if settle_hash_x else f"{len(data_url)}:{data_url[-64:]}"
                                 except asyncio.TimeoutError:
                                     pass
                             pending_images.append(("x11_screenshot", data_url))
@@ -1945,64 +2531,47 @@ class VNPTBuilderAgent(BaseAgent):
                             if cur_xy is not None:
                                 last_click_xy = cur_xy
                             last_gui_sig, last_gui_img_sig = call_sig, img_sig
+                        elif not need_shot_x and not tool_text.startswith("x11_gui lỗi"):
+                            consecutive_errors = 0
+                            if cur_xy is not None:
+                                last_click_xy = cur_xy
                         else:
                             consecutive_errors += 1
-
-                    elif fn_name == "escalate_reasoning":
-                        escalate_next = True
-                        tool_text = f"Đã chuyển bước tiếp theo sang `{models['pro']}`. Lý do: {args.get('reason', '')}"
 
                     elif fn_name == "finish":
                         summary = str(args.get("summary", ""))
                         remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
-                        if not finish_audit_used:
-                            finish_audit_used = True
-                            still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
-                            now_hashes = await self._snapshot_hashes(environment)
-                            changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
-                            out_check = await self._validate_outputs(environment, expected_outputs=expected_outputs)
-                            if (still_running and not finalize_mode) or changed or "ISSUES:" in out_check:
-                                tool_text = (
-                                    f"CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
-                                    f"- Tác vụ nền còn chạy: {', '.join(still_running) if still_running else 'không'}\n"
-                                    f"- Tệp gốc bị đổi/xóa: {changed[:10] if changed else 'không'}\n"
-                                    f"- Kiểm tra `/app/output`: {out_check}\n"
-                                    "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
-                                )
-                                ws_index.record_action(step_idx, f"finish => REJECTED ({_result_gist(out_check, 36)})")
-                                escalate_next = True
-                                pro_cooldown = 4
-                            elif active_model != models["pro"] and step_idx <= MAX_STEPS - 4 and remaining >= 45:
-                                pro_finish_bounces += 1
-                                tool_text = f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối trước khi chốt."
-                                ws_index.record_action(step_idx, "finish => bounce v-pro review")
-                                escalate_next = True
-                                pro_cooldown = 4
-                            else:
-                                tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}"
-                                ws_index.record_action(step_idx, "finish => ACCEPTED")
-                                should_finish = True
-                        elif (
-                            active_model != models["pro"]
-                            and pro_finish_bounces < 2
-                            and step_idx <= MAX_STEPS - 4
-                            and remaining >= 45
-                        ):
-                            pro_finish_bounces += 1
-                            out_check = await self._validate_outputs(environment, expected_outputs=expected_outputs)
-                            tool_text = (
-                                f"Chưa thể chốt từ `{active_model}`. Chuyển sang `v-pro` kiểm tra phân trang/quy chế và `/app/output` ({out_check}) trước khi chấp nhận `finish`."
-                            )
-                            ws_index.record_action(step_idx, "finish => bounce v-pro")
-                            escalate_next = True
-                            pro_cooldown = 4
-                        else:
-                            tool_text = f"Đã chấp nhận kết thúc: {summary}"
+                        accepted, tool_text, bounced_pro, finish_audit_bounces = await self._check_finish(
+                            environment,
+                            initial_hashes,
+                            expected_outputs,
+                            bg_jobs,
+                            summary=summary,
+                            finalize_mode=finalize_mode,
+                            active_model=active_model,
+                            pro_model=models["pro"],
+                            step_idx=step_idx,
+                            remaining_sec=remaining,
+                            finish_audit_bounces=finish_audit_bounces,
+                        )
+                        if accepted:
                             ws_index.record_action(step_idx, "finish => ACCEPTED")
                             should_finish = True
+                        else:
+                            ws_index.record_action(
+                                step_idx,
+                                "finish => bounce v-pro review" if bounced_pro else f"finish => REJECTED ({_result_gist(tool_text, 36)})",
+                            )
+                            escalate_next = True
+                            pro_cooldown = 2
+                            force_medium_next = True
                     else:
-                        tool_text = f"Công cụ không hợp lệ: {fn_name}"
+                        tool_text = (
+                            f"Công cụ `{fn_name}` không tồn tại. "
+                            "Hãy dùng `exec_python`, `run_bash`, `read_file`, `extract_vision`, `write_file`, `edit_file`, `pin_fact` hoặc `finish`."
+                        )
                         consecutive_errors += 1
+                        noise_this = True
 
                     traj_obs.append({"content": _truncate(tool_text, 1200)})
                     transcript_buf.append(_format_transcript_entry(step_idx, fn_name, args, tool_text))
@@ -2030,14 +2599,15 @@ class VNPTBuilderAgent(BaseAgent):
                     completion_tokens=ct,
                 )
 
-                for label, data_url in pending_images:
-                    messages.append({
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": f"Ảnh từ `{label}`:"},
-                            {"type": "image_url", "image_url": {"url": data_url}},
-                        ],
-                    })
+                if pending_images:
+                    img_parts: list[dict[str, Any]] = []
+                    for label, data_url in pending_images:
+                        img_parts.append({"type": "text", "text": f"Ảnh từ `{label}`:"})
+                        img_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+                    messages.append({"role": "user", "content": img_parts})
+                    last_turn_image_msgs = 1
+                else:
+                    last_turn_image_msgs = 0
 
                 if transcript_buf and not should_finish:
                     chunk: list[str] = []

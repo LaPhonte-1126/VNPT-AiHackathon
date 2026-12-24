@@ -11,7 +11,7 @@ ENV_PROBE_CMD = (
     "ls -la /app && ls -la /app/files 2>/dev/null || true; "
     "echo '___VNPT_ENV___'; "
     "python3 - <<'EOF'\n"
-    "import importlib.util, os, shutil\n"
+    "import collections, glob, importlib.util, json, os, shutil, subprocess, time, zipfile, xml.etree.ElementTree as ET\n"
     "cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if shutil.which(c)]\n"
     "no_cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if not shutil.which(c)]\n"
     "pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz') if importlib.util.find_spec(p)]\n"
@@ -19,7 +19,15 @@ ENV_PROBE_CMD = (
     "surf = []\n"
     "if os.path.exists('/app/.session'): surf.append('session=/app/.session')\n"
     "if os.path.exists('/app/.gui_token'): surf.append('gui_api=/app/.gui_token')\n"
-    "if os.environ.get('DISPLAY'): surf.append('x11=' + os.environ['DISPLAY'])\n"
+    "disp = (os.environ.get('DISPLAY') or '').strip()\n"
+    "if not disp:\n"
+    "  if os.path.exists('/tmp/.X11-unix/X99'): disp = ':99'\n"
+    "  else:\n"
+    "    xs = sorted(glob.glob('/tmp/.X11-unix/X*'))\n"
+    "    if xs:\n"
+    "      num = os.path.basename(xs[0]).lstrip('X')\n"
+    "      if num.isdigit(): disp = ':' + num\n"
+    "if disp: surf.append('x11=' + disp)\n"
     "print('CLI_OK=' + ','.join(cmds or ['none']))\n"
     "print('CLI_NO=' + ','.join(no_cmds or ['none']))\n"
     "print('PKG_OK=' + ','.join(pkgs or ['none']))\n"
@@ -39,45 +47,94 @@ ENV_PROBE_CMD = (
     "for dp, dns, fns in os.walk('/app'):\n"
     "  dns[:] = [d for d in sorted(dns) if not d.startswith('.') and d != 'output' and d != '__pycache__']\n"
     "  rel_depth = dp.count(os.sep) - '/app'.count(os.sep)\n"
-    "  if rel_depth >= 3: dns[:] = []\n"
+    "  if rel_depth >= 4: dns[:] = []\n"
     "  for fn in sorted(fns):\n"
     "    if fn.startswith('.'): continue\n"
     "    afiles.append(os.path.join(dp, fn))\n"
-    "    if len(afiles) >= 30: break\n"
-    "  if len(afiles) >= 30: break\n"
+    "    if len(afiles) >= 60: break\n"
+    "  if len(afiles) >= 60: break\n"
     "print('APP_FILES=' + '|'.join(afiles))\n"
-    "import json, subprocess, time, zipfile, xml.etree.ElementTree as ET\n"
+    "img_exts = ('.png', '.jpg', '.jpeg', '.webp')\n"
+    "img_files = [p for p in afiles if p.lower().endswith(img_exts)]\n"
+    "print(f'IMG_COUNT={len(img_files)}')\n"
+    "def _cln(s, n=180):\n"
+    "  t = ' '.join((s or '').replace('||', '|').split())\n"
+    "  return t[:n]\n"
     "schemas, t_start = [], time.monotonic()\n"
     "for fp in afiles:\n"
-    "  if len(schemas) >= 8 or (time.monotonic() - t_start) > 4.0: break\n"
+    "  if len(schemas) >= 16 or (time.monotonic() - t_start) > 4.5: break\n"
     "  fl = fp.lower()\n"
     "  try:\n"
+    "    sz_kb = max(1, (os.path.getsize(fp) + 1023) // 1024)\n"
     "    if fl.endswith('.xlsx') and zipfile.is_zipfile(fp):\n"
     "      with zipfile.ZipFile(fp) as zf:\n"
-    "        if 'xl/workbook.xml' in zf.namelist():\n"
+    "        znames = set(zf.namelist())\n"
+    "        if 'xl/workbook.xml' in znames:\n"
     "          root = ET.fromstring(zf.read('xl/workbook.xml'))\n"
-    "          names = [el.attrib.get('name','') for el in root.iter() if el.tag.endswith('}sheet') and el.attrib.get('name')]\n"
-    "          if names: schemas.append(f'{fp}: sheets=' + ','.join(names[:8]))\n"
+    "          ns_r = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'\n"
+    "          sh_els = [el for el in root.iter() if el.tag.endswith('}sheet') and el.attrib.get('name')]\n"
+    "          names = [el.attrib.get('name','') for el in sh_els]\n"
+    "          rcnt = ''\n"
+    "          if sh_els:\n"
+    "            rels = {}\n"
+    "            if 'xl/_rels/workbook.xml.rels' in znames:\n"
+    "              rr = ET.fromstring(zf.read('xl/_rels/workbook.xml.rels'))\n"
+    "              for rel in rr:\n"
+    "                tgt = rel.attrib.get('Target','').lstrip('/')\n"
+    "                if tgt and not tgt.startswith('xl/'): tgt = 'xl/' + tgt\n"
+    "                rels[rel.attrib.get('Id','')] = tgt\n"
+    "            first_tgt = rels.get(sh_els[0].attrib.get(f'{ns_r}id',''), 'xl/worksheets/sheet1.xml')\n"
+    "            if first_tgt in znames:\n"
+    "              raw_ws = zf.read(first_tgt)\n"
+    "              rcnt = f', r1={raw_ws.count(b\"<row\")}'\n"
+    "          if names: schemas.append(f'{fp} ({sz_kb}KB): sheets=' + _cln(','.join(names[:10]), 160) + rcnt)\n"
     "    elif fl.endswith(('.csv', '.tsv')):\n"
     "      with open(fp, 'r', encoding='utf-8-sig', errors='replace') as f:\n"
-    "        hdr = f.readline().strip()[:140]\n"
-    "        cnt = 1\n"
+    "        hdr = _cln(f.readline(), 120)\n"
+    "        smp = _cln(f.readline(), 120)\n"
+    "        cnt = (1 if hdr else 0) + (1 if smp else 0)\n"
     "        for _ in f:\n"
     "          cnt += 1\n"
     "          if cnt > 20000: break\n"
     "      cstr = f'{cnt}+' if cnt > 20000 else str(cnt)\n"
-    "      schemas.append(f'{fp}: ~{cstr} lines, hdr={hdr}')\n"
-    "    elif fl.endswith('.json') and os.path.getsize(fp) <= 262144:\n"
+    "      schemas.append(f'{fp} ({sz_kb}KB): ~{cstr}L, hdr={hdr}' + (f', sample={smp}' if smp else ''))\n"
+    "    elif fl.endswith('.json') and os.path.getsize(fp) <= 524288:\n"
     "      data = json.load(open(fp, encoding='utf-8-sig', errors='replace'))\n"
-    "      if isinstance(data, list): schemas.append(f'{fp}: json list[{len(data)}]')\n"
-    "      elif isinstance(data, dict): schemas.append(f'{fp}: json dict keys=' + ','.join(list(data.keys())[:8]))\n"
+    "      if isinstance(data, list):\n"
+    "        kstr = (', item_keys=' + ','.join(str(k) for k in list(data[0].keys())[:10])) if data and isinstance(data[0], dict) else ''\n"
+    "        schemas.append(f'{fp} ({sz_kb}KB): json list[{len(data)}]{_cln(kstr, 160)}')\n"
+    "      elif isinstance(data, dict):\n"
+    "        schemas.append(f'{fp} ({sz_kb}KB): json dict keys=' + _cln(','.join(str(k) for k in list(data.keys())[:10]), 160))\n"
+    "    elif fl.endswith('.xml') and os.path.getsize(fp) <= 524288:\n"
+    "      root = ET.parse(fp).getroot()\n"
+    "      rtag = root.tag.split('}', 1)[-1]\n"
+    "      cc = collections.Counter(ch.tag.split('}', 1)[-1] for ch in root)\n"
+    "      cstr = ','.join(f'{k}:{v}' for k, v in cc.most_common(8))\n"
+    "      schemas.append(f'{fp} ({sz_kb}KB): xml root={rtag}' + (f' children={cstr}' if cstr else ''))\n"
+    "    elif fl.endswith('.docx') and zipfile.is_zipfile(fp):\n"
+    "      with zipfile.ZipFile(fp) as zf:\n"
+    "        if 'word/document.xml' in zf.namelist():\n"
+    "          root = ET.fromstring(zf.read('word/document.xml'))\n"
+    "          ns_w = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'\n"
+    "          txt = ' '.join(''.join(x.text or '' for x in p.iter(f'{ns_w}t')).strip() for p in root.iter(f'{ns_w}p'))\n"
+    "          txt = _cln(txt, 250000)\n"
+    "          schemas.append(f'{fp} ({sz_kb}KB): docx {len(txt)}c, prev={txt[:250]}')\n"
     "    elif fl.endswith('.pdf') and shutil.which('pdfinfo'):\n"
-    "      r = subprocess.run(['pdfinfo', fp], capture_output=True, text=True, timeout=3)\n"
+    "      r = subprocess.run(['pdfinfo', fp], capture_output=True, text=True, timeout=2)\n"
+    "      pg = '?'\n"
     "      for ln in (r.stdout or '').splitlines():\n"
     "        if ln.startswith('Pages:'):\n"
-    "          schemas.append(f'{fp}: pdf {ln.split(\":\",1)[1].strip()}p'); break\n"
+    "          pg = ln.split(':', 1)[1].strip(); break\n"
+    "      note = ''\n"
+    "      if shutil.which('pdftotext') and (time.monotonic() - t_start) < 3.8:\n"
+    "        t1 = subprocess.run(['pdftotext', '-f', '1', '-l', '1', fp, '-'], capture_output=True, text=True, timeout=2)\n"
+    "        stxt = (t1.stdout or '').strip()\n"
+    "        note = ' SCANNED' if len(stxt) < 40 else (', prev=' + _cln(stxt, 120))\n"
+    "      schemas.append(f'{fp} ({sz_kb}KB): pdf {pg}p{note}')\n"
+    "    elif fl.endswith(img_exts):\n"
+    "      schemas.append(f'{fp}: img {sz_kb}KB')\n"
     "  except Exception: pass\n"
-    "if schemas: print('FILE_SCHEMA=' + ' || '.join(s[:140] for s in schemas))\n"
+    "if schemas: print('FILE_SCHEMA=' + ' || '.join(_cln(s, 360) for s in schemas))\n"
     "EOF"
 )
 
@@ -132,6 +189,44 @@ def _extract_probe_schema(raw: str) -> str:
     return ""
 
 
+def extract_probe_images(raw: str) -> list[str]:
+    """Return image file paths in /app discovered by ENV_PROBE_CMD (useful for batch extract_vision)."""
+    exts = (".png", ".jpg", ".jpeg", ".webp")
+    return [p for p in _extract_probe_files(raw) if p.lower().endswith(exts)]
+
+
+def extract_probe_dossier(raw: str) -> dict[str, Any]:
+    """Parse structured preflight dossier from ENV_PROBE_CMD output."""
+    probed, has_gui_api, has_x11 = _extract_probe_surfaces(raw)
+    files = _extract_probe_files(raw)
+    images = [p for p in files if p.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    x11_display = ""
+    img_count = len(images)
+    if "___VNPT_ENV___" in raw:
+        _, probe_part = raw.split("___VNPT_ENV___", 1)
+        for line in probe_part.splitlines():
+            if line.startswith("SURF="):
+                m = re.search(r"x11=([^,\s]+)", line)
+                if m:
+                    x11_display = m.group(1)
+            elif line.startswith("IMG_COUNT="):
+                try:
+                    img_count = int(line.split("=", 1)[1].strip())
+                except ValueError:
+                    pass
+    return {
+        "probed": probed,
+        "has_gui_api": has_gui_api,
+        "has_x11": has_x11,
+        "x11_display": x11_display,
+        "hosts": _extract_probe_hosts(raw),
+        "files": files,
+        "images": images,
+        "img_count": img_count,
+        "schema": _extract_probe_schema(raw),
+    }
+
+
 _OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s'\"`,;)\]>]+")
 
 
@@ -161,9 +256,11 @@ def _format_env_probe(raw: str) -> tuple[str, str, str]:
     pkg_no = kv.get("PKG_NO", "none")
     surf = kv.get("SURF", "?")
     hosts = kv.get("HOSTS", "none")
+    img_count = _safe_int(kv.get("IMG_COUNT"), 0)
     intro = (
         f"Môi trường có sẵn: công cụ=[{cli_ok}] | gói Python=[{pkg_ok}] | bề mặt=[{surf}]"
         + (f" | hosts=[{hosts}]" if hosts and hosts != "none" else "")
+        + (f" | ảnh=[{img_count}]" if img_count > 0 else "")
         + ".\n"
         f"KHÔNG có (đừng gọi thử): công cụ=[{cli_no}] | gói Python=[{pkg_no}]."
     )

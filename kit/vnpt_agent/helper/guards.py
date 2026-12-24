@@ -52,7 +52,7 @@ def _error_hint(combined: str) -> str:
     if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
     if "syntaxerror" in cl and 'file "<string>"' in cl:
-        return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy lưu bằng `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
+        return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy dùng `exec_python` hoặc `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
         return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `write_xlsx`, `search_files`, `http_forms`, `extract_tables`, `HttpSession`, `http_get`, `get_json`, `post_json`, `post_form`."
     return ""
@@ -189,6 +189,8 @@ def _select_route_v3(
     last_tool_args: dict[str, Any] | None,
 ) -> tuple[str, bool, bool]:
     mode = (route_mode or "balanced").strip().lower()
+    if mode not in ("pro", "balanced", "swift"):
+        mode = "balanced"
     if mode == "pro":
         return models["pro"], True, False
 
@@ -285,9 +287,44 @@ def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, An
         )
         if not has_edits and not str(args.get("target", "")):
             return True
+    if fn_name == "extract_vision":
+        paths = args.get("paths")
+        if not isinstance(paths, list) or not any(isinstance(p, str) and p.strip() for p in paths):
+            return True
     if fn_name == "run_parallel":
         cmds = args.get("commands")
         if not isinstance(cmds, list) or not cmds:
             return True
     return False
+
+
+def format_mutation_receipts(raw_jsonl: str, limit: int = 8) -> str:
+    """Summarize `/tmp/vnpt_ws/mutations.jsonl` receipts concisely for prompt grounding."""
+    if not raw_jsonl or not raw_jsonl.strip():
+        return ""
+    rows: list[dict[str, Any]] = []
+    for line in raw_jsonl.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    if not rows:
+        return ""
+    lines = ["[BIÊN LAI GHI DỮ LIỆU GẦN NHẤT]"]
+    for rec in rows[-max(1, limit):]:
+        step = rec.get("step", "?")
+        method = str(rec.get("method") or rec.get("op") or "WRITE").upper()
+        target = str(rec.get("url") or rec.get("target") or rec.get("path") or rec.get("cmd") or "")[:90]
+        status = rec.get("status")
+        if status is None:
+            status = rec.get("rc", "ok" if rec.get("ok") else "?")
+        note = str(rec.get("note") or rec.get("summary") or rec.get("id") or "").strip()[:80]
+        suffix = f" ({note})" if note else ""
+        lines.append(f"- [b{step}] {method} {target} -> {status}{suffix}")
+    return "\n".join(lines)
 

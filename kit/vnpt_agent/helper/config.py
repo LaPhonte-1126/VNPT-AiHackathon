@@ -6,7 +6,7 @@ import re
 MAX_TOOL_OUT_CHARS = 8000
 MAX_STEPS = 75
 TASK_SOFT_BUDGET_SEC = 540
-MAX_HISTORY_CHARS = 20000
+MAX_HISTORY_CHARS = 72000
 STEP_WARN_AT = 55
 RATE_LIMIT_BACKOFF_SEC = (3.0, 6.0, 12.0, 20.0, 30.0)
 POLICY_KEYWORDS = ("quy_che", "quy_uoc", "huong_dan", "phu_luc", "dieu_chinh", "yeu_cau", "mau_nhap", ".pdf")
@@ -68,6 +68,8 @@ REQUIRED_TOOL_ARGS_V4 = {
     **REQUIRED_TOOL_ARGS_V3,
     "start_job": "command",
     "kill_job": "job_id",
+    "exec_python": "code",
+    "extract_vision": "paths",
 }
 JOB_DIR = "/tmp/vnpt_jobs"
 TRANSCRIPT_PATH = "/tmp/vnpt_ws/transcript.jsonl"

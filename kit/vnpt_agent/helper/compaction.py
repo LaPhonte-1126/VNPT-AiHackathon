@@ -169,27 +169,29 @@ def _compact_messages(
     immutable_indices: set[int] | None = None,
     noise_indices: set[int] | None = None,
     keep_images: int = 1,
+    protect_last_image_msgs: int = 1,
 ) -> None:
     """4-tier deterministic compaction (0 extra tokens):
     - Tier 0 (immutable_indices): active pin_fact entries -> never shrunk unless extreme (>2000 chars).
-    - Tier 1 (pinned_indices): policy/PDF/schema & completed write/POST calls -> gentle cap (1200 / 500).
-    - Tier 2 (recent window): last 5 (normal) or 4 (aggressive) messages kept verbatim;
-      images strictly capped to `keep_images` newest across the entire history.
-    - Tier 3 (noise_indices): failed/truncated/recon commands -> aggressively shrunk to 180 chars.
+    - Tier 1 (pinned_indices): policy/PDF/schema & completed write/POST calls -> gentle cap (2800 / 1200).
+    - Tier 2 (recent window): last 10 (normal) or 5 (aggressive) messages kept verbatim;
+      images capped to `max(keep_images, protect_last_image_msgs)` newest across history (0 if keep_images <= 0).
+    - Tier 3 (noise_indices): failed/truncated/recon commands -> aggressively shrunk to 240 chars.
     - Old assistant tool_calls (long inline Python/file bodies) are slimmed to valid compact JSON.
     """
     pinned = pinned_indices or set()
     immutable = immutable_indices or set()
     noise = noise_indices or set()
 
-    # Always keep only the newest `keep_images` image_url parts across history (even outside cutoff)
+    # Keep only the newest `effective_keep` image_url messages across history (protecting multi-image turns).
+    effective_keep = max(keep_images, protect_last_image_msgs) if keep_images > 0 else 0
     image_positions: list[int] = []
     for idx, msg in enumerate(messages):
         content = msg.get("content")
         if msg.get("role") == "user" and isinstance(content, list):
             if any(part.get("type") == "image_url" for part in content):
                 image_positions.append(idx)
-    stale_image_idxs = set(image_positions[:-keep_images]) if keep_images > 0 else set(image_positions)
+    stale_image_idxs = set(image_positions[:-effective_keep]) if effective_keep > 0 else set(image_positions)
     for idx in stale_image_idxs:
         content = messages[idx]["content"]
         messages[idx]["content"] = [
@@ -199,9 +201,9 @@ def _compact_messages(
             for part in content
         ]
 
-    keep_recent = 3 if aggressive else 5
+    keep_recent = 5 if aggressive else 10
     cutoff = max(2, len(messages) - keep_recent)
-    arg_cap = 200 if aggressive else 400
+    arg_cap = 200 if aggressive else 600
     for idx in range(2, cutoff):
         if idx in immutable:
             msg = messages[idx]
@@ -229,11 +231,27 @@ def _compact_messages(
             if idx in noise:
                 cap, tier = 240, "noise"
             elif idx in pinned:
-                cap, tier = (1200 if aggressive else 1800), "pinned"
+                cap, tier = (1200 if aggressive else 2800), "pinned"
             else:
-                cap, tier = (260 if aggressive else 480), "normal"
+                cap, tier = (260 if aggressive else 800), "normal"
             if len(content) > cap:
                 msg["content"] = _compact_tool_output(content, cap, tier)
+
+
+def _copy_message_shallow(msg: dict[str, Any]) -> dict[str, Any]:
+    """Copy a message dict (plus tool_calls/function dicts and content list) so compaction cannot mutate originals."""
+    copied = dict(msg)
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, list):
+        copied["tool_calls"] = [
+            {**tc, "function": dict(tc["function"])}
+            if isinstance(tc, dict) and isinstance(tc.get("function"), dict)
+            else (dict(tc) if isinstance(tc, dict) else tc)
+            for tc in tcs
+        ]
+    if isinstance(msg.get("content"), list):
+        copied["content"] = list(msg["content"])
+    return copied
 
 
 def _build_windowed_messages(
@@ -242,9 +260,9 @@ def _build_windowed_messages(
     immutable_indices: set[int],
     pinned_indices: set[int],
     ledger: list[str] | None = None,
-    max_messages: int = 18,
-    keep_recent_turns: int = 5,
-    max_pinned_tool_msgs: int = 4,
+    max_messages: int = 44,
+    keep_recent_turns: int = 8,
+    max_pinned_tool_msgs: int = 8,
 ) -> list[dict[str, Any]]:
     """Build a bounded-size view of `messages` keeping tool_call/tool pairs intact.
 
@@ -294,7 +312,7 @@ def _build_windowed_messages(
     for gi, grp in enumerate(groups):
         if gi in keep_group_idxs:
             for idx in grp:
-                out.append(messages[idx])
+                out.append(_copy_message_shallow(messages[idx]))
         else:
             dropped += len(grp)
     if dropped > 0 and len(out) >= 2:
