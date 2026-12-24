@@ -990,9 +990,20 @@ def _check_bash_guards(
     return None, mut_fp
 
 
+def _result_gist(text: str, limit: int = 48) -> str:
+    """Compact 1-line result snippet for action ledger (0 LLM tokens)."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if lines and lines[0].startswith("exit_code=") and len(lines) > 1:
+        lines = lines[1:]
+    s = re.sub(r"\s+", " ", " | ".join(lines[:2])).strip()
+    return (s[:limit - 1] + "…") if len(s) > limit else s
+
+
 def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, Any]) -> bool:
     if finish_reason == "length":
         return True
+    if fn_name == "pin_fact" and bool(args.get("delete")):
+        return not str(args.get("key", "")).strip()
     req = REQUIRED_TOOL_ARGS_V4.get(fn_name)
     if req and not str(args.get(req, "")).strip():
         return True
@@ -1870,6 +1881,7 @@ class VNPTBuilderAgent(BaseAgent):
         global_pdf_tripped: bool = False,
         completed_mutation_fps: set[str] | None = None,
         uncertain_mutation_fps: set[str] | None = None,
+        overflow_counter: list[int] | None = None,
     ) -> str:
         probe = await self._probe_resources(env)
         max_c = min(4, max(2, int(probe.get("cpu_count", 2))))
@@ -1905,7 +1917,24 @@ class VNPTBuilderAgent(BaseAgent):
                     umut.add(mut_fp)
                 elif rc == 0 and not mut_fp and HTTP_READ_RE.search(cmd) and umut:
                     umut.clear()
-                return f"--- [{idx}] rc={rc} ---\n{_truncate(body, 1800)}"
+                extra_p = _error_hint(body)
+                if ws_index is not None and ("filenotfounderror" in body.lower() or "no such file or directory" in body.lower()):
+                    extra_p += ws_index.suggest_similar_paths(body)
+                shown = body
+                if len(body) > 1800:
+                    if overflow_counter is not None and "/tmp/cmd_out_" not in cmd:
+                        overflow_counter[0] += 1
+                        ov_path = f"/tmp/cmd_out_{overflow_counter[0]}.txt"
+                        trunc_note = f" (đã cắt 200000/{len(body)} ký tự)" if len(body) > 200000 else ""
+                        await self._upload_text(env, ov_path, body[:200000])
+                        if ws_index is not None:
+                            ws_index.record_overflow(ov_path, len(body))
+                        shown = _truncate(body, 1800) + f"\n(Bản đầy đủ{trunc_note} tại {ov_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
+                    else:
+                        shown = _truncate(body, 1800)
+                if ws_index is not None:
+                    ws_index.record_action(step_idx, f"par[{idx}] rc={rc} {cmd[:24]} => {_result_gist(body, 36)}")
+                return f"--- [{idx}] rc={rc} ---\n{shown}{extra_p}"
 
         results = await asyncio.gather(*(_one(i + 1, c) for i, c in enumerate(cmds)))
         return f"PARALLEL_DONE count={len(cmds)} concurrency={max_c}\n" + "\n".join(results)
@@ -2138,9 +2167,9 @@ class VNPTBuilderAgent(BaseAgent):
                 idx_block = ws_index.render()
                 if idx_block:
                     transient_parts.append(idx_block)
-                if ws_index.ledger and len(messages) > 18:
-                    tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-12:])[:900]
-                    transient_parts.append(f"[Nhật ký thao tác gần nhất — không lặp lại]:\n{tail_ledger}")
+                if ws_index.ledger and len(messages) > 10:
+                    tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-10:])[:900]
+                    transient_parts.append(f"[Tóm tắt đã làm => kết quả gần nhất]:\n{tail_ledger}")
                 view_messages = _build_windowed_messages(
                     messages,
                     immutable_indices=immutable_indices,
@@ -2322,25 +2351,41 @@ class VNPTBuilderAgent(BaseAgent):
                     noise_this = False
 
                     if fn_name == "pin_fact":
-                        raw_fact = str(args.get("fact", "")).strip()
-                        fact = raw_fact[:PIN_FACT_MAX_CHARS]
                         pkey = str(args.get("key", "") or "").strip().lower()
-                        if fact:
+                        if bool(args.get("delete")):
                             if pkey and pkey in pinned_key_to_idx:
-                                old_idx = pinned_key_to_idx[pkey]
+                                old_idx = pinned_key_to_idx.pop(pkey)
                                 immutable_indices.discard(old_idx)
                                 noise_indices.add(old_idx)
                                 if 0 <= old_idx < len(messages):
-                                    messages[old_idx]["content"] = f"[pin_fact cũ cho key='{pkey}' đã được thay thế]"
-                            pinned_facts.append(fact)
-                            ws_index.record_pin_key(pkey)
-                            immutable_this = True
-                        trunc_note = (
-                            f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
-                            if len(raw_fact) > PIN_FACT_MAX_CHARS else ""
-                        )
-                        tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}"
-                        consecutive_errors = 0
+                                    messages[old_idx]["content"] = f"[pin_fact cho key='{pkey}' đã bị xóa]"
+                                ws_index.pin_keys = [k for k in ws_index.pin_keys if k != pkey]
+                                tool_text = f"Đã xóa pin_fact key='{pkey}'."
+                                ws_index.record_action(step_idx, f"pin_fact del '{pkey}' => OK")
+                            else:
+                                tool_text = f"Không tìm thấy pin_fact key='{pkey}' để xóa."
+                                ws_index.record_action(step_idx, f"pin_fact del '{pkey}' => miss")
+                            consecutive_errors = 0
+                        else:
+                            raw_fact = str(args.get("fact", "")).strip()
+                            fact = raw_fact[:PIN_FACT_MAX_CHARS]
+                            if fact:
+                                if pkey and pkey in pinned_key_to_idx:
+                                    old_idx = pinned_key_to_idx[pkey]
+                                    immutable_indices.discard(old_idx)
+                                    noise_indices.add(old_idx)
+                                    if 0 <= old_idx < len(messages):
+                                        messages[old_idx]["content"] = f"[pin_fact cũ cho key='{pkey}' đã được thay thế]"
+                                pinned_facts.append(fact)
+                                ws_index.record_pin_key(pkey)
+                                immutable_this = True
+                            trunc_note = (
+                                f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
+                                if len(raw_fact) > PIN_FACT_MAX_CHARS else ""
+                            )
+                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}"
+                            ws_index.record_action(step_idx, f"pin_fact '{pkey or 'default'}' => {_result_gist(fact, 38)}")
+                            consecutive_errors = 0
 
                     elif fn_name == "read_file":
                         rp = str(args.get("path", "")).strip()
@@ -2352,7 +2397,7 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                         total_in += sp
                         total_out += sc
-                        ws_index.record_action(step_idx, f"read_file {rp} -> {'OK' if ok else 'ERR'}")
+                        ws_index.record_action(step_idx, f"read_file {os.path.basename(rp) or rp} => {'OK' if ok else 'ERR'}: {_result_gist(tool_text, 40)}")
                         for lbl, du in imgs:
                             pending_images.append((lbl, du))
                             saw_image_next = True
@@ -2386,6 +2431,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 _safe_int(args.get("mem_mb_est"), 256),
                             )
                             consecutive_errors = 0 if ok else consecutive_errors + 1
+                            ws_index.record_action(step_idx, f"start_job {args.get('label') or ''} => {'OK' if ok else 'ERR'}: {_result_gist(tool_text, 34)}")
 
                     elif fn_name == "check_jobs":
                         jid_filter = str(args.get("job_id") or "").strip() or None
@@ -2399,6 +2445,7 @@ class VNPTBuilderAgent(BaseAgent):
                             for j in items:
                                 lines.append(f"- {j['id']} ({j['label'] or 'job'}) status={j['status']} rc={j.get('rc')} tail={(j.get('tail') or '')[:300]}")
                             tool_text = "\n".join(lines)
+                        ws_index.record_action(step_idx, f"check_jobs => {len(items)} job(s)")
                         consecutive_errors = 0
 
                     elif fn_name == "kill_job":
@@ -2411,12 +2458,14 @@ class VNPTBuilderAgent(BaseAgent):
                             await self._exec(environment, f"kill -TERM -{j['pid']} 2>/dev/null || kill -TERM {j['pid']} 2>/dev/null || true", timeout_sec=8)
                             j["status"] = "killed"
                             tool_text = f"Đã dừng tác vụ nền `{jid}` (pid={j['pid']})."
+                            ws_index.record_action(step_idx, f"kill_job {jid} => OK")
                             consecutive_errors = 0
 
                     elif fn_name == "run_parallel":
                         remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
                         cap = 10 if finalize_mode else 45
                         tsec = _cap_timeout(args.get("timeout_sec"), remaining, default=min(40, cap), hard_cap=cap)
+                        oc = [cmd_counter]
                         tool_text = await self._run_parallel(
                             environment,
                             list(args.get("commands") or []),
@@ -2427,7 +2476,9 @@ class VNPTBuilderAgent(BaseAgent):
                             global_pdf_tripped=global_pdf_tripped,
                             completed_mutation_fps=completed_mutation_fps,
                             uncertain_mutation_fps=uncertain_mutation_fps,
+                            overflow_counter=oc,
                         )
+                        cmd_counter = oc[0]
                         consecutive_errors = 0
 
                     elif fn_name == "run_bash":
@@ -2476,7 +2527,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if is_fnf:
                                     tool_text += ws_index.file_hint()
                                     tool_text += ws_index.suggest_similar_paths(combined)
-                            ws_index.record_action(step_idx, f"bash rc={rc}: {cmd[:60]}")
+                            ws_index.record_action(step_idx, f"bash rc={rc} {cmd[:30]} => {_result_gist(combined, 42)}")
                             tool_text += _timeout_hint(cmd_l, rc)
                             tool_text += _error_hint(combined)
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
@@ -2564,7 +2615,7 @@ class VNPTBuilderAgent(BaseAgent):
                                                 uncertain_mutation_fps.clear()
                                             if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
                                                 failed_pdf_paths.update(_extract_pdf_paths(vcmd))
-                                            ws_index.record_action(step_idx, f"verify rc={vrc}: {vcmd[:50]}")
+                                            ws_index.record_action(step_idx, f"verify rc={vrc} {vcmd[:30]} => {_result_gist(vbody, 40)}")
                                             extra_v = _error_hint(vbody)
                                             if "filenotfounderror" in vbody.lower() or "no such file or directory" in vbody.lower():
                                                 extra_v += ws_index.suggest_similar_paths(vbody)
@@ -2633,7 +2684,7 @@ class VNPTBuilderAgent(BaseAgent):
                                                 uncertain_mutation_fps.clear()
                                             if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
                                                 failed_pdf_paths.update(_extract_pdf_paths(vcmd))
-                                            ws_index.record_action(step_idx, f"verify rc={vrc}: {vcmd[:50]}")
+                                            ws_index.record_action(step_idx, f"verify rc={vrc} {vcmd[:30]} => {_result_gist(vbody, 40)}")
                                             extra_v = _error_hint(vbody)
                                             if "filenotfounderror" in vbody.lower() or "no such file or directory" in vbody.lower():
                                                 extra_v += ws_index.suggest_similar_paths(vbody)
@@ -2653,8 +2704,10 @@ class VNPTBuilderAgent(BaseAgent):
                             pending_images.append((p, data_url))
                             saw_image_next = True
                             consecutive_errors = 0
+                            ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => OK")
                         else:
                             consecutive_errors += 1
+                            ws_index.record_action(step_idx, f"view_image {os.path.basename(p) or p} => ERR")
 
                     elif fn_name == "gui_desktop":
                         if surf_probed and not has_gui_api:
@@ -2796,15 +2849,18 @@ class VNPTBuilderAgent(BaseAgent):
                                     f"- Kiểm tra `/app/output`: {out_check}\n"
                                     "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
                                 )
+                                ws_index.record_action(step_idx, f"finish => REJECTED ({_result_gist(out_check, 36)})")
                                 escalate_next = True
                                 pro_cooldown = 4
                             elif active_model != models["pro"] and step_idx <= MAX_STEPS - 4 and remaining >= 45:
                                 pro_finish_bounces += 1
                                 tool_text = f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối trước khi chốt."
+                                ws_index.record_action(step_idx, "finish => bounce v-pro review")
                                 escalate_next = True
                                 pro_cooldown = 4
                             else:
                                 tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}"
+                                ws_index.record_action(step_idx, "finish => ACCEPTED")
                                 should_finish = True
                         elif (
                             active_model != models["pro"]
@@ -2817,10 +2873,12 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text = (
                                 f"Chưa thể chốt từ `{active_model}`. Chuyển sang `v-pro` kiểm tra phân trang/quy chế và `/app/output` ({out_check}) trước khi chấp nhận `finish`."
                             )
+                            ws_index.record_action(step_idx, "finish => bounce v-pro")
                             escalate_next = True
                             pro_cooldown = 4
                         else:
                             tool_text = f"Đã chấp nhận kết thúc: {summary}"
+                            ws_index.record_action(step_idx, "finish => ACCEPTED")
                             should_finish = True
                     else:
                         tool_text = f"Công cụ không hợp lệ: {fn_name}"

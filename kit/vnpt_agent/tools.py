@@ -175,14 +175,15 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "pin_fact",
-            "description": "Ghim ngắn gọn quy tắc/ràng buộc/trạng thái quan trọng (tối đa 1200 ký tự) để luôn giữ nguyên trong bộ nhớ làm việc dù lịch sử bị nén. Truyền `key` giống nhau để ghi đè bản ghi cũ; dùng nhiều `key` khác nhau nếu cần lưu nhiều nhóm quy tắc.",
+            "description": "Ghim ngắn gọn quy tắc/ràng buộc/trạng thái quan trọng (tối đa 1200 ký tự) để luôn giữ nguyên trong bộ nhớ làm việc dù lịch sử bị nén. Truyền `key` giống nhau để ghi đè bản ghi cũ; đặt `delete=true` kèm `key` để xóa hẳn bản ghi.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "fact": {"type": "string", "description": "Nội dung quy tắc/sự kiện cần ghim."},
-                    "key": {"type": "string", "description": "Khóa tùy chọn (vd: encoding, policy, schema) để ghi đè bản ghi cũ cùng khóa."},
+                    "key": {"type": "string", "description": "Khóa tùy chọn (vd: encoding, policy, schema) để ghi đè hoặc xóa bản ghi cũ cùng khóa."},
+                    "delete": {"type": "boolean", "description": "True để xóa hẳn bản ghi theo `key`."},
                 },
-                "required": ["fact"],
+                "required": [],
             },
         },
     },
