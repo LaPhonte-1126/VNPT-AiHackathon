@@ -167,6 +167,30 @@ def _extract_last_click_xy(args: dict[str, Any]) -> tuple[int, int] | None:
     return last_xy
 
 
+def _count_gui_row_band_hits(
+    cur_xy: tuple[int, int] | None,
+    recent_gui_states: list[tuple[str, str, tuple[int, int] | None]],
+    *,
+    window: int = 6,
+    y_tol: int = 10,
+    x_tol: int = 260,
+) -> int:
+    """Detect horizontal click sliding along the same table row (evading ±15px 2D guard)."""
+    if cur_xy is None:
+        return 0
+    hits = 0
+    xs: set[int] = {cur_xy[0]}
+    for _, _, st_xy in recent_gui_states[-window:]:
+        if (
+            st_xy is not None
+            and abs(cur_xy[1] - st_xy[1]) <= y_tol
+            and abs(cur_xy[0] - st_xy[0]) <= x_tol
+        ):
+            hits += 1
+            xs.add(st_xy[0])
+    return hits if len(xs) >= 2 else 0
+
+
 _X11_KEY_ALIASES: dict[str, str] = {
     "enter": "Return",
     "return": "Return",
@@ -2092,6 +2116,9 @@ class VNPTBuilderAgent(BaseAgent):
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         consec_single_scroll = 0
+        single_bash_streak = 0
+        single_gui_streak = 0
+        plan_nudge_sent = False
         last_gui_nav_only = False
         gui_stuck_count = 0
         unchanged_img_count = 0
@@ -2346,6 +2373,24 @@ class VNPTBuilderAgent(BaseAgent):
                 if ws_index.ledger and len(messages) > 6:
                     tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-14:])[:1300]
                     transient_parts.append(f"[Tóm tắt đã làm => kết quả gần nhất]:\n{tail_ledger}")
+                if step_idx >= 4 and "plan" not in ws_index.pin_keys and not plan_nudge_sent and not finalize_mode:
+                    plan_nudge_sent = True
+                    transient_parts.append(
+                        "[GỢI Ý LẬP KẾ HOẠCH]: Chưa có `key='plan'`. Trong lượt này hãy gọi "
+                        "`pin_fact(key='plan', fact='1) [ ] ... 2) [ ] ...')` liệt kê rõ mục tiêu + cách làm nhanh nhất "
+                        "(gom `actions=[...]` trên GUI / 1 script `exec_python` trên CLI/API) kèm thao tác tiếp theo."
+                    )
+                if single_bash_streak >= 4 and (single_bash_streak - 4) % 3 == 0 and not finalize_mode:
+                    transient_parts.append(
+                        f"[TRÁNH DÒ LẺ]: Đã gọi lẻ `run_bash` {single_bash_streak} bước liên tiếp. "
+                        "Hãy gộp toàn bộ bước dò/xử lý còn lại vào 1 script `exec_python` hoặc `run_parallel`."
+                    )
+                if single_gui_streak >= 5 and (single_gui_streak - 5) % 4 == 0 and not finalize_mode:
+                    transient_parts.append(
+                        f"[TRÁNH CLICK ĐƠN LẺ]: Đã bấm GUI đơn lẻ {single_gui_streak} bước liên tiếp. "
+                        "Hãy cập nhật `key='plan'` (`[x]`/`[ ]`), gom chuỗi chắc chắn vào `actions=[...]`, "
+                        "hoặc dùng phím tắt (`Ctrl+F` tìm mã rồi `Enter`/`Tab`, `PageDown`/`Home`) thay vì mò tọa độ."
+                    )
                 view_messages = _build_windowed_messages(
                     messages,
                     immutable_indices=immutable_indices,
@@ -3040,11 +3085,19 @@ class VNPTBuilderAgent(BaseAgent):
                                         pingpong_hits_g += 1
                                         if last_gui_img_sig is not None and st_img == last_gui_img_sig:
                                             same_state_hits_g += 1
-                            if same_state_hits_g >= 2 or pingpong_hits_g >= 4:
-                                tool_text = (
-                                    f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {max(same_state_hits_g, pingpong_hits_g)} lần "
-                                    "(trùng màn hình hoặc lặp qua lại). Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
-                                )
+                            row_band_hits_g = _count_gui_row_band_hits(cur_gui_xy, recent_gui_states)
+                            if same_state_hits_g >= 2 or pingpong_hits_g >= 4 or row_band_hits_g >= 4:
+                                if row_band_hits_g >= 4 and same_state_hits_g < 2 and pingpong_hits_g < 4:
+                                    tool_text = (
+                                        f"CHẶN LẶP DÒNG `y≈{cur_gui_xy[1]}` ({row_band_hits_g}/6 lượt gần nhất trượt ngang quanh cùng dòng ±10px). "
+                                        "Không đổi `x` mò trên dòng này nữa: (1) dùng `Ctrl+F` gõ mã phiếu/nút rồi `Enter`/`Tab`; "
+                                        "(2) hoặc cuộn nhẹ / chụp màn hình kiểm tra lại tọa độ `y` thật (thường lệch dòng). Cập nhật `key='plan'` trước khi thử hướng mới."
+                                    )
+                                else:
+                                    tool_text = (
+                                        f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {max(same_state_hits_g, pingpong_hits_g)} lần "
+                                        "(trùng màn hình hoặc lặp qua lại). Hãy đổi sang phím `PageDown`/`End`/`Ctrl+F`/`Tab`, gộp `actions`, hoặc kiểm tra cửa sổ/tab khác."
+                                    )
                                 ws_index.record_gui_click(step_idx, args, outcome="CHẶN LẶP", is_noop_or_loop=True)
                                 ws_index.record_action(step_idx, f"gui_desktop blocked repeat {cur_gui_xy}")
                                 escalate_next = True
@@ -3164,9 +3217,11 @@ class VNPTBuilderAgent(BaseAgent):
                                     pingpong_hits_x += 1
                                     if last_gui_img_sig is not None and st_img == last_gui_img_sig:
                                         same_state_hits_x += 1
+                        row_band_hits_x = _count_gui_row_band_hits(cur_xy, recent_gui_states)
                         if (
                             same_state_hits_x >= 2
                             or pingpong_hits_x >= 4
+                            or row_band_hits_x >= 4
                             or (
                                 cur_xy is not None
                                 and last_click_xy is not None
@@ -3175,10 +3230,16 @@ class VNPTBuilderAgent(BaseAgent):
                                 and abs(cur_xy[1] - last_click_xy[1]) <= 15
                             )
                         ):
-                            tool_text = (
-                                f"CHẶN CLICK LẶP X11: ảnh không đổi hoặc lặp qua lại quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, pingpong_hits_x, unchanged_img_count)}). "
-                                "Hãy dùng phím mũi tên/PageDown/Tab/Enter, cuộn, hoặc kiểm tra cửa sổ đang active (`xdotool getactivewindow`)."
-                            )
+                            if row_band_hits_x >= 4 and same_state_hits_x < 2 and pingpong_hits_x < 4:
+                                tool_text = (
+                                    f"CHẶN LẶP DÒNG X11 `y≈{cur_xy[1]}` ({row_band_hits_x}/6 lượt gần nhất trượt ngang quanh cùng dòng ±10px). "
+                                    "Không đổi `x` mò trên dòng này nữa — dùng `Ctrl+F`, `Tab`+`Enter`, `PageDown` hoặc kiểm tra lại tọa độ `y` thật."
+                                )
+                            else:
+                                tool_text = (
+                                    f"CHẶN CLICK LẶP X11: ảnh không đổi hoặc lặp qua lại quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, pingpong_hits_x, unchanged_img_count)}). "
+                                    "Hãy dùng phím mũi tên/PageDown/Tab/Enter, cuộn, hoặc kiểm tra cửa sổ đang active (`xdotool getactivewindow`)."
+                                )
                             ws_index.record_gui_click(step_idx, args, outcome="CHẶN LẶP", is_noop_or_loop=True)
                             ws_index.record_action(step_idx, f"x11_gui blocked repeat {cur_xy or last_click_xy}")
                             escalate_next = True
@@ -3467,6 +3528,30 @@ class VNPTBuilderAgent(BaseAgent):
                     prompt_tokens=pt,
                     completion_tokens=ct,
                 )
+
+                # Update anti-greedy streak counters from executed tool calls
+                _step_fns = [tc.get("function_name", "") for tc in traj_tcs]
+                if len(_step_fns) == 1 and _step_fns[0] == "run_bash":
+                    single_bash_streak += 1
+                elif any(fn in ("exec_python", "run_parallel", "start_job") for fn in _step_fns):
+                    single_bash_streak = 0
+                if any(
+                    fn == "pin_fact" and str((tc.get("arguments") or {}).get("key", "")).strip().lower() == "plan"
+                    for fn, tc in zip(_step_fns, traj_tcs)
+                ):
+                    single_bash_streak = 0
+                    single_gui_streak = 0
+                _gui_tcs = [tc for fn, tc in zip(_step_fns, traj_tcs) if fn in ("gui_desktop", "x11_gui")]
+                if _gui_tcs:
+                    _g_args = _gui_tcs[0].get("arguments") or {}
+                    _g_acts = _g_args.get("actions") if isinstance(_g_args.get("actions"), list) else None
+                    _g_act_name = str(_g_args.get("action") or _g_args.get("type") or "").strip().lower()
+                    if len(_gui_tcs) == 1 and not (_g_acts and len(_g_acts) >= 2) and _g_act_name not in ("screenshot", "key"):
+                        single_gui_streak += 1
+                    else:
+                        single_gui_streak = 0
+                elif any(fn in ("exec_python", "run_bash", "finish") for fn in _step_fns):
+                    single_gui_streak = 0
 
                 if pending_images:
                     img_parts: list[dict[str, Any]] = []
