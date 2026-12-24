@@ -823,6 +823,70 @@ class HttpSession:
             except ValueError:
                 return e.code, txt
 
+    def get_all_pages(
+        self,
+        url: str,
+        items_key: str = "items",
+        limit: int = 100,
+        max_pages: int = 100,
+        timeout: int = 20,
+    ) -> tuple[int, list[Any]]:
+        """Auto-fetch all pages (supports nextOffset, offset/total, page/total, next)."""
+        def _with_params(base: str, updates: dict[str, Any]) -> str:
+            parsed = urllib.parse.urlsplit(base)
+            qs = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
+            for k, v in updates.items():
+                qs[str(k)] = str(v)
+            return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(qs), parsed.fragment))
+
+        all_items: list[Any] = []
+        offset = 0
+        page = 1
+        next_url: str | None = _with_params(url, {"limit": limit, "offset": 0})
+        last_status = 0
+        for _ in range(max_pages):
+            if not next_url:
+                break
+            st, data = self.get_json(next_url, timeout=timeout)
+            last_status = st
+            if st >= 400 or isinstance(data, str):
+                return st, all_items
+            if isinstance(data, list):
+                all_items.extend(data)
+                break
+            if not isinstance(data, dict):
+                break
+            batch = data.get(items_key)
+            if not isinstance(batch, list):
+                for alt_key in ("items", "data", "results", "rows"):
+                    if isinstance(data.get(alt_key), list):
+                        batch = data[alt_key]
+                        break
+            if not isinstance(batch, list) or not batch:
+                break
+            all_items.extend(batch)
+            total = data.get("total")
+            if data.get("nextOffset") is not None:
+                no = int(data["nextOffset"])
+                if no <= offset:
+                    break
+                offset = no
+                next_url = _with_params(url, {"limit": limit, "offset": offset})
+            elif isinstance(data.get("next"), str) and data["next"].strip():
+                next_url = urllib.parse.urljoin(next_url, data["next"].strip())
+            elif total is not None and len(all_items) < int(total):
+                if "page" in data:
+                    page += 1
+                    next_url = _with_params(url, {"limit": limit, "page": page})
+                else:
+                    offset += len(batch)
+                    next_url = _with_params(url, {"limit": limit, "offset": offset})
+            else:
+                break
+            if total is not None and len(all_items) >= int(total):
+                break
+        return last_status, all_items
+
 
 def http_get(url: str, cookie: str | None = None, timeout: int = 20) -> tuple[int, str]:
     """Perform a simple HTTP GET returning (status_code, body_text)."""

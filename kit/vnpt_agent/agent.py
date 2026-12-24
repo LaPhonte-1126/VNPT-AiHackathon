@@ -491,6 +491,18 @@ def _extract_probe_files(raw: str) -> list[str]:
     return []
 
 
+def _extract_probe_surfaces(raw: str) -> tuple[bool, bool, bool]:
+    """Return (probed, has_gui_api, has_x11) from ENV_PROBE_CMD output."""
+    if "___VNPT_ENV___" not in raw:
+        return False, True, True
+    _, probe_part = raw.split("___VNPT_ENV___", 1)
+    for line in probe_part.splitlines():
+        if line.startswith("SURF="):
+            val = line.split("=", 1)[1].strip()
+            return True, ("gui_api=" in val), ("x11=" in val)
+    return False, True, True
+
+
 _OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s'\"`,;)\]>]+")
 
 
@@ -1886,6 +1898,7 @@ class VNPTBuilderAgent(BaseAgent):
         )
         ls_out, env_intro, env_hint = _format_env_probe(probe_raw)
         probe_files = _extract_probe_files(probe_raw)
+        surf_probed, has_gui_api, has_x11 = _extract_probe_surfaces(probe_raw)
         expected_outputs = _extract_expected_outputs(instruction)
 
         user_intro = (
@@ -2537,42 +2550,63 @@ class VNPTBuilderAgent(BaseAgent):
                             consecutive_errors += 1
 
                     elif fn_name == "gui_desktop":
-                        ws_index.record_gui_click(step_idx, args)
-                        rem_gui = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                        cap_gui = min(15.0 if finalize_mode else 45.0, rem_gui)
-                        try:
-                            tool_text, data_url = await asyncio.wait_for(self._run_gui_desktop(environment, args), timeout=cap_gui)
-                        except asyncio.TimeoutError:
-                            tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
-                        if data_url:
-                            img_sig = f"{len(data_url)}:{data_url[-64:]}"
-                            if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
-                                await asyncio.sleep(0.6)
-                                try:
-                                    _, settle_url = await asyncio.wait_for(
-                                        self._run_gui_desktop(environment, {"action": "screenshot", "take_screenshot": True}),
-                                        timeout=10.0,
-                                    )
-                                    if settle_url:
-                                        data_url = settle_url
-                                        img_sig = f"{len(data_url)}:{data_url[-64:]}"
-                                except asyncio.TimeoutError:
-                                    pass
-                            pending_images.append(("gui_desktop_screenshot", data_url))
-                            saw_image_next = True
-                            consecutive_errors = 0
-                            if call_sig == last_gui_sig and img_sig == last_gui_img_sig:
-                                gui_stuck_count += 1
-                                if gui_stuck_count >= 2:
-                                    tool_text += "\nCẢNH BÁO: Màn hình KHÔNG ĐỔI sau khi lặp cùng thao tác GUI."
-                                    escalate_next = True
-                            else:
-                                gui_stuck_count = 0
-                            last_gui_sig, last_gui_img_sig = call_sig, img_sig
-                        else:
+                        if surf_probed and not has_gui_api:
+                            tool_text = (
+                                "KHÔNG CÓ `gui_desktop` trong container này (`/app/.gui_token` không tồn tại khi dò đầu bài). "
+                                "Đừng gọi lại `gui_desktop` — hãy dùng `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
+                            )
+                            ws_index.record_action(step_idx, "gui_desktop blocked (no gui_token)")
                             consecutive_errors += 1
+                            noise_this = True
+                        else:
+                            ws_index.record_gui_click(step_idx, args)
+                            rem_gui = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+                            cap_gui = min(15.0 if finalize_mode else 45.0, rem_gui)
+                            try:
+                                tool_text, data_url = await asyncio.wait_for(self._run_gui_desktop(environment, args), timeout=cap_gui)
+                            except asyncio.TimeoutError:
+                                tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
+                            if data_url:
+                                img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                                if img_sig == last_gui_img_sig and (bool(args.get("actions")) or str(args.get("action") or "screenshot") != "screenshot"):
+                                    await asyncio.sleep(0.6)
+                                    try:
+                                        _, settle_url = await asyncio.wait_for(
+                                            self._run_gui_desktop(environment, {"action": "screenshot", "take_screenshot": True}),
+                                            timeout=10.0,
+                                        )
+                                        if settle_url:
+                                            data_url = settle_url
+                                            img_sig = f"{len(data_url)}:{data_url[-64:]}"
+                                    except asyncio.TimeoutError:
+                                        pass
+                                pending_images.append(("gui_desktop_screenshot", data_url))
+                                saw_image_next = True
+                                consecutive_errors = 0
+                                if call_sig == last_gui_sig and img_sig == last_gui_img_sig:
+                                    gui_stuck_count += 1
+                                    if gui_stuck_count >= 2:
+                                        tool_text += "\nCẢNH BÁO: Màn hình KHÔNG ĐỔI sau khi lặp cùng thao tác GUI."
+                                        escalate_next = True
+                                else:
+                                    gui_stuck_count = 0
+                                last_gui_sig, last_gui_img_sig = call_sig, img_sig
+                            else:
+                                consecutive_errors += 1
 
                     elif fn_name == "x11_gui":
+                        if surf_probed and not has_x11:
+                            tool_text = (
+                                "KHÔNG CÓ `x11_gui` trong container này (biến môi trường `DISPLAY` trống khi dò đầu bài). "
+                                "Đừng gọi lại `x11_gui` — hãy dùng `run_bash` / HTTP API (`vnpt_kit.HttpSession`)."
+                            )
+                            ws_index.record_action(step_idx, "x11_gui blocked (no DISPLAY)")
+                            consecutive_errors += 1
+                            noise_this = True
+                            traj_obs.append({"content": tool_text})
+                            messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                            noise_indices.add(len(messages) - 1)
+                            continue
                         cur_xy = (int(args["x"]), int(args["y"])) if str(args.get("action") or "") in ("click", "double_click") and "x" in args and "y" in args else None
                         if (
                             cur_xy is not None

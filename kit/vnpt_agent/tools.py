@@ -300,7 +300,7 @@ Nguyên tắc cốt lõi:
    - `write_csv(path, rows, fieldnames=None, delimiter=',')` (UTF-8 không BOM, tự bỏ dòng trống cuối)
    - `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`
    - `http_forms(html)` (bóc `<form>`, method, input ẩn/CSRF), `extract_tables(html)` (bóc bảng HTML thành list dict)
-   - `HttpSession(cookie=None)` (giữ `CookieJar` qua các bước đăng nhập/CSRF; `get`/`post_form` trả `(status, text)`, `get_json`/`post_json` trả `(status, data)`, `post(url, data=None, json=None)` tự phân nhánh), `http_get(url, cookie)` trả `(status, text)`
+   - `HttpSession(cookie=None)` (giữ `CookieJar` qua các bước đăng nhập/CSRF; `get`/`post_form` trả `(status, text)`, `get_json`/`post_json` trả `(status, data)`, `get_all_pages(url, items_key='items', limit=100)` tự lặp hết mọi trang theo `nextOffset`/`offset`/`page`/`next` trả `(status, list)`, `post(url, data=None, json=None)` tự phân nhánh), `http_get(url, cookie)` trả `(status, text)`
 4. **Ghim quy chế bằng `pin_fact(key, fact)`:** ngay sau khi đọc yêu cầu, quy chế hoặc bảng số liệu nguồn (biên bản, danh sách mã, mức thuế), ghim trọn cả điều kiện lẫn các dòng số liệu kèm khóa ngắn (vd: `key="thue"`, `key="bien_ban"`) để không phải đọc lại sau khi lịch sử được nén. Nếu có cập nhật thì ghim lại cùng `key` để thay bản cũ.
 5. **Sửa cục bộ bằng `edit_file`:** khi chỉ cần chỉnh một đoạn nhỏ trong script dài, ưu tiên `edit_file` thay vì ghi đè toàn bộ tệp bằng `write_file`.
 6. **Tối ưu tốc độ (mục tiêu dưới 3 phút/bài):**
