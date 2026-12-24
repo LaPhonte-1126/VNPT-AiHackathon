@@ -1090,11 +1090,11 @@ def can_spawn_job(
 
 
 def format_job_notifications(events: list[dict[str, Any]]) -> str:
-    """Format newly finished background jobs for transient prompt injection (preserving newlines on error)."""
+    """Format newly finished background jobs for prompt injection (no 4-job cap, always includes log path)."""
     if not events:
         return ""
     lines = ["[KẾT QUẢ TÁC VỤ NỀN VỪA HOÀN TẤT]"]
-    for ev in events[:4]:
+    for ev in events:
         jid = ev.get("id", "?")
         label = ev.get("label") or ""
         rc = str(ev.get("rc", "?"))
@@ -1102,13 +1102,13 @@ def format_job_notifications(events: list[dict[str, Any]]) -> str:
         out_path = ev.get("out_path") or ""
         raw_tail = (ev.get("tail") or "").strip()
         lbl = f" ({label})" if label else ""
+        log_note = f" | log={out_path}" if out_path else ""
         if rc != "0":
             snippet = raw_tail[-1000:] if raw_tail else "(không có output)"
-            log_note = f" | log={out_path}" if out_path else ""
             lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s{log_note}\n{snippet}")
         else:
             snippet = raw_tail.replace("\n", " | ")[:260]
-            lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s: {snippet or '(không có output)'}")
+            lines.append(f"- job={jid}{lbl} rc={rc} t={dur:.1f}s{log_note}: {snippet or '(không có output)'}")
     return "\n".join(lines)
 
 
@@ -1242,7 +1242,7 @@ def build_docx_inspect_py(path: str, start_line: int, max_lines: int, query: str
 
 
 def build_text_query_py(path: str, query: str, max_hits: int = 40) -> str:
-    """Return a Python snippet searching a text/code/log file with encoding detection and ±1 context line."""
+    """Return a Python snippet searching a text/code/log/JSONL file with encoding detection and smart long-line slicing."""
     cfg = json.dumps({"path": path, "query": query, "max_hits": max_hits}, ensure_ascii=False)
     return (
         "import json\n"
@@ -1259,13 +1259,23 @@ def build_text_query_py(path: str, query: str, max_hits: int = 40) -> str:
         "  txt = raw.decode('utf-8', errors='replace')\n"
         "lines = txt.splitlines(keepends=True)\n"
         "print(f'TOTAL_LINES={len(lines)} QUERY={cfg[\"query\"]!r}')\n"
+        "def _clip(line, pos):\n"
+        "  s = line.rstrip('\\r\\n')\n"
+        "  if len(s) <= 400: return s\n"
+        "  a, b = max(0, pos - 180), min(len(s), pos + len(ql) + 180)\n"
+        "  return ('…' if a > 0 else '') + s[a:b] + ('…' if b < len(s) else '')\n"
         "hits = 0\n"
         "for i, ln in enumerate(lines):\n"
-        "  if ql in ln.lower():\n"
-        "    lo, hi = max(0, i - 1), min(len(lines), i + 2)\n"
-        "    for j in range(lo, hi):\n"
-        "      mark = '>' if j == i else ' '\n"
-        "      print(f'{mark}{j+1}: {lines[j]}', end='' if lines[j].endswith('\\n') else '\\n')\n"
+        "  pos = ln.lower().find(ql)\n"
+        "  if pos >= 0:\n"
+        "    if len(ln) > 400:\n"
+        "      print(f'>{i+1}: {_clip(ln, pos)}')\n"
+        "    else:\n"
+        "      lo, hi = max(0, i - 1), min(len(lines), i + 2)\n"
+        "      for j in range(lo, hi):\n"
+        "        mark = '>' if j == i else ' '\n"
+        "        s = lines[j].rstrip('\\r\\n')\n"
+        "        print(f'{mark}{j+1}: {s[:400]}')\n"
         "    print('---')\n"
         "    hits += 1\n"
         "    if hits >= mh: break\n"

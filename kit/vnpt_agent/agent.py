@@ -374,7 +374,10 @@ def _build_windowed_messages(
         # the dynamic action ledger is appended at the tail inside transient_parts.
         marker = {
             "role": "user",
-            "content": "[Đã rút gọn bớt lịch sử cũ để giữ ngữ cảnh gọn; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên.]",
+            "content": (
+                "[Đã rút gọn bớt lịch sử cũ để giữ ngữ cảnh gọn; quy tắc đã ghim và chỉ mục tệp vẫn giữ nguyên. "
+                "Nếu cần tra lại chi tiết bước cũ, dùng read_file('/tmp/vnpt_ws/transcript.jsonl', query='...').]"
+            ),
         }
         out.insert(2, marker)
     return out
@@ -476,6 +479,38 @@ ENV_PROBE_CMD = (
     "    if len(afiles) >= 30: break\n"
     "  if len(afiles) >= 30: break\n"
     "print('APP_FILES=' + '|'.join(afiles))\n"
+    "import json, subprocess, time, zipfile, xml.etree.ElementTree as ET\n"
+    "schemas, t_start = [], time.monotonic()\n"
+    "for fp in afiles:\n"
+    "  if len(schemas) >= 8 or (time.monotonic() - t_start) > 4.0: break\n"
+    "  fl = fp.lower()\n"
+    "  try:\n"
+    "    if fl.endswith('.xlsx') and zipfile.is_zipfile(fp):\n"
+    "      with zipfile.ZipFile(fp) as zf:\n"
+    "        if 'xl/workbook.xml' in zf.namelist():\n"
+    "          root = ET.fromstring(zf.read('xl/workbook.xml'))\n"
+    "          names = [el.attrib.get('name','') for el in root.iter() if el.tag.endswith('}sheet') and el.attrib.get('name')]\n"
+    "          if names: schemas.append(f'{fp}: sheets=' + ','.join(names[:8]))\n"
+    "    elif fl.endswith(('.csv', '.tsv')):\n"
+    "      with open(fp, 'r', encoding='utf-8-sig', errors='replace') as f:\n"
+    "        hdr = f.readline().strip()[:140]\n"
+    "        cnt = 1\n"
+    "        for _ in f:\n"
+    "          cnt += 1\n"
+    "          if cnt > 20000: break\n"
+    "      cstr = f'{cnt}+' if cnt > 20000 else str(cnt)\n"
+    "      schemas.append(f'{fp}: ~{cstr} lines, hdr={hdr}')\n"
+    "    elif fl.endswith('.json') and os.path.getsize(fp) <= 262144:\n"
+    "      data = json.load(open(fp, encoding='utf-8-sig', errors='replace'))\n"
+    "      if isinstance(data, list): schemas.append(f'{fp}: json list[{len(data)}]')\n"
+    "      elif isinstance(data, dict): schemas.append(f'{fp}: json dict keys=' + ','.join(list(data.keys())[:8]))\n"
+    "    elif fl.endswith('.pdf') and shutil.which('pdfinfo'):\n"
+    "      r = subprocess.run(['pdfinfo', fp], capture_output=True, text=True, timeout=3)\n"
+    "      for ln in (r.stdout or '').splitlines():\n"
+    "        if ln.startswith('Pages:'):\n"
+    "          schemas.append(f'{fp}: pdf {ln.split(\":\",1)[1].strip()}p'); break\n"
+    "  except Exception: pass\n"
+    "if schemas: print('FILE_SCHEMA=' + ' || '.join(s[:140] for s in schemas))\n"
     "EOF"
 )
 
@@ -515,6 +550,19 @@ def _extract_probe_hosts(raw: str) -> list[str]:
             if val and val != "none":
                 return [h.strip() for h in val.split(",") if h.strip()]
     return []
+
+
+def _extract_probe_schema(raw: str) -> str:
+    """Extract lightweight file-structure summary lines from ENV_PROBE_CMD output."""
+    if "___VNPT_ENV___" not in raw:
+        return ""
+    _, probe_part = raw.split("___VNPT_ENV___", 1)
+    for line in probe_part.splitlines():
+        if line.startswith("FILE_SCHEMA="):
+            val = line.split("=", 1)[1].strip()
+            if val:
+                return "\n".join(f"- {s.strip()}" for s in val.split("||") if s.strip())
+    return ""
 
 
 _OUTPUT_PATH_RE = re.compile(r"/app/output/[^\s'\"`,;)\]>]+")
@@ -765,15 +813,21 @@ class WorkspaceIndex:
         bad = [m.group(1) for m in cand_re.finditer(err_text or "")]
         if not bad:
             return ""
-        by_base = {p.rsplit("/", 1)[-1]: p for p in pool}
+        by_base: dict[str, list[str]] = {}
+        for p in pool:
+            by_base.setdefault(p.rsplit("/", 1)[-1], []).append(p)
         hits: list[str] = []
         for token in bad[:3]:
+            if "/" in token:
+                for real in difflib.get_close_matches(token, pool, n=2, cutoff=0.55):
+                    if real not in hits:
+                        hits.append(real)
             base = token.rsplit("/", 1)[-1]
             matches = difflib.get_close_matches(base, list(by_base.keys()), n=2, cutoff=0.55)
             for mk in matches:
-                real = by_base[mk]
-                if real not in hits:
-                    hits.append(real)
+                for real in by_base[mk]:
+                    if real not in hits:
+                        hits.append(real)
         if not hits:
             return ""
         return f"\nGỢI Ý TỆP GẦN GIỐNG: {', '.join(hits[:2])}"
@@ -795,7 +849,7 @@ class WorkspaceIndex:
             if not p or p.endswith("/"):
                 continue
             base = p.rsplit("/", 1)[-1]
-            if base in ("vnpt_kit.py",) or base.startswith("cmd_out_"):
+            if base in ("vnpt_kit.py", "transcript.jsonl") or base.startswith("cmd_out_"):
                 continue
             cleaned.append(p)
         for p in cleaned[:12]:
@@ -942,6 +996,28 @@ REQUIRED_TOOL_ARGS_V4 = {
     "kill_job": "job_id",
 }
 JOB_DIR = "/tmp/vnpt_jobs"
+TRANSCRIPT_PATH = "/tmp/vnpt_ws/transcript.jsonl"
+
+
+def _format_transcript_entry(step_idx: int, fn_name: str, args: dict[str, Any], result_text: str) -> str:
+    """Serialize one tool execution as a compact single-line JSONL record for in-container lookup."""
+    compact_args: dict[str, Any] = {}
+    for k, v in (args or {}).items():
+        if k == "content" and isinstance(v, str) and len(v) > 240:
+            compact_args[k] = f"<{len(v)} chars>"
+        elif isinstance(v, str) and len(v) > 400:
+            compact_args[k] = v[:400] + "…"
+        else:
+            compact_args[k] = v
+    out_clip = (
+        result_text
+        if len(result_text) <= 8000
+        else f"{result_text[:8000]} (đã cắt 8000/{len(result_text)} ký tự)"
+    )
+    return json.dumps(
+        {"step": step_idx, "tool": fn_name, "args": compact_args, "out": out_clip},
+        ensure_ascii=False,
+    )
 PY_MUTATION_RE = re.compile(
     r"\b(?:requests\.(post|put|patch|delete)|post_form|post_json|method\s*=\s*['\"](POST|PUT|PATCH|DELETE)['\"])",
     re.IGNORECASE,
@@ -1811,7 +1887,7 @@ class VNPTBuilderAgent(BaseAgent):
             "rc_path": rc_p,
             "pid_path": pid_p,
         }
-        return True, f"JOB_STARTED id={jid} pid={pid} ({reason}). Bạn có thể tiếp tục làm việc khác; kết quả sẽ tự báo khi xong.", jid
+        return True, f"JOB_STARTED id={jid} pid={pid} log={out_p} ({reason}). Bạn có thể tiếp tục làm việc khác; kết quả sẽ tự báo khi xong.", jid
 
     async def _poll_bg_jobs(
         self,
@@ -2000,6 +2076,7 @@ class VNPTBuilderAgent(BaseAgent):
 
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
+        transcript_buf: list[str] = []
 
         t0 = time.monotonic()
         initial_hashes = await self._snapshot_hashes(environment)
@@ -2018,6 +2095,7 @@ class VNPTBuilderAgent(BaseAgent):
             and not (surf_probed and not has_x11 and t.get("function", {}).get("name") == "x11_gui")
         ]
         probe_hosts = _extract_probe_hosts(probe_raw)
+        file_schema = _extract_probe_schema(probe_raw)
         api_map = ""
         if probe_hosts and "session=/app/.session" in env_intro:
             api_map = await self._probe_web_apis(environment, probe_hosts)
@@ -2027,6 +2105,7 @@ class VNPTBuilderAgent(BaseAgent):
             f"### Nhiệm vụ:\n{instruction}\n\n"
             f"### Trạng thái ban đầu `/app`:\n```\n{_truncate(ls_out, 2500)}\n```\n"
             + (f"### Khả năng container:\n{env_intro}\n" if env_intro else "")
+            + (f"### Cấu trúc tệp dữ liệu:\n{file_schema}\n" if file_schema else "")
             + (f"### Bản đồ Web/API (tự dò đầu bài — dùng `vnpt_kit.HttpSession` + `get_all_pages`):\n```\n{api_map}\n```\n" if api_map else "")
             + "Đã cài sẵn `/tmp/vnpt_kit.py`. Hãy dùng `read_file` cho mọi loại tệp và ghim quy chế bằng `pin_fact`."
         )
@@ -2091,6 +2170,8 @@ class VNPTBuilderAgent(BaseAgent):
                     })
 
                 finished_events = await self._poll_bg_jobs(environment, bg_jobs)
+                for ev in finished_events:
+                    ev.setdefault("done_step", step_idx)
 
                 if step_idx in CHECKPOINT_STEPS:
                     if ws_index.gui_clicks:
@@ -2161,9 +2242,20 @@ class VNPTBuilderAgent(BaseAgent):
                     else:
                         messages.append({"role": "user", "content": job_note})
                 transient_parts: list[str] = []
-                running_labels = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
+                running_labels = [
+                    f"{j['id']}({j['label'] or 'job'}, {time.monotonic() - j['started_at']:.0f}s, log={j['out_path']})"
+                    for j in bg_jobs.values()
+                    if j["status"] == "running"
+                ]
                 if running_labels:
-                    transient_parts.append("- Tác vụ nền đang chạy: " + ", ".join(running_labels))
+                    transient_parts.append("- Tác vụ nền đang chạy: " + "; ".join(running_labels))
+                recent_done_labels = [
+                    f"{j['id']}({j['label'] or 'job'}, rc={j.get('rc')}, log={j['out_path']})"
+                    for j in bg_jobs.values()
+                    if j["status"] == "done" and (step_idx - j.get("done_step", step_idx)) <= 4
+                ]
+                if recent_done_labels:
+                    transient_parts.append("- Tác vụ nền vừa xong (đọc đủ bằng read_file nếu cần): " + "; ".join(recent_done_labels))
                 idx_block = ws_index.render()
                 if idx_block:
                     transient_parts.append(idx_block)
@@ -2412,6 +2504,15 @@ class VNPTBuilderAgent(BaseAgent):
                                 )
                         if ok and (bool(args.get("summarize")) or any(kw in rp.lower() for kw in POLICY_KEYWORDS)):
                             pin_this = True
+                        elif (
+                            ok
+                            and len(tool_text) > 1200
+                            and not ws_index.pin_keys
+                            and not rp.lower().endswith(BINARY_IMAGE_EXTS)
+                            and "/tmp/cmd_out_" not in rp
+                            and rp != TRANSCRIPT_PATH
+                        ):
+                            tool_text += "\n[Gợi ý: nếu tệp chứa quy tắc/số liệu cần dùng lại, gọi pin_fact(key, fact) để không bị nén mất.]"
 
                     elif fn_name == "start_job":
                         job_cmd = str(args.get("command", ""))
@@ -2436,14 +2537,27 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "check_jobs":
                         jid_filter = str(args.get("job_id") or "").strip() or None
                         tlines = max(10, min(_safe_int(args.get("tail_lines"), 80), 200))
-                        await self._poll_bg_jobs(environment, bg_jobs, tail_lines=tlines)
+                        polled_done = await self._poll_bg_jobs(environment, bg_jobs, tail_lines=tlines)
+                        for ev in polled_done:
+                            ev.setdefault("done_step", step_idx)
                         items = [bg_jobs[jid_filter]] if (jid_filter and jid_filter in bg_jobs) else list(bg_jobs.values())
                         if not items:
                             tool_text = "Không có tác vụ nền nào."
                         else:
                             lines = []
                             for j in items:
-                                lines.append(f"- {j['id']} ({j['label'] or 'job'}) status={j['status']} rc={j.get('rc')} tail={(j.get('tail') or '')[:300]}")
+                                tail_txt = j.get("tail") or ""
+                                if j["status"] == "running":
+                                    trc, tout, _ = await self._exec(
+                                        environment,
+                                        f"tail -n {tlines} {shlex.quote(j['out_path'])} 2>/dev/null || true",
+                                        timeout_sec=8,
+                                    )
+                                    if trc == 0 and tout.strip():
+                                        tail_txt = tout.strip()
+                                lines.append(
+                                    f"- {j['id']} ({j['label'] or 'job'}) status={j['status']} rc={j.get('rc')} log={j['out_path']} tail={tail_txt[-600:]}"
+                                )
                             tool_text = "\n".join(lines)
                         ws_index.record_action(step_idx, f"check_jobs => {len(items)} job(s)")
                         consecutive_errors = 0
@@ -2885,6 +2999,7 @@ class VNPTBuilderAgent(BaseAgent):
                         consecutive_errors += 1
 
                     traj_obs.append({"content": _truncate(tool_text, 1200)})
+                    transcript_buf.append(_format_transcript_entry(step_idx, fn_name, args, tool_text))
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                     msg_idx = len(messages) - 1
                     if immutable_this:
@@ -2917,6 +3032,28 @@ class VNPTBuilderAgent(BaseAgent):
                             {"type": "image_url", "image_url": {"url": data_url}},
                         ],
                     })
+
+                if transcript_buf and not should_finish:
+                    chunk: list[str] = []
+                    chunk_len = 0
+                    batches: list[str] = []
+                    for ln in transcript_buf:
+                        if chunk and chunk_len + len(ln) + 1 > 32000:
+                            batches.append("\n".join(chunk))
+                            chunk = []
+                            chunk_len = 0
+                        chunk.append(ln)
+                        chunk_len += len(ln) + 1
+                    if chunk:
+                        batches.append("\n".join(chunk))
+                    for b_idx, payload in enumerate(batches):
+                        prefix = "mkdir -p /tmp/vnpt_ws && " if b_idx == 0 else ""
+                        await self._exec(
+                            environment,
+                            f"{prefix}printf '%s\\n' {shlex.quote(payload)} >> {TRANSCRIPT_PATH}",
+                            timeout_sec=8,
+                        )
+                    transcript_buf.clear()
 
                 if should_finish:
                     break
