@@ -1,0 +1,59 @@
+"""Modular helper package for the VNPT Track 2 agent harness."""
+from __future__ import annotations
+
+from .compaction import *  # noqa: F403
+from .compaction import (
+    _build_windowed_messages,
+    _compact_messages,
+    _compact_tool_output,
+    _detect_image_mime,
+    _estimate_chars,
+    _head_tail,
+    _is_soft_api_error,
+    _pick_models,
+    _shrink_tool_call_args,
+    _strip_last_image,
+    _truncate,
+)
+from .config import *  # noqa: F403
+from .container_kit import VNPT_KIT_PY
+from .guards import *  # noqa: F403
+from .guards import (
+    _attach_index_block,
+    _check_bash_guards,
+    _checkpoint_prompt,
+    _error_hint,
+    _extract_pdf_paths,
+    _format_transcript_entry,
+    _is_protected_path,
+    _is_soft_html_or_api_error,
+    _is_truncated_v4,
+    _mutation_fingerprint,
+    _mutation_fingerprint_v4,
+    _result_gist,
+    _select_route_v3,
+    _should_block_pdf_retry,
+    _timeout_hint,
+)
+from .inspectors import (
+    build_docx_inspect_py,
+    build_excel_inspect_py,
+    build_text_query_py,
+    build_text_read_py,
+    can_spawn_job,
+    format_job_notifications,
+    parse_resource_probe,
+)
+from .probe import *  # noqa: F403
+from .probe import (
+    _cap_timeout,
+    _check_py_syntax,
+    _extract_expected_outputs,
+    _extract_probe_files,
+    _extract_probe_hosts,
+    _extract_probe_schema,
+    _extract_probe_surfaces,
+    _format_env_probe,
+    _safe_int,
+)
+from .workspace import WorkspaceIndex

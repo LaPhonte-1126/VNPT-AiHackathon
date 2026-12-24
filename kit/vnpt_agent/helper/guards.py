@@ -1,0 +1,293 @@
+"""Safety guards, error/timeout hints, routing, checkpoints, and transcript formatting."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+from typing import Any
+
+from .compaction import _is_soft_api_error
+from .config import (
+    COMPLEX_KEYWORDS_V3,
+    HTML_ERROR_RE,
+    HTTP_READ_RE,
+    LOGIN_WALL_RE,
+    MAX_STEPS,
+    MUTATION_KEYWORDS,
+    OVERFLOW_CAT_RE,
+    PDF_EXTRACT_KEYWORDS,
+    PDF_PATH_RE,
+    PROTECTED_DIRS,
+    PY_MUTATION_RE,
+    REQUIRED_TOOL_ARGS_V4,
+    URL_RE,
+)
+
+
+
+_MOD_HINT_MAP: dict[str, str] = {
+    "openpyxl": "dùng `vnpt_kit.read_xlsx_sheets` / `update_xlsx_cells` / `write_xlsx` (thuần stdlib)",
+    "pypdf": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pypdf2": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "fitz": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pdfminer": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pil": "dùng `view_image` trực tiếp trên tệp ảnh (hoặc `convert` CLI nếu cần đổi cỡ)",
+    "pytesseract": "container không có OCR python; dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)",
+    "requests": "dùng `vnpt_kit.HttpSession` (hoặc `urllib.request` / `curl`)",
+    "pandas": "dùng `vnpt_kit.read_table` + `csv`/`json` stdlib",
+}
+_MOD_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
+
+
+def _error_hint(combined: str) -> str:
+    """Return a concise 1-line recovery hint for known missing-package/tool failures."""
+    m = _MOD_NOT_FOUND_RE.search(combined or "")
+    if m:
+        mod = m.group(1).split(".")[0].strip()
+        tip = _MOD_HINT_MAP.get(mod.lower())
+        if tip:
+            return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
+    cl = (combined or "").lower()
+    if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
+        return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
+    if "syntaxerror" in cl and 'file "<string>"' in cl:
+        return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy lưu bằng `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
+    if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
+        return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `write_xlsx`, `search_files`, `http_forms`, `extract_tables`, `HttpSession`, `http_get`, `get_json`, `post_json`, `post_form`."
+    return ""
+
+
+def _timeout_hint(cmd: str, rc: int) -> str:
+    if rc != 124:
+        return ""
+    cmd_l = cmd.lower()
+    if any(kw in cmd_l for kw in PDF_EXTRACT_KEYWORDS):
+        return (
+            "\nGỢI Ý TIMEOUT PDF: Tệp PDF bị treo khi trích text (có thể quá nặng hoặc lỗi cấu trúc). "
+            "DỪNG thử lại `pdftotext`/`pypdf`/`pdfplumber`; hãy kiểm tra kích thước bằng `ls -lh`, "
+            "sau đó thử `pdftoppm -f 1 -l 3 -r 100` + `view_image` hoặc chuyển sang phần dữ liệu khác."
+        )
+    if any(kw in cmd_l for kw in MUTATION_KEYWORDS):
+        return (
+            "\nCẢNH BÁO TIMEOUT POST/GHI: Lệnh ghi dữ liệu bị quá giờ — có thể máy chủ ĐÃ xử lý xong hoặc đang nghẽn. "
+            "HÃY kiểm tra lại danh sách/trạng thái bằng GET trước khi gửi lại để tránh tạo trùng."
+        )
+    return ""
+
+
+HTTP_METHOD_RE = re.compile(r"(?:-X|--request)\s+['\"]?(POST|PUT|PATCH|DELETE)['\"]?", re.IGNORECASE)
+CURL_DATA_RE = re.compile(r"(?:-d|--data|--data-raw|--data-binary|--data-urlencode)\s+(?:'([^']*)'|\"([^\"]*)\"|(\S+))")
+
+
+def _mutation_fingerprint(cmd: str) -> str | None:
+    """Build a deterministic fingerprint for HTTP mutation commands (POST/PUT/PATCH/DELETE)."""
+    m_url = URL_RE.search(cmd)
+    if not m_url:
+        return None
+    m_method = HTTP_METHOD_RE.search(cmd)
+    data_parts = [next(g for g in m.groups() if g is not None) for m in CURL_DATA_RE.finditer(cmd)]
+    if not m_method and not data_parts:
+        return None
+    method = (m_method.group(1) if m_method else "POST").upper()
+    url = m_url.group(0).rstrip("'\")")
+    norm_parts: list[str] = []
+    for part in data_parts:
+        ps = part.strip()
+        if ps.startswith(("{", "[")):
+            try:
+                norm_parts.append(json.dumps(json.loads(ps), sort_keys=True, ensure_ascii=False, separators=(",", ":")))
+                continue
+            except Exception:
+                pass
+        norm_parts.append(part)
+    payload = "&".join(norm_parts)
+    raw = f"{method}|{url}|{payload}"
+    return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()[:16]
+
+
+def _extract_pdf_paths(cmd: str) -> list[str]:
+    return [m.group(0).strip().lower() for m in PDF_PATH_RE.finditer(cmd)]
+
+
+def _should_block_pdf_retry(cmd: str, failed_pdfs: set[str], global_pdf_tripped: bool) -> bool:
+    cmd_l = cmd.lower()
+    if "get_pixmap" in cmd_l or "pdftoppm" in cmd_l:
+        return False
+    if not any(kw in cmd_l for kw in PDF_EXTRACT_KEYWORDS):
+        return False
+    if global_pdf_tripped:
+        return True
+    paths = _extract_pdf_paths(cmd)
+    return any(p in failed_pdfs for p in paths)
+
+
+def _is_soft_html_or_api_error(rc: int, text: str) -> bool:
+    """Detect API/HTML failures that exit 0 (short JSON errors or HTML error/login pages)."""
+    if rc != 0:
+        return False
+    if _is_soft_api_error(rc, text):
+        return True
+    s = (text or "").strip()
+    if not s:
+        return False
+    head = s[:2500]
+    return bool(HTML_ERROR_RE.search(head) or LOGIN_WALL_RE.search(head))
+
+
+def _checkpoint_prompt(
+    step_idx: int,
+    *,
+    is_gui: bool,
+    out_check: str = "",
+    has_mutations: bool = False,
+) -> str | None:
+    if is_gui:
+        return (
+            f"[RÀ SOÁT GUI BƯỚC {step_idx}/{MAX_STEPS}] Hãy xem lại ảnh chụp màn hình mới nhất, "
+            "xác nhận trạng thái giao diện hiện tại và lưu các giá trị quan trọng bằng "
+            '`pin_fact(key="gui_state")` trước khi tiếp tục.'
+        )
+    if has_mutations:
+        return None
+    if "NO_OUTPUT_DIR" in out_check or "(rỗng)" in out_check:
+        return (
+            f"[RÀ SOÁT BƯỚC {step_idx}/{MAX_STEPS}] Chưa có tệp đầu ra trong `/app/output/` "
+            "và chưa có thao tác ghi dữ liệu thành công. Hãy tổng hợp dữ liệu đã có, "
+            "bỏ qua nhánh phụ và chốt phương án hoàn thành trong 15 bước tới."
+        )
+    return None
+
+
+def _attach_index_block(messages: list[dict[str, Any]], index_block: str) -> list[dict[str, Any]]:
+    """Attach the transient WorkspaceIndex without creating consecutive trailing user messages."""
+    if not index_block:
+        return list(messages)
+    if messages and messages[-1].get("role") == "user":
+        last = messages[-1]
+        merged = dict(last)
+        content = last.get("content")
+        if isinstance(content, list):
+            merged["content"] = [*content, {"type": "text", "text": index_block}]
+        elif isinstance(content, str):
+            merged["content"] = f"{content}\n\n{index_block}" if content else index_block
+        else:
+            merged["content"] = index_block if content is None else f"{content}\n\n{index_block}"
+        return [*messages[:-1], merged]
+    return [*messages, {"role": "user", "content": index_block}]
+
+def _select_route_v3(
+    models: dict[str, str],
+    *,
+    route_mode: str,
+    step_idx: int,
+    instruction: str,
+    escalate_next: bool,
+    consecutive_errors: int,
+    saw_image_next: bool,
+    last_tool_name: str | None,
+    last_tool_args: dict[str, Any] | None,
+) -> tuple[str, bool, bool]:
+    mode = (route_mode or "balanced").strip().lower()
+    if mode == "pro":
+        return models["pro"], True, False
+
+    is_complex_task = any(k in instruction.lower() for k in COMPLEX_KEYWORDS_V3)
+    if escalate_next or consecutive_errors >= 2 or saw_image_next or (step_idx == 1 and is_complex_task):
+        return models["pro"], True, False
+
+    if mode == "balanced" and last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
+        lp = str((last_tool_args or {}).get("path", "")).lower()
+        if lp.endswith(".py"):
+            return models["pro"], True, False
+
+    return models["swift"], False, False
+
+def _format_transcript_entry(step_idx: int, fn_name: str, args: dict[str, Any], result_text: str) -> str:
+    """Serialize one tool execution as a compact single-line JSONL record for in-container lookup."""
+    compact_args: dict[str, Any] = {}
+    for k, v in (args or {}).items():
+        if k == "content" and isinstance(v, str) and len(v) > 240:
+            compact_args[k] = f"<{len(v)} chars>"
+        elif isinstance(v, str) and len(v) > 400:
+            compact_args[k] = v[:400] + "…"
+        else:
+            compact_args[k] = v
+    out_clip = (
+        result_text
+        if len(result_text) <= 8000
+        else f"{result_text[:8000]} (đã cắt 8000/{len(result_text)} ký tự)"
+    )
+    return json.dumps(
+        {"step": step_idx, "tool": fn_name, "args": compact_args, "out": out_clip},
+        ensure_ascii=False,
+    )
+
+def _is_protected_path(path: str) -> bool:
+    """Fast local check rejecting direct writes into protected source directories."""
+    norm = os.path.normpath((path or "").replace("\\", "/")).replace("\\", "/")
+    return any(norm == d or norm.startswith(d + "/") for d in PROTECTED_DIRS)
+
+
+def _mutation_fingerprint_v4(cmd: str) -> str | None:
+    """Deterministic fingerprint covering both curl and Python HTTP mutation commands."""
+    fp = _mutation_fingerprint(cmd)
+    if fp:
+        return fp
+    m = PY_MUTATION_RE.search(cmd or "")
+    if not m:
+        return None
+    norm_cmd = re.sub(r"\s+", " ", (cmd or "").strip())
+    return "py_" + hashlib.sha1(norm_cmd.encode("utf-8", "ignore")).hexdigest()[:13]
+
+
+def _check_bash_guards(
+    cmd: str,
+    failed_pdf_paths: set[str],
+    global_pdf_tripped: bool,
+    completed_mutation_fps: set[str],
+    uncertain_mutation_fps: set[str],
+) -> tuple[str | None, str | None]:
+    """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
+    if OVERFLOW_CAT_RE.search(cmd):
+        return "CHẶN LẶP `cat /tmp/cmd_out_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
+    if _should_block_pdf_retry(cmd, failed_pdf_paths, global_pdf_tripped):
+        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO: hãy dùng `read_file` trên file PDF để tự chuyển OCR.", None
+    mut_fp = _mutation_fingerprint_v4(cmd)
+    if mut_fp and mut_fp in completed_mutation_fps:
+        return "CHẶN GỬI TRÙNG THAO TÁC GHI: phương thức/URL/dữ liệu trùng thao tác đã thành công trước đó.", mut_fp
+    if mut_fp and mut_fp in uncertain_mutation_fps:
+        return "CHẶN GỬI LẠI SAU TIMEOUT: hãy chạy `GET` kiểm tra trạng thái trước khi gửi lại.", mut_fp
+    return None, mut_fp
+
+
+def _result_gist(text: str, limit: int = 48) -> str:
+    """Compact 1-line result snippet for action ledger (0 LLM tokens)."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if lines and lines[0].startswith("exit_code=") and len(lines) > 1:
+        lines = lines[1:]
+    s = re.sub(r"\s+", " ", " | ".join(lines[:2])).strip()
+    return (s[:limit - 1] + "…") if len(s) > limit else s
+
+
+def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, Any]) -> bool:
+    if finish_reason == "length":
+        return True
+    if fn_name == "pin_fact" and bool(args.get("delete")):
+        return not str(args.get("key", "")).strip()
+    req = REQUIRED_TOOL_ARGS_V4.get(fn_name)
+    if req and not str(args.get(req, "")).strip():
+        return True
+    if fn_name == "edit_file":
+        raw_edits = args.get("edits")
+        has_edits = isinstance(raw_edits, list) and len(raw_edits) > 0 and all(
+            isinstance(e, dict) and str(e.get("target", "")) for e in raw_edits
+        )
+        if not has_edits and not str(args.get("target", "")):
+            return True
+    if fn_name == "run_parallel":
+        cmds = args.get("commands")
+        if not isinstance(cmds, list) or not cmds:
+            return True
+    return False
+
