@@ -146,12 +146,23 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "view_image",
-            "description": "Xem trực tiếp 1 ảnh PNG/JPG/JPEG/WEBP/GIF (không dùng cho PDF). Nếu có nhiều ảnh hoặc PDF scan, ưu tiên `extract_vision` để chạy song song.",
+            "description": "Xem trực tiếp 1 ảnh PNG/JPG/JPEG/WEBP/GIF (không dùng cho PDF). Tùy chọn `crop={x,y,w,h}` để cắt 1:1 độ phân giải gốc soi con dấu/chữ ký/số nhỏ (tiết kiệm token ảnh). Nhiều ảnh/PDF scan ưu tiên `extract_vision`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "max_dim": {"type": "integer", "default": 1280},
+                    "crop": {
+                        "type": "object",
+                        "description": "Tùy chọn cắt vùng 1:1 từ ảnh gốc PNG: {'x': int, 'y': int, 'w': int, 'h': int}.",
+                        "properties": {
+                            "x": {"type": "integer"},
+                            "y": {"type": "integer"},
+                            "w": {"type": "integer"},
+                            "h": {"type": "integer"},
+                        },
+                        "required": ["x", "y", "w", "h"],
+                    },
                 },
                 "required": ["path"],
             },

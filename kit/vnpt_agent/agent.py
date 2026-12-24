@@ -45,6 +45,7 @@ from .helper import (
     CHECKPOINT_STEPS,
     ENV_PROBE_CMD,
     FINALIZE_RESERVE_SEC,
+    GUI_FINALIZE_RESERVE_SEC,
     FINALIZE_STEP_AT,
     HTTP_READ_RE,
     JOB_DIR,
@@ -108,6 +109,7 @@ from .helper import (
     classify_screen_change,
     compute_frame_diff_pct,
     compute_screen_metrics,
+    crop_png_region,
     detect_surface_type,
     extract_probe_dossier,
     extract_probe_images,
@@ -185,7 +187,10 @@ def _resolve_gui_trace_dir(logs_dir: pathlib.Path | None) -> pathlib.Path | None
     env_dir = os.environ.get("VNPT_GUI_TRACE_DIR", "").strip()
     if save_flag != "1" and not env_dir:
         return None
-    task_label = logs_dir.name if logs_dir is not None else "unknown_task"
+    if logs_dir is not None:
+        task_label = logs_dir.parent.name if logs_dir.name == "agent" and logs_dir.parent.name else logs_dir.name
+    else:
+        task_label = "unknown_task"
     safe_task_id = re.sub(r"[^A-Za-z0-9._-]+", "_", task_label).strip("_") or "task"
     if env_dir:
         return pathlib.Path(env_dir) / safe_task_id
@@ -504,9 +509,11 @@ class VNPTBuilderAgent(BaseAgent):
             cmds.append(
                 "sleep 0.25 && import -window root /tmp/x11_shot.png && "
                 "sha256sum /tmp/x11_shot.png | awk '{print \"RAW_SHA=\"$1}' && "
-                "echo \"WIN_ID=$(xdotool getactivewindow 2>/dev/null || true)\" && "
-                "echo \"WIN_NAME=$(xdotool getactivewindow getwindowname 2>/dev/null || true)\" && "
-                "echo \"WIN_GEOM=$(xdotool getactivewindow getwindowgeometry --shell 2>/dev/null | tr '\\n' ' ' || true)\" && "
+                "WID=$(xdotool getactivewindow 2>/dev/null || xdotool getwindowfocus 2>/dev/null || true) && "
+                "echo \"WIN_ID=$WID\" && "
+                "echo \"WIN_NAME=$([ -n \"$WID\" ] && xdotool getwindowname \"$WID\" 2>/dev/null || true)\" && "
+                "echo \"WIN_GEOM=$([ -n \"$WID\" ] && xdotool getwindowgeometry --shell \"$WID\" 2>/dev/null | tr '\\n' ' ' || true)\" && "
+                "echo \"WIN_COUNT=$(xprop -root _NET_CLIENT_LIST 2>/dev/null | awk -F'#' '{print $2}' | tr ',' '\\n' | grep -c '0x' || true)\" && "
                 "echo SHOT_OK"
             )
         rc, out, err = await self._exec(env, " && ".join(cmds), timeout_sec=min(45, 25 + 3 * len(seq)))
@@ -517,11 +524,21 @@ class VNPTBuilderAgent(BaseAgent):
             if raw_hash_out is not None and ln.startswith("RAW_SHA="):
                 raw_hash_out.append(ln.split("=", 1)[1].strip())
             elif ln.startswith("WIN_ID="):
-                struct_info["window_id"] = ln.split("=", 1)[1].strip()
+                val = ln.split("=", 1)[1].strip()
+                if val:
+                    struct_info["window_id"] = val
             elif ln.startswith("WIN_NAME="):
-                struct_info["window_name"] = ln.split("=", 1)[1].strip()
+                val = ln.split("=", 1)[1].strip()
+                if val:
+                    struct_info["window_name"] = val
             elif ln.startswith("WIN_GEOM="):
-                struct_info["geometry"] = ln.split("=", 1)[1].strip()
+                val = ln.split("=", 1)[1].strip()
+                if val:
+                    struct_info["geometry"] = val
+            elif ln.startswith("WIN_COUNT="):
+                val = ln.split("=", 1)[1].strip()
+                if val and val != "0":
+                    struct_info["window_count"] = val
         if struct_info_out is not None and struct_info:
             struct_info_out.append(struct_info)
         data_url = None
@@ -2323,6 +2340,26 @@ class VNPTBuilderAgent(BaseAgent):
         visual_detail_task = needs_visual_detail(instruction)
         screen_id_map: dict[str, str] = {}
         seen_gui_transitions: set[tuple[str, str, str]] = set()
+        gui_loop_epochs: dict[tuple[str, str, str], int] = {}
+        progress_epoch = 0
+        last_progress_step = 0
+        policy_pinned = False
+        plan_pinned = False
+        pdf_screen_sids: set[str] = set()
+        last_pdf_remind_step = -10
+        inst_low = (instruction or "").lower()
+        is_batch_gui_task = bool(
+            (has_gui_api or has_x11)
+            and any(
+                k in inst_low
+                for k in (
+                    "duyệt", "phê duyệt", "hàng loạt", "tất cả", "danh sách", "phiếu",
+                    "nhiều", "cập nhật", "đối chiếu", "d2.", "bảng lương", "chấm công",
+                )
+            )
+        )
+        finalize_reserve_sec = GUI_FINALIZE_RESERVE_SEC if is_batch_gui_task else FINALIZE_RESERVE_SEC
+        last_gui_simple_exec = False
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         consec_single_scroll = 0
@@ -2362,6 +2399,33 @@ class VNPTBuilderAgent(BaseAgent):
         total_in = 0
         total_out = 0
 
+        def _coarse_gui_action_sig(g_args: dict[str, Any]) -> str:
+            def _norm_coarse(item: dict[str, Any]) -> dict[str, Any]:
+                d: dict[str, Any] = {}
+                act_v = str(item.get("type") or item.get("action") or "screenshot").strip().lower()
+                d["t"] = act_v
+                if item.get("x") is not None and item.get("y") is not None:
+                    d["x"] = (_coord_int(item.get("x"), 0) // 24) * 24
+                    d["y"] = (_coord_int(item.get("y"), 0) // 24) * 24
+                if isinstance(item.get("text"), str):
+                    d["tl"] = len(item["text"])
+                if item.get("keys") or item.get("key"):
+                    d["k"] = item.get("keys") or item.get("key")
+                if item.get("dy") is not None:
+                    d["dy"] = _coord_int(item.get("dy"), 0)
+                return d
+
+            raw_acts = g_args.get("actions")
+            if isinstance(raw_acts, list) and raw_acts:
+                norm_acts = [_norm_coarse(a) for a in raw_acts if isinstance(a, dict)]
+                if len(norm_acts) == 1:
+                    raw_str = json.dumps(norm_acts[0], sort_keys=True, ensure_ascii=False)
+                else:
+                    raw_str = json.dumps(norm_acts, sort_keys=True, ensure_ascii=False)
+            else:
+                raw_str = json.dumps(_norm_coarse(g_args), sort_keys=True, ensure_ascii=False)
+            return hashlib.sha1(raw_str.encode("utf-8", "ignore")).hexdigest()[:12]
+
         def _note_gui_screen(
             tool_name: str,
             s_idx: int,
@@ -2370,6 +2434,7 @@ class VNPTBuilderAgent(BaseAgent):
             prev_img_sig: str | None,
             is_action: bool,
         ) -> tuple[str, str, bool]:
+            nonlocal last_pdf_remind_step
             existed_before = img_sig in screen_id_map
             cur_sid = screen_id_map.setdefault(img_sig, f"S{len(screen_id_map)}")
             if prev_img_sig is None:
@@ -2379,34 +2444,18 @@ class VNPTBuilderAgent(BaseAgent):
             else:
                 prev_sid = screen_id_map.setdefault(prev_img_sig, f"S{len(screen_id_map)}")
                 state_pair = f"{prev_sid}->{cur_sid}"
-                def _norm_gui_item(item: dict[str, Any]) -> dict[str, Any]:
-                    d = {k: v for k, v in item.items() if k != "take_screenshot"}
-                    if "action" in d:
-                        act_v = d.pop("action")
-                        d.setdefault("type", act_v)
-                    if isinstance(d.get("type"), str):
-                        d["type"] = d["type"].strip().lower()
-                    return d
-
-                norm_args = _norm_gui_item(g_args)
-                raw_acts = norm_args.get("actions")
-                if isinstance(raw_acts, list):
-                    norm_acts = [_norm_gui_item(a) if isinstance(a, dict) else a for a in raw_acts]
-                    if len(norm_acts) == 1 and isinstance(norm_acts[0], dict) and set(norm_args.keys()) == {"actions"}:
-                        norm_args = norm_acts[0]
-                    else:
-                        norm_args["actions"] = norm_acts
-                act_raw = json.dumps(norm_args, sort_keys=True, ensure_ascii=False)
-                act_sig = hashlib.sha1(act_raw.encode("utf-8", "ignore")).hexdigest()[:16]
-                trans_key = (prev_sid, act_sig, cur_sid)
-                repeated_trans = trans_key in seen_gui_transitions
+                coarse_sig = _coarse_gui_action_sig(g_args)
+                trans_key = (prev_sid, coarse_sig, cur_sid)
+                prev_epoch = gui_loop_epochs.get(trans_key)
+                repeated_without_progress = prev_epoch is not None and prev_epoch == progress_epoch
                 if is_action:
                     seen_gui_transitions.add(trans_key)
+                    gui_loop_epochs[trans_key] = progress_epoch
                 if is_action and img_sig == prev_img_sig:
                     status_txt = "KHÔNG đổi"
                     is_noop = True
-                elif is_action and existed_before and repeated_trans:
-                    status_txt = f"LẶP màn cũ {cur_sid}!"
+                elif is_action and existed_before and repeated_without_progress:
+                    status_txt = f"unproductive_loop {cur_sid}!"
                     is_noop = True
                 elif is_action and existed_before:
                     status_txt = f"quay lại {cur_sid}"
@@ -2437,7 +2486,7 @@ class VNPTBuilderAgent(BaseAgent):
                     break
 
                 rem_sec_now = TASK_SOFT_BUDGET_SEC - elapsed
-                finalize_mode = elapsed >= FINALIZE_RESERVE_SEC or step_idx >= FINALIZE_STEP_AT
+                finalize_mode = elapsed >= finalize_reserve_sec or step_idx >= FINALIZE_STEP_AT
                 if not token_warn_sent and (total_in + total_out) >= 450_000:
                     token_warn_sent = True
                     finalize_mode = True
@@ -2522,12 +2571,15 @@ class VNPTBuilderAgent(BaseAgent):
 
                 gui_nav_fast = bool(
                     last_tool_name in ("gui_desktop", "x11_gui")
-                    and last_gui_nav_only
+                    and (last_gui_nav_only or last_gui_simple_exec)
+                    and step_idx > 2
+                    and (not is_batch_gui_task or plan_pinned)
                     and gui_stuck_count == 0
                     and unchanged_img_count == 0
                     and micro_diff_streak < 2
                     and not finalize_mode
                     and not force_medium_next
+                    and not escalate_next
                     and (
                         not visual_detail_task
                         or (last_gui_diff_pct is not None and last_gui_diff_pct < 8.0)
@@ -2546,6 +2598,7 @@ class VNPTBuilderAgent(BaseAgent):
                     gui_nav_fast=gui_nav_fast,
                 )
                 last_gui_nav_only = False
+                last_gui_simple_exec = False
                 step_effort = "medium" if (
                     rem_sec_now >= 220.0
                     and (
@@ -2838,6 +2891,17 @@ class VNPTBuilderAgent(BaseAgent):
                                         messages[old_idx]["content"] = f"[pin_fact cũ cho key='{pkey}' đã được thay thế]"
                                 pinned_facts.append(fact)
                                 ws_index.record_pin_key(pkey)
+                                progress_epoch += 1
+                                last_progress_step = step_idx
+                                fact_low = fact.lower()
+                                if pkey in ("policy", "quy_che", "rule", "rules") or any(
+                                    kw in fact_low for kw in ("quy chế", "quy_che", "policy", "điều khoản", "hạn mức")
+                                ):
+                                    policy_pinned = True
+                                    if last_gui_img_sig and last_gui_img_sig in screen_id_map:
+                                        pdf_screen_sids.add(screen_id_map[last_gui_img_sig])
+                                if pkey == "plan":
+                                    plan_pinned = True
                                 immutable_this = True
                             trunc_note = (
                                 f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
@@ -3125,6 +3189,9 @@ class VNPTBuilderAgent(BaseAgent):
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
                                 ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
+                                if p.lower().endswith("answer.json"):
+                                    progress_epoch += 1
+                                    last_progress_step = step_idx
                                 _bname = os.path.basename(p)
                                 recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = _check_py_syntax(p, content)
@@ -3186,6 +3253,9 @@ class VNPTBuilderAgent(BaseAgent):
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
                                 ws_index.record_action(step_idx, f"edit_file {p} -> OK")
+                                if p.lower().endswith("answer.json"):
+                                    progress_epoch += 1
+                                    last_progress_step = step_idx
                                 _bname = os.path.basename(p)
                                 recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = None
@@ -3253,6 +3323,22 @@ class VNPTBuilderAgent(BaseAgent):
                             noise_this = True
                         else:
                             data_url, info = await self._read_image_data_url(environment, p, max_dim=_safe_int(args.get("max_dim"), 1280))
+                            crop_cfg = args.get("crop")
+                            if data_url and isinstance(crop_cfg, dict) and data_url.startswith("data:image/png;base64,"):
+                                try:
+                                    raw_png = base64.b64decode(data_url[len("data:image/png;base64,") :])
+                                    cr_bytes, cr_box, cr_ok = crop_png_region(
+                                        raw_png,
+                                        _coord_int(crop_cfg.get("x"), 0),
+                                        _coord_int(crop_cfg.get("y"), 0),
+                                        _coord_int(crop_cfg.get("w"), 200),
+                                        _coord_int(crop_cfg.get("h"), 200),
+                                    )
+                                    if cr_ok:
+                                        data_url = "data:image/png;base64," + base64.b64encode(cr_bytes).decode("ascii")
+                                        info = f"{info} [crop 1:1 box={cr_box} bytes={len(cr_bytes)}]"
+                                except Exception:
+                                    pass
                             tool_text = info
                             if data_url:
                                 view_image_counts[p] = vi_cnt + 1
@@ -3413,6 +3499,8 @@ class VNPTBuilderAgent(BaseAgent):
                                     thumb_history=gui_thumb_history,
                                     roi_diff_pct=roi_pct_g,
                                     roi_l1=roi_l1_g,
+                                    roi_changed_frac_full=(round(roi_pct_g / 100.0, 4) if roi_pct_g is not None else None),
+                                    roi_l1_full=roi_l1_g,
                                     action_kind=act_kind_g,
                                 )
                                 change_kind_g, change_reason_g = classify_screen_change(
@@ -3422,13 +3510,19 @@ class VNPTBuilderAgent(BaseAgent):
                                     is_action=is_action_g,
                                     raw_same=(img_sig == last_gui_img_sig),
                                 )
+                                if is_action_g and change_kind_g == "local_ui":
+                                    progress_epoch += 1
+                                    last_progress_step = step_idx
                                 diff_pct_g = metrics_g.get("diff_pct")
                                 if diff_pct_g is None and last_gui_thumb is not None and cur_thumb_g is not None:
                                     diff_pct_g = compute_frame_diff_pct(last_gui_thumb, cur_thumb_g)
                                 state_pair_g, status_g, is_noop_g = _note_gui_screen(
                                     "gui_desktop", step_idx, args, img_sig, last_gui_img_sig, is_action_g,
                                 )
-                                is_stall_g = bool(is_action_g and change_kind_g in ("none", "micro_visual", "cyclic_repeat"))
+                                if is_noop_g and "unproductive_loop" in status_g:
+                                    change_kind_g = "unproductive_loop"
+                                    change_reason_g = status_g
+                                is_stall_g = bool(is_action_g and change_kind_g in ("none", "micro_visual", "unproductive_loop"))
                                 diff_note_g = f", {change_kind_g} ({change_reason_g})" if is_action_g else ""
                                 if diff_pct_g is not None:
                                     diff_note_g += f", diff={diff_pct_g:.1f}%"
@@ -3437,6 +3531,15 @@ class VNPTBuilderAgent(BaseAgent):
                                 tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g}{diff_note_g})]"
                                 if is_noop_g:
                                     tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
+                                cur_sid_g = screen_id_map.get(img_sig, "")
+                                if (
+                                    policy_pinned
+                                    and cur_sid_g in pdf_screen_sids
+                                    and step_idx > last_progress_step
+                                    and step_idx - last_pdf_remind_step >= 3
+                                ):
+                                    last_pdf_remind_step = step_idx
+                                    tool_text += "\n(Nhắc: quy chế PDF đã ghim ở `key='policy'` — quay lại danh sách và xử lý mục `[ ]` tiếp theo trong `key='plan'`.)"
                                 _save_gui_trace(
                                     gui_trace_dir,
                                     step=step_idx,
@@ -3458,6 +3561,13 @@ class VNPTBuilderAgent(BaseAgent):
                                 img_changed_g = img_sig not in recent_gui_img_sigs
                                 nav_only_g = all(_is_gui_nav_action(a) for a in seq_g)
                                 last_gui_nav_only = bool(is_action_g and img_changed_g and nav_only_g and not is_stall_g)
+                                last_gui_simple_exec = bool(
+                                    is_action_g
+                                    and img_changed_g
+                                    and not is_stall_g
+                                    and change_kind_g in ("structural", "scroll_moved", "local_ui")
+                                    and (len(seq_g) >= 2 or act_kind_g in ("type", "key", "scroll"))
+                                )
                                 if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1
@@ -3682,6 +3792,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 thumb_history=gui_thumb_history,
                                 roi_diff_pct=roi_pct_x,
                                 roi_l1=roi_l1_x,
+                                roi_changed_frac_full=(round(roi_pct_x / 100.0, 4) if roi_pct_x is not None else None),
+                                roi_l1_full=roi_l1_x,
                                 action_kind=act_kind_x,
                             )
                             change_kind_x, change_reason_x = classify_screen_change(
@@ -3691,13 +3803,19 @@ class VNPTBuilderAgent(BaseAgent):
                                 is_action=is_action,
                                 raw_same=(img_sig == last_gui_img_sig),
                             )
+                            if is_action and change_kind_x == "local_ui":
+                                progress_epoch += 1
+                                last_progress_step = step_idx
                             diff_pct_x = metrics_x.get("diff_pct")
                             if diff_pct_x is None and last_gui_thumb is not None and cur_thumb_x is not None:
                                 diff_pct_x = compute_frame_diff_pct(last_gui_thumb, cur_thumb_x)
                             state_pair_x, status_x, is_noop_x = _note_gui_screen(
                                 "x11_gui", step_idx, args, img_sig, last_gui_img_sig, is_action,
                             )
-                            is_stall_x = bool(is_action and change_kind_x in ("none", "micro_visual", "cyclic_repeat"))
+                            if is_noop_x and "unproductive_loop" in status_x:
+                                change_kind_x = "unproductive_loop"
+                                change_reason_x = status_x
+                            is_stall_x = bool(is_action and change_kind_x in ("none", "micro_visual", "unproductive_loop"))
                             diff_note_x = f", {change_kind_x} ({change_reason_x})" if is_action else ""
                             if diff_pct_x is not None:
                                 diff_note_x += f", diff={diff_pct_x:.1f}%"
@@ -3756,6 +3874,13 @@ class VNPTBuilderAgent(BaseAgent):
                             img_changed_x = img_sig not in recent_gui_img_sigs
                             nav_only_x = all(_is_gui_nav_action(a) for a in seq_x)
                             last_gui_nav_only = bool(is_action and img_changed_x and nav_only_x and not is_stall_x)
+                            last_gui_simple_exec = bool(
+                                is_action
+                                and img_changed_x
+                                and not is_stall_x
+                                and change_kind_x in ("structural", "scroll_moved", "local_ui")
+                                and (len(seq_x) >= 2 or act_kind_x in ("type", "key", "scroll"))
+                            )
                             recent_gui_img_sigs.append(img_sig)
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)

@@ -9,15 +9,16 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Ảnh có lưới 100px (nhãn vàng chỉ sát viền ngoài), vạch 50px và tâm chữ thập rỗng ĐỎ tại click gần nhất. "
-        "Mở link `<a>`/chữ hoặc dự phòng ngay khi click trượt (`diff<2%`): `Ctrl+F → mã → Esc → Enter` "
-        "(lưu ý `<tr onclick>`/`<div>` có thể không nhận `Enter`). "
-        "Gom thao tác form chắc chắn vào `actions=[...]`; `scroll` `dy in [-10,10]!=0`, `key` dùng `keys=[...]`, cấm `Ctrl+Plus`/`-`."
+        "[SKILL gui_api] Lưới 100px viền ngoài (nhãn vàng) + chữ thập ĐỎ tại click gần nhất. "
+        "Pha 1: đọc quy chế 1 lần → ghim `policy`; chốt `plan` ghi `CẦN LÀM: [ ] ...` & `BỎ QUA: ...`. "
+        "Pha 2: làm `[ ]->[x]`, ghi dần `answer.json` sau mỗi mục, xong hết gọi `finish`. "
+        "Click trượt (`diff<2%`): `Ctrl+F → mã → Esc → Enter`; `scroll` `dy in [-10,10]!=0`, `key` dùng `keys=[...]`, cấm `Ctrl+Plus`/`-`."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Ảnh chụp có sẵn lưới tọa độ 100px (số vàng), vạch 50px và tâm chữ thập ĐỎ (click gần nhất). "
-        "Gom chuỗi thao tác chắc chắn vào `actions=[{'action':...}]` kèm `wait` ngắn để giảm bước; ưu tiên phím tắt (`Ctrl+F`, `Tab`, `Enter`, `Page_Down`). "
-        "Cấm chạy `pkill Xvfb` hoặc xóa `/tmp/.X*-lock`."
+        "[SKILL x11_gui] Lưới 100px (nhãn vàng gọn) + chữ thập ĐỎ tại click gần nhất. "
+        "Pha 1: đọc yêu cầu → ghim `policy` & `plan` (`CẦN LÀM: [ ] ...` / `BỎ QUA: ...`). "
+        "Pha 2: làm dứt điểm `[ ]->[x]`, ghi tăng dần `answer.json` sau mỗi mục, xong gọi `finish`. "
+        "Gom `actions=[{'action':...}]` kèm `wait`; ưu tiên `Ctrl+F`/`Tab`/`Enter`/`Page_Down`. Cấm `pkill Xvfb` hoặc xóa `/tmp/.X*-lock`."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "
