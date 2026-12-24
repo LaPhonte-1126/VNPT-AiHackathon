@@ -281,7 +281,7 @@ Nguyên tắc cốt lõi:
    - `read_pdf(path, page_start=None, page_end=None)` (bóc chữ bằng `pdftotext -layout`; PDF scan thì dùng `pdftoppm` + `view_image`)
    - `read_table(path, sheet=None)` (CSV/JSON/XLSX/XLS, tự dò encoding UTF-8/CP1258/dấu phân cách)
    - `read_docx(path)` (bóc đoạn văn và bảng từ `.docx`, không cần cài thêm gói)
-   - `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx(path)` (LibreOffice chạy trong thư mục tạm, kiểm lỗi công thức `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/cache `None`)
+   - `read_table(path, sheet=None)` (CSV/JSON/XLSX), `read_xlsx_sheets(path, sheet=None)` (giữ tọa độ ô/công thức, không qua LibreOffice nên không mất dấu), `update_xlsx_cells(path, sheet, updates, out_path=None)` (sửa đúng từng ô như `{'C2': 150000}` mà không cần `openpyxl`), `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx(path)` (kiểm lỗi công thức `#REF!`/`#DIV/0!`/`#VALUE!`/`#NAME?`/cache `None`)
    - `write_csv(path, rows, fieldnames=None, delimiter=',')` (UTF-8 không BOM, tự bỏ dòng trống cuối)
    - `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`
    - `http_forms(html)` (bóc `<form>`, method, input ẩn/CSRF), `extract_tables(html)` (bóc bảng HTML thành list dict)

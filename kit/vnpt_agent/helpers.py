@@ -202,6 +202,191 @@ def _read_xlsx_stdlib(path: str, sheet: str | None = None) -> dict[str, list[lis
     return out
 
 
+def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str, Any]]:
+    """Read XLSX sheets via stdlib XML preserving cell coords, formulas, and raw values (no LibreOffice)."""
+    ns_m = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    out: dict[str, dict[str, Any]] = {}
+    with zipfile.ZipFile(path, "r") as zf:
+        names = set(zf.namelist())
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in ss_root.findall(f"{ns_m}si"):
+                shared.append("".join(t.text or "" for t in si.iter(f"{ns_m}t")))
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+            for rel in rr:
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if not tgt.startswith("xl/"):
+                    tgt = "xl/" + tgt
+                rels_map[rid] = tgt
+        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        sheet_items: list[tuple[str, str]] = []
+        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
+            sname = sh.attrib.get("name", f"Sheet{idx}")
+            rid = sh.attrib.get(f"{ns_r}id", "")
+            target = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+            sheet_items.append((sname, target))
+        if sheet:
+            sheet_items = [it for it in sheet_items if it[0] == sheet] or sheet_items[:1]
+        for sname, target in sheet_items:
+            if target not in names:
+                continue
+            ws_root = ET.fromstring(zf.read(target))
+            cells: dict[str, Any] = {}
+            formulas: dict[str, str] = {}
+            max_row = 0
+            max_col = 0
+            for row_el in ws_root.iter(f"{ns_m}row"):
+                rnum = int(row_el.attrib.get("r", 0) or 0)
+                if rnum > max_row:
+                    max_row = rnum
+                for c_el in row_el.findall(f"{ns_m}c"):
+                    ref = c_el.attrib.get("r", "")
+                    ci = _col_idx(ref) + 1
+                    if ci > max_col:
+                        max_col = ci
+                    f_el = c_el.find(f"{ns_m}f")
+                    if f_el is not None and f_el.text:
+                        formulas[ref] = "=" + f_el.text.lstrip("=")
+                    ctype = c_el.attrib.get("t", "")
+                    if ctype == "inlineStr":
+                        val: Any = "".join(t.text or "" for t in c_el.iter(f"{ns_m}t"))
+                    else:
+                        v_el = c_el.find(f"{ns_m}v")
+                        if v_el is None or v_el.text is None:
+                            val = None
+                        elif ctype == "s":
+                            si_idx = int(v_el.text)
+                            val = shared[si_idx] if 0 <= si_idx < len(shared) else v_el.text
+                        elif ctype == "b":
+                            val = v_el.text == "1"
+                        elif ctype in ("str", "e"):
+                            val = v_el.text
+                        else:
+                            try:
+                                fval = float(v_el.text)
+                                val = int(fval) if fval.is_integer() else fval
+                            except ValueError:
+                                val = v_el.text
+                    cells[ref] = val
+            out[sname] = {"max_row": max_row, "max_col": max_col, "cells": cells, "formulas": formulas}
+    return out
+
+
+def update_xlsx_cells(path: str, sheet: str | None, updates: dict[str, Any], out_path: str | None = None) -> str:
+    """Update specific cell refs (e.g. {'C2': 150000, 'D2': 'Đạt'}) in an existing XLSX without openpyxl.
+
+    Preserves all other sheets, styles, and formatting. Values starting with '=' are written as formulas.
+    """
+    ns_m_uri = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    ns_m = "{" + ns_m_uri + "}"
+    ns_r = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+    ET.register_namespace("", ns_m_uri)
+    ET.register_namespace("r", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
+    dest = out_path or path
+    with zipfile.ZipFile(path, "r") as zin:
+        names = zin.namelist()
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in names:
+            rr = ET.fromstring(zin.read("xl/_rels/workbook.xml.rels"))
+            for rel in rr:
+                rid = rel.attrib.get("Id", "")
+                tgt = rel.attrib.get("Target", "").lstrip("/")
+                if not tgt.startswith("xl/"):
+                    tgt = "xl/" + tgt
+                rels_map[rid] = tgt
+        wb_root = ET.fromstring(zin.read("xl/workbook.xml"))
+        target_xml = None
+        for idx, sh in enumerate(wb_root.iter(f"{ns_m}sheet"), 1):
+            sname = sh.attrib.get("name", f"Sheet{idx}")
+            rid = sh.attrib.get(f"{ns_r}id", "")
+            tgt = rels_map.get(rid, f"xl/worksheets/sheet{idx}.xml")
+            if target_xml is None and (sheet is None or sname == sheet):
+                target_xml = tgt
+        if not target_xml or target_xml not in names:
+            raise ValueError(f"Sheet not found: {sheet}")
+        ws_root = ET.fromstring(zin.read(target_xml))
+        sheet_data = ws_root.find(f"{ns_m}sheetData")
+        if sheet_data is None:
+            sheet_data = ET.SubElement(ws_root, f"{ns_m}sheetData")
+        rows_by_num: dict[int, ET.Element] = {}
+        for r_el in sheet_data.findall(f"{ns_m}row"):
+            rn = int(r_el.attrib.get("r", 0) or 0)
+            if rn > 0:
+                rows_by_num[rn] = r_el
+        for ref_raw, val in updates.items():
+            ref = str(ref_raw).strip().upper()
+            digits = "".join(ch for ch in ref if ch.isdigit())
+            if not digits:
+                continue
+            rnum = int(digits)
+            r_el = rows_by_num.get(rnum)
+            if r_el is None:
+                r_el = ET.Element(f"{ns_m}row", {"r": str(rnum)})
+                inserted = False
+                for i, ex_r in enumerate(list(sheet_data)):
+                    ex_rn = int(ex_r.attrib.get("r", 0) or 0)
+                    if ex_rn > rnum:
+                        sheet_data.insert(i, r_el)
+                        inserted = True
+                        break
+                if not inserted:
+                    sheet_data.append(r_el)
+                rows_by_num[rnum] = r_el
+            c_el = None
+            target_ci = _col_idx(ref)
+            for ex_c in r_el.findall(f"{ns_m}c"):
+                if ex_c.attrib.get("r", "").upper() == ref:
+                    c_el = ex_c
+                    break
+            if c_el is None:
+                c_el = ET.Element(f"{ns_m}c", {"r": ref})
+                inserted_c = False
+                for i, ex_c in enumerate(list(r_el)):
+                    if _col_idx(ex_c.attrib.get("r", "A1")) > target_ci:
+                        r_el.insert(i, c_el)
+                        inserted_c = True
+                        break
+                if not inserted_c:
+                    r_el.append(c_el)
+            style_attr = c_el.attrib.get("s")
+            for child in list(c_el):
+                c_el.remove(child)
+            c_el.attrib.clear()
+            c_el.attrib["r"] = ref
+            if style_attr is not None:
+                c_el.attrib["s"] = style_attr
+            if val is None:
+                pass
+            elif isinstance(val, bool):
+                c_el.attrib["t"] = "b"
+                v_el = ET.SubElement(c_el, f"{ns_m}v")
+                v_el.text = "1" if val else "0"
+            elif isinstance(val, (int, float)):
+                v_el = ET.SubElement(c_el, f"{ns_m}v")
+                v_el.text = str(val)
+            elif isinstance(val, str) and val.startswith("="):
+                f_el = ET.SubElement(c_el, f"{ns_m}f")
+                f_el.text = val[1:]
+            else:
+                c_el.attrib["t"] = "inlineStr"
+                is_el = ET.SubElement(c_el, f"{ns_m}is")
+                t_el = ET.SubElement(is_el, f"{ns_m}t")
+                t_el.text = str(val)
+        new_xml = ET.tostring(ws_root, encoding="utf-8", xml_declaration=True)
+        tmp_dest = dest + ".tmp"
+        with zipfile.ZipFile(tmp_dest, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                data = new_xml if item.filename == target_xml else zin.read(item.filename)
+                zout.writestr(item, data)
+    os.replace(tmp_dest, dest)
+    return dest
+
+
 def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
     """Read CSV, JSON, or XLSX into a list of dicts with automatic encoding/delimiter detection."""
     low = path.lower()
