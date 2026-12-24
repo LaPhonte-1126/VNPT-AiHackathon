@@ -290,7 +290,7 @@ def _compact_messages(
                     fn = tc.get("function")
                     if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
                         if fn.get("name") == "pin_fact":
-                            fn["arguments"] = "{}"
+                            fn["arguments"] = '{"fact": "(đã ghim)"}'
                         else:
                             fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=arg_cap)
             content = msg.get("content")
@@ -798,7 +798,7 @@ class WorkspaceIndex:
             if base in ("vnpt_kit.py",) or base.startswith("cmd_out_"):
                 continue
             cleaned.append(p)
-        for p in cleaned[:10]:
+        for p in cleaned[:12]:
             self.record_file(p, f"b{step_idx}")
 
     def file_hint(self) -> str:
@@ -2468,7 +2468,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if (rc == 0 and any(tok in cmd_l for tok in (">", "-o ", "--output", "tee ", "open(", "write_text", "write_bytes", "to_excel", "to_csv", "cp ", "mv ", "pdftoppm", "save("))) or is_fnf:
                                 _, ls_out, _ = await self._exec(
                                     environment,
-                                    "find /app/output -type f 2>/dev/null | head -n 12; find /tmp -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 12 | cut -d' ' -f2-",
+                                    "find /app/output -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 6 | cut -d' ' -f2-; find /tmp -maxdepth 2 -type f -printf '%T@ %p\\n' 2>/dev/null | sort -rn | head -n 8 | cut -d' ' -f2-",
                                     timeout_sec=5,
                                 )
                                 real_paths = [ln for ln in (ls_out or "").splitlines() if ln.strip()]

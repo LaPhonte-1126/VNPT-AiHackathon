@@ -123,7 +123,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     },
                     "actions": {
                         "type": "array",
-                        "description": "Danh sách bước tuần tự (vd: [{'action':'click','x':100,'y':200},{'action':'type','text':'abc'},{'action':'key','key':'Return'}]).",
+                        "description": "Danh sách bước tuần tự (vd: [{'type':'click','x':100,'y':200},{'type':'type','text':'abc'},{'type':'key','keys':['Return']}]).",
                         "items": {"type": "object"},
                     },
                     "x": {"type": "integer"},
