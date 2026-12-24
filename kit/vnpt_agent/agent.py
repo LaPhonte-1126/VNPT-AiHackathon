@@ -99,12 +99,16 @@ from .helper import (
     build_grid_overlay_py,
     build_text_query_py,
     build_text_read_py,
+    build_verifier_messages,
     can_spawn_job,
+    detect_surface_type,
     extract_probe_dossier,
     extract_probe_images,
     format_job_notifications,
     format_mutation_receipts,
     parse_resource_probe,
+    parse_verifier_verdict,
+    should_run_red_team,
 )
 from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS
 from .trajectory import TrajectoryWriter
@@ -991,13 +995,14 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                 return f"Không đọc được PDF `{p}` (text rỗng/timeout và pdftoppm lỗi rc={rc_r}: {err_r[:200]}).", [], False, 0, 0
 
+            disp_end = min(p_end, total_pages) if total_pages else p_end
             more_pg = f" — còn trang {p_end + 1}–{total_pages}" if (total_pages and p_end < total_pages) else ""
             if summarize and len(raw_text) > 1200:
                 summary, pt, ct = await self._llm_summarize_text(
                     client, summary_model, p, raw_text, instruction, query, summary_cache, remaining_sec=remaining_sec,
                 )
                 return (
-                    f"[TÓM TẮT NGỮ NGHĨA `{p}` trang {p_start}–{p_end}{pg_note} ({len(raw_text)} ký tự gốc){more_pg}]\n{summary}\n"
+                    f"[TÓM TẮT NGỮ NGHĨA `{p}` trang {p_start}–{disp_end}{pg_note} ({len(raw_text)} ký tự gốc){more_pg}]\n{summary}\n"
                     "(Lưu ý: dùng `query` trên tệp gốc để kiểm chứng lại con số hoặc điều kiện biên trước khi chốt kết quả.)",
                     [],
                     True,
@@ -1008,8 +1013,8 @@ class VNPTBuilderAgent(BaseAgent):
                 ql = query.lower()
                 lines = raw_text.splitlines()
                 hits = [f"L{i+1}: {ln}" for i, ln in enumerate(lines) if ql in ln.lower()][:60]
-                return f"PDF `{p}` (trang {p_start}–{p_end}{pg_note}{more_pg}) QUERY={query!r} HITS={len(hits)}:\n" + "\n".join(hits), [], True, 0, 0
-            return _truncate(f"PDF `{p}` (trang {p_start}–{p_end}{pg_note}{more_pg}, {len(raw_text)} ký tự):\n{raw_text}"), [], True, 0, 0
+                return f"PDF `{p}` (trang {p_start}–{disp_end}{pg_note}{more_pg}) QUERY={query!r} HITS={len(hits)}:\n" + "\n".join(hits), [], True, 0, 0
+            return _truncate(f"PDF `{p}` (trang {p_start}–{disp_end}{pg_note}{more_pg}, {len(raw_text)} ký tự):\n{raw_text}"), [], True, 0, 0
 
         # 5. Text / code / CSV / JSON / XML
         if query:
@@ -1415,7 +1420,7 @@ class VNPTBuilderAgent(BaseAgent):
         p_start = max(1, _safe_int(args.get("page_start"), 1))
         p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
         high_precision = bool(args.get("high_precision", False))
-        max_items = 10
+        max_items = 6 if high_precision else 12
 
         stat_py = (
             "import json, os\n"
@@ -1440,11 +1445,13 @@ class VNPTBuilderAgent(BaseAgent):
                 pass
 
         items: list[tuple[str, str, tuple[str, int, int]]] = []
+        text_blocks: list[str] = []
         errors: list[str] = []
+        skipped_paths: list[str] = []
         capped_note = ""
-        for p in paths:
+        for idx_p, p in enumerate(paths):
             if len(items) >= max_items:
-                capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — gọi thêm `extract_vision` cho phần còn lại.)"
+                skipped_paths.extend(paths[idx_p:])
                 break
             if p not in src_stats:
                 errors.append(f"=== {p} ===\n(Không tìm thấy tệp `{p}` trong container.)")
@@ -1453,27 +1460,66 @@ class VNPTBuilderAgent(BaseAgent):
             if p.lower().endswith(".pdf"):
                 rem_slots = max_items - len(items)
                 eff_end = min(p_end, p_start + rem_slots - 1)
+                rc_inf, out_inf, _ = await self._exec(
+                    env,
+                    f"pdfinfo {shlex.quote(p)} 2>/dev/null | awk '/^Pages:/{{print $2}}' || true",
+                    timeout_sec=8,
+                )
+                if rc_inf == 0 and (out_inf or "").strip().isdigit():
+                    total_pg = int(out_inf.strip())
+                    if total_pg > 0:
+                        if p_start > total_pg:
+                            continue
+                        eff_end = min(eff_end, total_pg)
+                scan_pages: list[int] = []
+                for pg_num in range(p_start, eff_end + 1):
+                    rc_txt, out_txt, _ = await self._exec(
+                        env,
+                        f"pdftotext -layout -f {pg_num} -l {pg_num} {shlex.quote(p)} - 2>/dev/null || true",
+                        timeout_sec=10,
+                    )
+                    clean_txt = (out_txt or "").strip()
+                    if rc_txt == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
+                        text_blocks.append(f"=== {p} (trang {pg_num}, pdftotext) ===\n{clean_txt}")
+                    else:
+                        scan_pages.append(pg_num)
+                if eff_end < p_end and not scan_pages:
+                    capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+                if not scan_pages:
+                    continue
                 ocr_dir = f"/tmp/vnpt_pdf_{uuid.uuid4().hex[:8]}"
                 prefix = f"{ocr_dir}/p"
                 rc_pdf, out_pdf, err_pdf = await self._exec(
                     env,
-                    f"mkdir -p {ocr_dir} && pdftoppm -jpeg -r 140 -f {p_start} -l {eff_end} {shlex.quote(p)} {prefix} && ls -1 {prefix}*.jpg 2>/dev/null || true",
+                    f"mkdir -p {ocr_dir} && pdftoppm -jpeg -r 140 -f {min(scan_pages)} -l {max(scan_pages)} {shlex.quote(p)} {prefix} && ls -1 {prefix}*.jpg 2>/dev/null || true",
                     timeout_sec=30,
                 )
                 jpgs = sorted(ln.strip() for ln in out_pdf.splitlines() if ln.strip().endswith((".jpg", ".jpeg")))
                 if not jpgs:
                     errors.append(f"=== {p} ===\n(Lỗi chuyển PDF sang ảnh rc={rc_pdf}: {(err_pdf or out_pdf)[:200]})")
                     continue
-                for idx_pg, jpg in enumerate(jpgs[:rem_slots]):
-                    pg_num = p_start + idx_pg
+                base_pg = min(scan_pages)
+                scan_set = set(scan_pages)
+                for idx_pg, jpg in enumerate(jpgs):
+                    pg_num = base_pg + idx_pg
+                    if pg_num not in scan_set:
+                        continue
+                    if len(items) >= max_items:
+                        skipped_paths.append(f"{p}#p{pg_num}")
+                        break
                     label = f"{p} (trang {pg_num})"
                     items.append((label, jpg, (f"{p}#p{pg_num}", sz, mtime)))
                 if eff_end < p_end:
                     capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
             else:
                 items.append((p, p, (p, sz, mtime)))
+        if skipped_paths:
+            preview = ", ".join(skipped_paths[:10]) + (f" (+{len(skipped_paths) - 10})" if len(skipped_paths) > 10 else "")
+            capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
 
         if not items:
+            if text_blocks:
+                return "\n\n".join(text_blocks + errors) + capped_note, True, 0, 0
             return "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất.", False, 0, 0
 
         vision_model = models["pro"] if high_precision else models["swift"]
@@ -1484,7 +1530,7 @@ class VNPTBuilderAgent(BaseAgent):
         if prompt_extra:
             base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
 
-        sem = asyncio.Semaphore(3)
+        sem = asyncio.Semaphore(1 if high_precision else 2)
         t_vis_start = time.monotonic()
 
         async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int]) -> tuple[str, int, int, bool]:
@@ -1494,40 +1540,56 @@ class VNPTBuilderAgent(BaseAgent):
                 data_url, info = await self._read_image_data_url(env, img_path, max_dim=1400)
                 if not data_url:
                     return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
-                rem_left = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                kwargs: dict[str, Any] = {
-                    "model": vision_model,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": base_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        }
-                    ],
-                    "temperature": 0,
-                    "stream": False,
-                    "max_tokens": 2048,
-                }
-                if not high_precision and "pro" not in vision_model.lower():
-                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                try:
-                    resp = await asyncio.wait_for(
-                        client.chat.completions.create(**kwargs),
-                        timeout=min(40.0, rem_left),
-                    )
-                    content = (resp.choices[0].message.content or "").strip() or "(Trống)"
-                    usage = getattr(resp, "usage", None)
-                    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-                    ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                    vision_cache[ckey] = content
-                    return f"=== {label} ===\n{content}", pt, ct, True
-                except Exception as exc:
-                    return f"=== {label} ===\n(Lỗi trích xuất vision: {exc})", 0, 0, False
+                candidates = [vision_model]
+                if models.get("swift") and models["swift"] != vision_model:
+                    candidates.append(models["swift"])
+                last_err = ""
+                for cand_m in candidates:
+                    rem_left = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                    kwargs: dict[str, Any] = {
+                        "model": cand_m,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": base_prompt},
+                                    {"type": "image_url", "image_url": {"url": data_url}},
+                                ],
+                            }
+                        ],
+                        "temperature": 0,
+                        "stream": False,
+                        "max_tokens": 3072,
+                    }
+                    if "pro" not in cand_m.lower():
+                        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                    for att_v in range(3):
+                        rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                        try:
+                            resp = await asyncio.wait_for(
+                                client.chat.completions.create(**kwargs),
+                                timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
+                            )
+                            content = (resp.choices[0].message.content or "").strip() or "(Trống)"
+                            usage = getattr(resp, "usage", None)
+                            pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                            ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                            vision_cache[ckey] = content
+                            return f"=== {label} ===\n{content}", pt, ct, True
+                        except Exception as exc:
+                            last_err = f"{type(exc).__name__}: {exc}"
+                            is_rl = isinstance(exc, RateLimitError) or "429" in last_err
+                            is_5xx = isinstance(exc, InternalServerError) or (
+                                isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
+                            )
+                            if (is_rl or is_5xx) and att_v < 2 and rem_try > 15.0:
+                                await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, 2)] + random.uniform(0.2, 0.9))
+                                continue
+                            break
+                return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False
 
         results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
-        blocks = list(errors)
+        blocks = list(text_blocks) + list(errors)
         total_pt = 0
         total_ct = 0
         any_ok = False
@@ -1539,6 +1601,105 @@ class VNPTBuilderAgent(BaseAgent):
                 any_ok = True
         merged = "\n\n".join(blocks) + capped_note
         return merged, any_ok, total_pt, total_ct
+
+    async def _collect_red_team_evidence(self, env: BaseEnvironment, out_check: str) -> tuple[str, str]:
+        """Collect bounded /app/output previews and recent mutations.jsonl receipts (0 LLM tokens)."""
+        py = (
+            "import json, os, sys\n"
+            "out_parts = []\n"
+            "root = '/app/output'\n"
+            "if os.path.isdir(root):\n"
+            "  for dp, _, fns in os.walk(root):\n"
+            "    for fn in sorted(fns):\n"
+            "      p = os.path.join(dp, fn)\n"
+            "      if p.endswith('.xlsx') or p.endswith('.xls'):\n"
+            "        try:\n"
+            "          if '/tmp' not in sys.path: sys.path.append('/tmp')\n"
+            "          import vnpt_kit\n"
+            "          smap = vnpt_kit.read_xlsx_sheets(p)\n"
+            "          for sn, sv in list(smap.items())[:3]:\n"
+            "            tbl = vnpt_kit.read_table(p, sheet=sn)\n"
+            "            out_parts.append(f'=== {p} [{sn}] ({len(tbl)} rows) ===\\n' + json.dumps(tbl[:25], ensure_ascii=False))\n"
+            "        except Exception as e:\n"
+            "          out_parts.append(f'=== {p} (err={e}) ===')\n"
+            "      elif os.path.getsize(p) <= 200000:\n"
+            "        try:\n"
+            "          txt = open(p, 'r', encoding='utf-8-sig', errors='replace').read()\n"
+            "          if len(txt) > 5500: txt = txt[:3800] + '\\n...\\n' + txt[-1500:]\n"
+            "          out_parts.append(f'=== {p} ===\\n' + txt)\n"
+            "        except Exception as e:\n"
+            "          out_parts.append(f'=== {p} (err={e}) ===')\n"
+            "mut_lines = []\n"
+            "mp = '/tmp/vnpt_ws/mutations.jsonl'\n"
+            "if os.path.isfile(mp):\n"
+            "  try:\n"
+            "    mut_lines = open(mp, 'r', encoding='utf-8', errors='replace').read().splitlines()[-20:]\n"
+            "  except Exception: pass\n"
+            "print(json.dumps({'preview': '\\n\\n'.join(out_parts)[:6200], 'mutations': '\\n'.join(mut_lines)[:2500]}, ensure_ascii=False))\n"
+        )
+        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=10)
+        preview, muts = "", ""
+        if rc == 0 and out.strip():
+            try:
+                obj = json.loads(out.strip().splitlines()[-1])
+                preview = str(obj.get("preview") or "")
+                muts = str(obj.get("mutations") or "")
+            except (ValueError, TypeError):
+                preview = out[:4000]
+        evidence = f"OUT_CHECK: {out_check}\n" + (f"MUTATIONS_LOG:\n{muts}" if muts else "MUTATIONS_LOG: (không có)")
+        return preview, evidence
+
+    async def _run_red_team_verifier(
+        self,
+        client: AsyncOpenAI,
+        pro_model: str,
+        *,
+        instruction: str,
+        surface_type: str,
+        summary: str,
+        output_preview: str,
+        evidence: str,
+        pinned_facts: str,
+        remaining_sec: float,
+    ) -> tuple[bool, str, int, int]:
+        """Run stateless zero-history v-pro verifier (response_format=json_object). Fails open on error."""
+        v_msgs = build_verifier_messages(
+            instruction=instruction,
+            surface_type=surface_type,
+            summary=summary,
+            output_preview=output_preview,
+            evidence=evidence,
+            pinned_facts=pinned_facts,
+        )
+        kwargs: dict[str, Any] = {
+            "model": pro_model,
+            "messages": v_msgs,
+            "temperature": 0,
+            "stream": False,
+            "max_tokens": 4096,
+            "response_format": {"type": "json_object"},
+        }
+        if "pro" in pro_model.lower():
+            kwargs["reasoning_effort"] = "low"
+        try:
+            resp = await asyncio.wait_for(
+                client.chat.completions.create(**kwargs),
+                timeout=min(40.0, max(10.0, remaining_sec - 55.0)),
+            )
+            msg_rt = resp.choices[0].message
+            content = (msg_rt.content or "").strip()
+            usage = getattr(resp, "usage", None)
+            pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            ct = int(getattr(usage, "completion_tokens", 0) or 0)
+            should_bounce, note, _ = parse_verifier_verdict(content)
+            if not content:
+                fr = getattr(resp.choices[0], "finish_reason", None)
+                note = f"Red-team trả content rỗng (finish_reason={fr}) — fail-open."
+            elif "Không parse được" in note:
+                note = f"{note} raw={content[:140]!r}"
+            return should_bounce, note, pt, ct
+        except Exception as exc:
+            return False, f"Red-team bỏ qua (fail-open: {type(exc).__name__})", 0, 0
 
     async def _check_finish(
         self,
@@ -1554,8 +1715,14 @@ class VNPTBuilderAgent(BaseAgent):
         step_idx: int,
         remaining_sec: float,
         finish_audit_bounces: int,
+        client: AsyncOpenAI | None = None,
+        instruction: str = "",
+        surface_type: str = "pure_cli",
+        pinned_facts: str = "",
+        has_mutations: bool = False,
+        task_tokens: int = 0,
     ) -> tuple[bool, str, bool, int]:
-        """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; cap only v-pro bounce.
+        """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; run 1 red-team or v-pro bounce.
 
         Returns: (accepted, tool_text, should_bounce_pro, new_finish_audit_bounces)
         """
@@ -1572,6 +1739,35 @@ class VNPTBuilderAgent(BaseAgent):
                 "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
             )
             return False, tool_text, False, finish_audit_bounces
+        has_out_or_mut = bool("FILES:" in out_check or has_mutations)
+        if client is not None and should_run_red_team(
+            finish_audit_bounces=finish_audit_bounces,
+            remaining_sec=remaining_sec,
+            task_tokens=task_tokens,
+            step_idx=step_idx,
+            max_steps=MAX_STEPS,
+            finalize_mode=finalize_mode,
+            has_output_or_mutation=has_out_or_mut,
+        ):
+            out_preview, rt_evidence = await self._collect_red_team_evidence(env, out_check)
+            bounce, rt_note, rt_pt, rt_ct = await self._run_red_team_verifier(
+                client,
+                pro_model,
+                instruction=instruction,
+                surface_type=surface_type,
+                summary=summary,
+                output_preview=out_preview,
+                evidence=rt_evidence,
+                pinned_facts=pinned_facts,
+                remaining_sec=remaining_sec,
+            )
+            self._last_rt_tokens = (rt_pt, rt_ct)
+            self._last_rt_note = rt_note
+            if bounce:
+                tool_text = f"KIỂM TRA ĐỐI KHÁNG (RED-TEAM) PHÁT HIỆN LỖI CẦN SỬA:\n{rt_note}"
+                return False, tool_text, True, finish_audit_bounces + 1
+            tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn; red-team: {rt_note}). {out_check}. Kết thúc: {summary}"
+            return True, tool_text, False, finish_audit_bounces + 1
         if active_model != pro_model and finish_audit_bounces < 1 and step_idx <= MAX_STEPS - 4 and remaining_sec >= 60.0:
             tool_text = (
                 f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối "
@@ -1585,7 +1781,7 @@ class VNPTBuilderAgent(BaseAgent):
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
-        route_mode = os.environ.get("VNPT_ROUTE_MODE", "balanced").strip().lower()
+        route_mode = os.environ.get("VNPT_ROUTE_MODE", "pro").strip().lower()
 
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
@@ -1651,6 +1847,7 @@ class VNPTBuilderAgent(BaseAgent):
         cmd_counter = 0
         bg_jobs: dict[str, dict[str, Any]] = {}
         consecutive_errors = 0
+        consecutive_llm_timeouts = 0
         recent_sigs: list[str] = []
         recent_err_outs: list[str] = []
         ok_cmd_steps: dict[str, int] = {}
@@ -1669,6 +1866,9 @@ class VNPTBuilderAgent(BaseAgent):
         mutations_line_count = 0
         step_warn_sent = False
         finalize_mode_sent = False
+        token_warn_sent = False
+        self._last_rt_tokens = (0, 0)
+        self._last_rt_note = ""
         failed_pdf_paths: set[str] = set()
         global_pdf_tripped = False
         completed_mutation_fps: set[str] = set()
@@ -1688,7 +1888,18 @@ class VNPTBuilderAgent(BaseAgent):
                     traj.add_step(source="system", message="Đạt ngưỡng thời gian mềm (540s), dừng an toàn.")
                     break
 
+                rem_sec_now = TASK_SOFT_BUDGET_SEC - elapsed
                 finalize_mode = elapsed >= FINALIZE_RESERVE_SEC or step_idx >= FINALIZE_STEP_AT
+                if not token_warn_sent and (total_in + total_out) >= 450_000:
+                    token_warn_sent = True
+                    finalize_mode = True
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[CẢNH BÁO NGÂN SÁCH TOKEN — {(total_in + total_out):,} token] "
+                            "Chốt kết quả đã xác minh vào `/app/output/` (hoặc kiểm tra nhẹ read-back) và gọi `finish` ngay."
+                        ),
+                    })
                 if finalize_mode and not finalize_mode_sent:
                     finalize_mode_sent = True
                     messages.append({
@@ -1773,11 +1984,14 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool_args=last_tool_args,
                 )
                 step_effort = "medium" if (
-                    step_idx == 1
-                    or escalate_next
-                    or pro_cooldown > 0
-                    or consecutive_errors >= 1
-                    or force_medium_next
+                    rem_sec_now >= 180.0
+                    and (
+                        step_idx == 1
+                        or escalate_next
+                        or pro_cooldown > 0
+                        or consecutive_errors >= 1
+                        or force_medium_next
+                    )
                 ) else "low"
                 escalate_next = False
                 saw_image_next = False
@@ -1822,7 +2036,9 @@ class VNPTBuilderAgent(BaseAgent):
                 send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
 
                 rem_llm = max(15.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                llm_cap = min(55.0, rem_llm)
+                llm_cap = min(45.0 if "pro" in active_model.lower() else 35.0, rem_llm)
+                orig_model = active_model
+                fallback_from: str | None = None
                 try:
                     resp = await asyncio.wait_for(
                         self._call_llm_v4(
@@ -1861,15 +2077,31 @@ class VNPTBuilderAgent(BaseAgent):
                                     ),
                                     timeout=min(fb_cap, max(10.0, rem_after - 10.0)),
                                 )
+                                fallback_from = orig_model
                                 break
                             except asyncio.TimeoutError:
                                 continue
                     if resp is None:
+                        consecutive_llm_timeouts += 1
+                        rem_retry = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                        if rem_retry >= 100.0 and consecutive_llm_timeouts < 2:
+                            traj.add_step(
+                                source="system",
+                                message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback) ở bước {step_idx} (còn {int(rem_retry)}s) — chờ 4s và thử lại.",
+                            )
+                            await asyncio.sleep(4.0)
+                            continue
                         traj.add_step(
                             source="system",
                             message=f"LLM timeout ({int(llm_cap)}s + swift/flash fallback) ở bước {step_idx} — dừng an toàn.",
                         )
                         break
+                consecutive_llm_timeouts = 0
+                if fallback_from:
+                    traj.add_step(
+                        source="system",
+                        message=f"Fallback model ở bước {step_idx}: {fallback_from.split('/')[-1]} -> {active_model.split('/')[-1]} (timeout {int(llm_cap)}s).",
+                    )
                 last_turn_image_msgs = 0
                 choice = resp.choices[0]
                 finish_reason = getattr(choice, "finish_reason", None)
@@ -2541,6 +2773,17 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "finish":
                         summary = str(args.get("summary", ""))
                         remaining = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
+                        pinned_txt = "\n".join(
+                            str(messages[pi].get("content") or "")
+                            for pi in sorted(pinned_key_to_idx.values())
+                            if pi < len(messages)
+                        )
+                        surf_lbl = detect_surface_type(
+                            f"{'gui_api ' if has_gui_api else ''}{'x11 ' if has_x11 else ''}{' '.join(probe_hosts)}",
+                            instruction,
+                        )
+                        self._last_rt_tokens = (0, 0)
+                        self._last_rt_note = ""
                         accepted, tool_text, bounced_pro, finish_audit_bounces = await self._check_finish(
                             environment,
                             initial_hashes,
@@ -2553,7 +2796,21 @@ class VNPTBuilderAgent(BaseAgent):
                             step_idx=step_idx,
                             remaining_sec=remaining,
                             finish_audit_bounces=finish_audit_bounces,
+                            client=client,
+                            instruction=instruction,
+                            surface_type=surf_lbl,
+                            pinned_facts=pinned_txt,
+                            has_mutations=bool(ws_index.mutations),
+                            task_tokens=total_in + total_out,
                         )
+                        rt_pt, rt_ct = self._last_rt_tokens
+                        total_in += rt_pt
+                        total_out += rt_ct
+                        if self._last_rt_note:
+                            traj.add_step(
+                                source="system",
+                                message=f"Red-team verifier ({rt_pt}+{rt_ct} tok): {self._last_rt_note[:300]}",
+                            )
                         if accepted:
                             ws_index.record_action(step_idx, "finish => ACCEPTED")
                             should_finish = True

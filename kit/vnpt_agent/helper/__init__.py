@@ -61,4 +61,11 @@ from .probe import (
     extract_probe_dossier,
     extract_probe_images,
 )
+from .verifier import (
+    RED_TEAM_SYSTEM_PROMPT,
+    build_verifier_messages,
+    detect_surface_type,
+    parse_verifier_verdict,
+    should_run_red_team,
+)
 from .workspace import WorkspaceIndex

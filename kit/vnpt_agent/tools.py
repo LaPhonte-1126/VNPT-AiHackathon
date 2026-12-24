@@ -9,8 +9,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
             "description": (
                 "Chạy script Python trực tiếp trong container qua upload_file (không lỗi escape bash/WinError 206, "
                 "tự kiểm tra cú pháp trên host trước khi chạy, tự thêm /tmp vào sys.path để import `vnpt_kit`). "
-                "Ưu tiên `exec_python` thay cho `python3 -c` hoặc nhiều lệnh `run_bash` nhỏ lẻ: "
-                "1 script khám phá/tổng hợp, 1 script tính toán + ghi `/app/output/` + tự kiểm chứng."
+                "Container KHÔNG có `openpyxl`/`pypdf`/`PyPDF2`/`fitz`/`PIL`/`requests`/`pandas`/`numpy` — dùng `vnpt_kit.*`. "
+                "Ưu tiên `exec_python` trực tiếp (KHÔNG gọi `write_file` rồi copy lại vào `exec_python`)."
             ),
             "parameters": {
                 "type": "object",
@@ -96,7 +96,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Ghi nội dung UTF-8 vào tệp trong container bằng upload_file (không giới hạn độ dài, tránh lỗi escape bash). Có thể kèm `verify_cmd` để chạy kiểm tra ngay sau khi ghi trong cùng 1 lượt.",
+            "description": "Ghi nội dung UTF-8 vào tệp dữ liệu/đầu ra (`/app/output/*`). KHÔNG dùng `write_file` cho script Python cần chạy ngay rồi copy lại vào `exec_python` — hãy gọi thẳng `exec_python(code=...)` (hoặc kèm `verify_cmd` nếu bắt buộc dùng `write_file`).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -255,11 +255,11 @@ SYSTEM_PROMPT = """Bạn là kỹ sư AI tự chủ giải quyết bài toán VN
 
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Code-as-Action (`exec_python`):** ưu tiên viết script Python hoàn chỉnh qua `exec_python` thay cho `python3 -c` hay hàng chục lệnh `run_bash`/`curl` rời rạc — mục tiêu: 1 script khám phá/tổng hợp, 1 script tính toán + ghi `/app/output/` + tự kiểm chứng. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/cmd_out_*.txt`).
-3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt để trích xuất song song văn bản tiếng Việt, số liệu, ngày tháng và bảng Markdown (lưu thành text bền vững, không mất khi nén).
-4. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PIL`, `requests`, `numpy`, `cv2` (`exec_python` đã thêm `/tmp` vào `sys.path`, chỉ cần `import vnpt_kit`):
-   - Tệp/bảng: `read_pdf(path, page_start, page_end)`, `read_table(path, sheet)`, `read_docx(path)`, `read_xml(path)`, `search_files(root, contains, exts)`, `read_xlsx_sheets(path, sheet)`, `update_xlsx_cells(path, sheet, updates, out_path)`, `write_xlsx(path, sheets, recalc=True)`, `recalc_xlsx(path)`, `read_json(path)`, `write_json(path, data)`, `write_csv(path, rows)`, `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`.
-   - Web/HTML: `http_forms(html)`, `extract_tables(html)`, `HttpSession.from_session_file('/app/.session')` (`get`/`post_form`/`put`/`patch`/`delete` → `(status, text)`, `get_json`/`post_json` → `(status, data)`, `get_all_pages` → `(status, list)`, `post(url, data, json)`), cùng hàm tắt `http_get`/`get_json`/`post_json`/`post_form`/`read_file` (không dùng cho ảnh).
+2. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (tránh comment dài) và chạy trực tiếp bằng `exec_python` — KHÔNG gọi `write_file` rồi copy lại vào `exec_python`, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp cụ thể (không `cat /tmp/cmd_out_*.txt`).
+3. **Đọc ảnh/PDF scan song song (`extract_vision`):** khi có nhiều ảnh hoặc PDF scan, gọi `extract_vision(paths=[...], prompt=...)` 1 lượt (hàm tự dùng `pdftotext` miễn phí nếu PDF có lớp text và chỉ OCR trang scan).
+4. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PIL`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`, chỉ cần `import vnpt_kit`):
+   - Tệp/bảng: `read_pdf(path, page_start, page_end)`, `read_table(path, sheet)`, `read_docx(path)`, `read_xml(path)`, `search_files(root, contains, exts)`, `read_xlsx_sheets(path, sheet)`, `update_xlsx_cells(path, sheet, updates, out_path)`, `write_xlsx(path, {sheet: list[list] | list[dict]}, recalc=True)`, `recalc_xlsx(path)`, `read_json(path)`, `write_json(path, data)`, `write_csv(path, rows)`, `parse_vn_date(val)`, `parse_vn_number(val)`, `normalize_nfc(text)`, `auto_decode_vn(text)` / `tcvn3_to_unicode` / `vni_to_unicode`.
+   - Web/HTML: `http_forms(html)` → `[{action, method, enctype, fields:[{tag, name, type, value, options}]}]` (KHÔNG phải khóa `inputs`), `extract_tables(html)`, `HttpSession.from_session_file('/app/.session')` (`get`/`post_form`/`put`/`patch`/`delete` → `(status, text)`, `get_json`/`post_json` → `(status, data)`, `get_all_pages` → `(status, list)`, `post(url, data, json)`), cùng hàm tắt `http_get`/`get_json`/`post_json`/`post_form`/`read_file` (không dùng cho ảnh).
 5. **Ghim quy chế:** sau khi đọc yêu cầu/quy chế/bảng nguồn, gọi `pin_fact(key, fact)` để giữ đủ ngoại lệ và công thức; dùng lại `key` để cập nhật.
 6. **Web/API & GUI:** đọc form thật bằng `http_forms()` trước khi ghi; dùng `get_all_pages` và kiểm tra `len(items) == total`; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước khi thử lại. Với GUI (`gui_desktop`/`x11_gui`), đọc nhãn lưới tọa độ trên mép ảnh chụp mới nhất để click đúng `(x, y)` và gom các bước chắc chắn vào mảng `actions` (`gui_desktop` dùng `"type"`, `scroll` chỉ nhận `x, y, dy` với `dy != 0`, `key` dùng `"keys"`).
 7. **Read-back trước `finish`:** kiểm tra lại trạng thái API thật sau mọi thao tác ghi, kiểm tra `len == total`, định dạng/tên sheet/công thức đã có giá trị tính sẵn (không `None`), không dư dòng trống và chuẩn hóa Unicode NFC. Xem `[CHỈ MỤC HIỆN TẠI]` ở cuối mỗi lượt và luôn gọi công cụ."""

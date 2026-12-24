@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import re
 from typing import Any
 
@@ -802,7 +803,32 @@ def _sanitize_sheet_names(raw_names: list[Any]) -> list[str]:
     return out
 
 
-def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
+def _normalize_xlsx_rows(rows: Any) -> list[list[Any]]:
+    """Accept list[list] or list[dict] (auto-derives ordered header row from dict keys)."""
+    if not rows:
+        return []
+    seq = list(rows)
+    if isinstance(seq[0], dict):
+        headers: list[str] = []
+        seen: set[str] = set()
+        for r in seq:
+            if isinstance(r, dict):
+                for k in r.keys():
+                    ks = str(k)
+                    if ks not in seen:
+                        seen.add(ks)
+                        headers.append(ks)
+        out: list[list[Any]] = [headers]
+        for r in seq:
+            if isinstance(r, dict):
+                out.append([r.get(h, "") for h in headers])
+            elif isinstance(r, (list, tuple)):
+                out.append(list(r))
+        return out
+    return [list(r) if isinstance(r, (list, tuple)) else [r] for r in seq]
+
+
+def _write_xlsx_stdlib(path: str, sheets: dict[str, list[Any]]) -> None:
     """Minimal pure-stdlib XLSX writer used when openpyxl is not installed."""
     from xml.sax.saxutils import escape as _esc
 
@@ -856,7 +882,8 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
         zf.writestr("_rels/.rels", rels)
         zf.writestr("xl/workbook.xml", workbook)
         zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
-        for i, (_, rows) in enumerate(items, 1):
+        for i, (_, raw_rows) in enumerate(items, 1):
+            rows = _normalize_xlsx_rows(raw_rows)
             row_xmls: list[str] = []
             for r_idx, row in enumerate(rows, 1):
                 cells: list[str] = []
@@ -885,8 +912,8 @@ def _write_xlsx_stdlib(path: str, sheets: dict[str, list[list[Any]]]) -> None:
             zf.writestr(f"xl/worksheets/sheet{i}.xml", ws_xml)
 
 
-def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = True) -> str:
-    """Write dict of {sheet_name: rows} to XLSX; falls back to stdlib if openpyxl is missing.
+def write_xlsx(path: str, sheets: dict[str, list[Any]], recalc: bool = True) -> str:
+    """Write dict of {sheet_name: list[list] | list[dict]} to XLSX; falls back to stdlib if openpyxl is missing.
 
     When recalc=True (default), runs recalc_xlsx and stores errors in LAST_RECALC_ERRORS.
     """
@@ -901,11 +928,11 @@ def write_xlsx(path: str, sheets: dict[str, list[list[Any]]], recalc: bool = Tru
         sheet_names = _sanitize_sheet_names([k for k, _ in items])
         wb = openpyxl.Workbook()
         first = True
-        for name, (_, rows) in zip(sheet_names, items):
+        for name, (_, raw_rows) in zip(sheet_names, items):
             ws = wb.active if first else wb.create_sheet(title=name)
             ws.title = name
             first = False
-            for row in rows:
+            for row in _normalize_xlsx_rows(raw_rows):
                 clean_row = [None if isinstance(v, float) and not math.isfinite(v) else v for v in row]
                 ws.append(clean_row)
         wb.save(path)
@@ -1779,3 +1806,16 @@ def read_file(path: str, sheet: str | None = None) -> Any:
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         return f.read()
 '''
+
+
+def _load_vn_encoding_src() -> str:
+    """Append pure-stdlib vn_encoding.py directly into /tmp/vnpt_kit.py (single source of truth)."""
+    src = Path(__file__).with_name("vn_encoding.py").read_text(encoding="utf-8")
+    kept = [
+        ln for ln in src.splitlines()
+        if ln.strip() not in ("from __future__ import annotations", "import re", "import unicodedata")
+    ]
+    return "\n\n# --- vn_encoding (auto-embedded from helper/vn_encoding.py) ---\n" + "\n".join(kept) + "\n"
+
+
+VNPT_KIT_PY = VNPT_KIT_PY + _load_vn_encoding_src()
