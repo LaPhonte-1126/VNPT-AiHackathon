@@ -226,6 +226,44 @@ def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
     return n - 2
 
 
+def _shrink_code_arg_stub(raw_args: str, cap: int = 280) -> str:
+    """Collapse bulky exec_python/write_file/edit_file JSON args to a <= cap stub keeping save_as/path + first line."""
+    if len(raw_args) <= cap:
+        return raw_args
+    try:
+        parsed = json.loads(raw_args)
+    except (ValueError, TypeError):
+        return _head_tail(raw_args, cap, head_ratio=0.55)
+    if not isinstance(parsed, dict):
+        return _head_tail(raw_args, cap, head_ratio=0.55)
+    stub: dict[str, Any] = {}
+    for key in ("save_as", "path"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            stub[key] = val[:90]
+    for key in ("code", "content", "new_str", "new_text", "old_str"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val:
+            first_ln = next((ln.strip() for ln in val.splitlines() if ln.strip()), "")
+            stub[key] = f"{first_ln[:90]} ...[rút gọn {len(val)} ký tự]"
+            break
+    if not stub:
+        return _shrink_tool_call_args(raw_args, cap=max(120, cap - 60))[:cap]
+    out = json.dumps(stub, ensure_ascii=False)
+    while len(out) > cap:
+        k_max = max(
+            (k for k, v in stub.items() if isinstance(v, str) and len(v) > 8),
+            key=lambda k: len(stub[k]),
+            default=None,
+        )
+        if not k_max:
+            return _head_tail(raw_args, cap, head_ratio=0.55)
+        drop = max(1, len(out) - cap)
+        stub[k_max] = stub[k_max][:-drop]
+        out = json.dumps(stub, ensure_ascii=False)
+    return out
+
+
 def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str:
     """Collapse an oversized non-final tool message in `keep_recent` to head+tail + preserved error sigs + re-read hint."""
     saved_m = _SAVED_PATH_RE.search(content)
@@ -252,7 +290,7 @@ def compact_with_budget(
     keep_images: int = 1,
     protect_last_image_msgs: int = 1,
     epoch_size: int = 4,
-    recent_tool_cap: int = 4500,
+    recent_tool_cap: int = 3200,
 ) -> float:
     """Compact old tool turns into typed receipts based on real token pressure.
 
@@ -283,7 +321,7 @@ def compact_with_budget(
             for part in messages[idx]["content"]
         ]
 
-    if pressure < 0.90 and len(messages) <= 44:
+    if pressure < 0.78 and len(messages) <= 44:
         return pressure
 
     aggressive = pressure >= 1.25
@@ -306,7 +344,6 @@ def compact_with_budget(
     # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
     # while keeping the latest turn completely intact so prompts stay below the 12K knee.
     recent_end = max(cutoff, _latest_turn_start(messages))
-    recent_arg_cap = 320 if pressure >= 1.10 else 520
     for idx in range(cutoff, recent_end):
         if idx in immutable:
             continue
@@ -317,8 +354,8 @@ def compact_with_budget(
                 fn = tc.get("function")
                 if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
                     continue
-                if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 900:
-                    fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=recent_arg_cap)
+                if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 600:
+                    fn["arguments"] = _shrink_code_arg_stub(fn["arguments"], cap=280)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
             if len(content) > recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
@@ -335,6 +372,8 @@ def compact_with_budget(
                 if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
                     if fn.get("name") == "pin_fact":
                         fn["arguments"] = '{"fact": "(đã ghim)"}'
+                    elif fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 600:
+                        fn["arguments"] = _shrink_code_arg_stub(fn["arguments"], cap=280)
                     else:
                         fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=arg_cap)
             content = msg.get("content")

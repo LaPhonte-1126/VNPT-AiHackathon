@@ -2098,7 +2098,7 @@ class VNPTBuilderAgent(BaseAgent):
             if ok_i:
                 any_ok = True
         merged = "\n\n".join(blocks) + capped_note
-        if len(merged) <= 8000:
+        if len(merged) <= 5500:
             return merged, any_ok, total_pt, total_ct
 
         summary_rows: list[str] = []
@@ -2135,7 +2135,7 @@ class VNPTBuilderAgent(BaseAgent):
                 f"| `{lbl_safe}` | {sz_tag}{len(full_txt)} ký tự / {n_lines} dòng | `{saved_p}` | {snip} |"
             )
         header = (
-            f"[TÓM TẮT OCR ({len(results)} ảnh/trang, tổng gốc {len(merged)} ký tự > 8000 — "
+            f"[TÓM TẮT OCR ({len(results)} ảnh/trang, tổng gốc {len(merged)} ký tự > 5500 — "
             "toàn văn đã lưu tại `/tmp/work/ocr/*.txt` để giữ ngữ cảnh gọn)]\n"
             "| Nguồn | Kích thước | Tệp toàn văn | Trích ngắn |\n"
             "|---|---|---|---|\n"
@@ -2261,6 +2261,9 @@ class VNPTBuilderAgent(BaseAgent):
         action_log: ActionLog | None = None,
         gui_write_count: int = 0,
         bash_write_count: int = 0,
+        mutations_line_count: int = 0,
+        gui_zero_write_warned: bool = False,
+        biz_zero_write_warned: bool = False,
     ) -> tuple[bool, str, bool, int]:
         """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; run 1 red-team or v-pro bounce.
 
@@ -2268,6 +2271,8 @@ class VNPTBuilderAgent(BaseAgent):
         """
         self._last_soft_out_rejects = soft_out_rejects
         self._last_stale_answer_warned_for_mut = stale_answer_warned_for_mut
+        self._last_gui_zero_write_warned = bool(gui_zero_write_warned)
+        self._last_biz_zero_write_warned = bool(biz_zero_write_warned)
         still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
         now_hashes = await self._snapshot_hashes(env)
         changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
@@ -2318,6 +2323,38 @@ class VNPTBuilderAgent(BaseAgent):
                 f"CẢNH BÁO: Bạn vừa thực hiện thao tác ghi/cập nhật dữ liệu (bước {last_mutation_step}) "
                 f"SAU lần ghi tệp `/app/output/` gần nhất (bước {last_answer_write_step}). "
                 "Hãy đọc lại trạng thái thật và cập nhật tệp kết quả trong `/app/output/` nếu cần trước khi gọi `finish`."
+            )
+            return False, tool_text, False, finish_audit_bounces
+        if (
+            surface_type in ("x11", "http_gui", "gui_api")
+            and gui_write_count == 0
+            and mutations_line_count == 0
+            and bash_write_count == 0
+            and remaining_sec >= 40.0
+            and not gui_zero_write_warned
+        ):
+            self._last_gui_zero_write_warned = True
+            tool_text = (
+                "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): "
+                "Chưa thấy thao tác nhập/lưu/duyệt (write/submit) nào trên giao diện GUI — "
+                "nếu đề bài yêu cầu thay đổi/duyệt/từ chối trên ứng dụng thì hãy thực hiện và xác minh trạng thái trên UI trước khi finish; "
+                "nếu chỉ yêu cầu đọc/tra cứu thì có thể finish lại."
+            )
+            return False, tool_text, False, finish_audit_bounces
+        if (
+            surface_type == "biz_only"
+            and mutations_line_count == 0
+            and bash_write_count == 0
+            and remaining_sec >= 40.0
+            and not biz_zero_write_warned
+            and finish_audit_bounces == 0
+        ):
+            self._last_biz_zero_write_warned = True
+            tool_text = (
+                "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): "
+                "Chưa thấy thao tác ghi/cập nhật/duyệt (write/submit) nào lên hệ thống/dữ liệu nghiệp vụ — "
+                "nếu đề bài yêu cầu thay đổi/duyệt/từ chối trên API/ứng dụng thì hãy thực hiện và xác minh trạng thái trước khi finish; "
+                "nếu chỉ yêu cầu đọc/tra cứu thì có thể finish lại."
             )
             return False, tool_text, False, finish_audit_bounces
         has_out_or_mut = bool("FILES:" in out_check or has_mutations)
@@ -2594,6 +2631,8 @@ class VNPTBuilderAgent(BaseAgent):
         force_medium_next = False
         pro_cooldown = 0
         finish_audit_bounces = 0
+        gui_zero_write_warned = False
+        biz_zero_write_warned = False
         last_turn_image_msgs = 0
         mutations_line_count = 0
         step_warn_sent = False
@@ -4709,6 +4748,9 @@ class VNPTBuilderAgent(BaseAgent):
                             action_log=action_log,
                             gui_write_count=gui_write_count,
                             bash_write_count=bash_write_count,
+                            mutations_line_count=mutations_line_count,
+                            gui_zero_write_warned=gui_zero_write_warned,
+                            biz_zero_write_warned=biz_zero_write_warned,
                         )
                         action_log.soft_output_rejects = int(
                             getattr(self, "_last_soft_out_rejects", action_log.soft_output_rejects)
@@ -4716,6 +4758,8 @@ class VNPTBuilderAgent(BaseAgent):
                         action_log.warned_stale_write_step = int(
                             getattr(self, "_last_stale_answer_warned_for_mut", action_log.warned_stale_write_step)
                         )
+                        gui_zero_write_warned = bool(getattr(self, "_last_gui_zero_write_warned", gui_zero_write_warned))
+                        biz_zero_write_warned = bool(getattr(self, "_last_biz_zero_write_warned", biz_zero_write_warned))
                         rt_pt, rt_ct = self._last_rt_tokens
                         total_in += rt_pt
                         total_out += rt_ct
