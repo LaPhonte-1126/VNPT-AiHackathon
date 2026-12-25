@@ -99,6 +99,7 @@ from .helper import (
     compact_with_budget,
     count_2xx_writes,
     extract_error_signatures,
+    extract_vision_batch,
     find_blocked_gui_key_hits,
     format_audit_for_verifier,
     format_budget_line as _rt_format_budget_line,
@@ -108,6 +109,7 @@ from .helper import (
     parse_blocked_gui_keys,
     parse_output_report,
     record_recent_error_sigs,
+    select_turn_decision,
     select_turn_model,
     WorkspaceIndex,
     _attach_index_block,
@@ -117,7 +119,7 @@ from .helper import (
     _check_python_guards,
     _check_py_syntax,
     _checkpoint_prompt,
-    _compact_messages,
+    _compact_messages,  # backward-compat re-export; runtime uses compact_with_budget
     _copy_message_shallow,
     _error_hint,
     _estimate_chars,
@@ -165,6 +167,59 @@ from .helper import (
 )
 from .tools import TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
+
+
+_WRITE_INTENT_RE = re.compile(
+    r"\b(?:duyệt|từ chối|cập nhật|điều chỉnh|tạo\s+(?:phiếu|đơn|mới|lịch|tài khoản)|"
+    r"nhập\s+kho|xuất\s+kho|hủy\s+đơn|đổi\s+đơn|gửi\s+(?:thư|email|mail|thông báo|yêu cầu)|"
+    r"xếp\s+lịch|lập\s+lịch|chuyển\s+trạng\s+thái|ghi\s+nhận|xác\s+nhận|phê\s+duyệt|sửa\s+giá|đổi\s+giá|"
+    r"approve|reject|update|create|delete|submit|cancel|reschedule)\b",
+    re.IGNORECASE,
+)
+
+
+_NEGATED_WRITE_RE = re.compile(
+    r"(?:\b(?:không|chưa|đừng|tránh|cấm|tuyệt đối không|chỉ\s+đọc|chỉ\s+tra\s+cứu|no|not|don'?t|never|without|read[- ]?only)\b(?:\s+\w+){0,4}\s*)$",
+    re.IGNORECASE,
+)
+
+
+def _instruction_implies_system_write(instruction: str) -> bool:
+    """True when the task instruction positively asks to mutate/submit/approve state (ignores negated mentions)."""
+    txt = instruction or ""
+    for m in _WRITE_INTENT_RE.finditer(txt):
+        prefix = txt[max(0, m.start() - 48) : m.start()]
+        if _NEGATED_WRITE_RE.search(prefix):
+            continue
+        return True
+    return False
+
+
+def _build_writes_stat_py(since_line: int) -> str:
+    """Build container-side Python snippet summarizing /tmp/work/writes.jsonl without losing rows >20."""
+    offset = max(0, int(since_line))
+    return (
+        "import json, os\n"
+        "p='/tmp/work/writes.jsonl'\n"
+        "if os.path.isfile(p):\n"
+        "  ls=[l.rstrip('\\n') for l in open(p,'r',encoding='utf-8',errors='replace') if l.strip()]\n"
+        "  print(f'TOTAL_LINES={len(ls)}')\n"
+        f"  new_ls=ls[{offset}:]\n"
+        "  ok2=0; errs=[]; oks=[]\n"
+        "  for l in new_ls:\n"
+        "    try:\n"
+        "      st=json.loads(l).get('status')\n"
+        "      if isinstance(st,int) and 200<=st<300:\n"
+        "        ok2+=1; oks.append(l)\n"
+        "      else:\n"
+        "        errs.append(l)\n"
+        "    except Exception:\n"
+        "      errs.append(l)\n"
+        "  print(f'DELTA_2XX={ok2}')\n"
+        "  print(f'DELTA_ERR={len(errs)}')\n"
+        "  shown=errs[:10]+oks[-(20-min(10,len(errs))):]\n"
+        "  for l in shown: print('MUT='+l)\n"
+    )
 
 
 def _is_output_write_call(
@@ -252,10 +307,17 @@ def _format_budget_line(
     is_gui: bool = True,
     target_steps: int = MAX_STEPS,
     soft_budget: float = TASK_SOFT_BUDGET_SEC,
+    finalize_at: float | None = None,
 ) -> str:
     """Delegate to universal proportional `helper.runtime.format_budget_line`."""
     _ = is_gui
-    return _rt_format_budget_line(step_idx, elapsed, soft_budget=soft_budget, max_steps=target_steps)
+    return _rt_format_budget_line(
+        step_idx,
+        elapsed,
+        soft_budget=soft_budget,
+        max_steps=target_steps,
+        finalize_at=finalize_at,
+    )
 
 
 class VNPTBuilderAgent(BaseAgent):
@@ -1161,7 +1223,7 @@ class VNPTBuilderAgent(BaseAgent):
         rc, out, _ = await self._exec(env, cmd, timeout_sec=10)
         return parse_resource_probe(out if rc == 0 else "")
 
-    async def _call_llm_v4(
+    async def _call_llm(
         self,
         client: AsyncOpenAI,
         model: str,
@@ -1196,7 +1258,14 @@ class VNPTBuilderAgent(BaseAgent):
                 msg = str(e).lower()
                 if ("context" in msg or "token" in msg or "length" in msg) and attempt < 2:
                     working_messages = [_copy_message_shallow(m) for m in working_messages]
-                    _compact_messages(working_messages, aggressive=True, pinned_indices=set())
+                    compact_with_budget(
+                        working_messages,
+                        ContextBudget(target_tokens=3000),
+                        pinned_indices=set(pinned_indices or ()),
+                        keep_images=0,
+                        protect_last_image_msgs=0,
+                        recent_tool_cap=1600,
+                    )
                     kwargs["messages"] = working_messages
                     last_exc = e
                     continue
@@ -1225,6 +1294,8 @@ class VNPTBuilderAgent(BaseAgent):
                 await asyncio.sleep(2.0)
         assert last_exc is not None
         raise last_exc
+
+    _call_llm_v4 = _call_llm
 
     async def _llm_summarize_text(
         self,
@@ -1744,18 +1815,13 @@ class VNPTBuilderAgent(BaseAgent):
         cap = 15 if finalize_mode else 60
         tsec = _cap_timeout(args.get("timeout_sec"), remaining_sec, default=min(45, cap), hard_cap=cap)
         sentinel = "___VNPT_EXEC_META___"
-        mut_py = (
-            "import os\n"
-            "p='/tmp/work/writes.jsonl'\n"
-            "if os.path.isfile(p):\n"
-            "  ls=[l.rstrip('\\n') for l in open(p,'r',encoding='utf-8',errors='replace') if l.strip()]\n"
-            "  print(f'TOTAL_LINES={len(ls)}')\n"
-            f"  for l in ls[{max(0, mutations_line_count)}:][-20:]: print('MUT='+l)\n"
-        )
+        mut_py = _build_writes_stat_py(mutations_line_count)
         run_cmd = (
+            "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._snap_out()' 2>/dev/null || true; "
             f"PYTHONPATH=/tmp python3 {shlex.quote(save_as)}; __rc=$?; "
             f"printf '\\n{sentinel}\\nRC=%s\\n' \"$__rc\"; "
             "find /app/output -type f -printf '%p (%sB)\\n' 2>/dev/null | sort | head -n 12 | sed 's/^/OUT=/'; "
+            "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._check_out()' 2>/dev/null || true; "
             f"python3 -c {shlex.quote(mut_py)} 2>/dev/null || true; "
             "exit \"$__rc\""
         )
@@ -1763,7 +1829,9 @@ class VNPTBuilderAgent(BaseAgent):
 
         out_files: list[str] = []
         new_mut_lines: list[str] = []
+        regress_notes: list[str] = []
         parsed_total_lines: int | None = None
+        parsed_delta_2xx: int | None = None
         body_out = out
         if sentinel in out:
             head, meta = out.rsplit(sentinel, 1)
@@ -1771,10 +1839,21 @@ class VNPTBuilderAgent(BaseAgent):
             for ln in meta.splitlines():
                 if ln.startswith("OUT="):
                     out_files.append(ln[4:].strip())
+                elif ln.startswith("REGRESS="):
+                    parts_r = ln[8:].strip().split("|")
+                    if len(parts_r) == 4:
+                        regress_notes.append(
+                            f"⚠️ CẢNH BÁO THOÁI LUI OUTPUT: `{parts_r[0]}` vừa bị ghi đè từ `{parts_r[1]}B` (có dữ liệu) thành `{parts_r[2]}B` (rỗng/trống). "
+                            f"Bản cũ đã sao lưu tại `{parts_r[3]}` — kiểm tra lại logic lọc hoặc khôi phục trước khi `finish`!"
+                        )
                 elif ln.startswith("TOTAL_LINES="):
                     val_tl = ln[12:].strip()
                     if val_tl.isdigit():
                         parsed_total_lines = int(val_tl)
+                elif ln.startswith("DELTA_2XX="):
+                    val_d2 = ln[10:].strip()
+                    if val_d2.isdigit():
+                        parsed_delta_2xx = int(val_d2)
                 elif ln.startswith("MUT="):
                     ml = ln[4:].strip()
                     if ml:
@@ -1788,11 +1867,12 @@ class VNPTBuilderAgent(BaseAgent):
         if parsed_total_lines is not None and parsed_total_lines > new_mut_count:
             new_mut_count = parsed_total_lines
         receipt_block = ""
+        eff_delta_2xx = parsed_delta_2xx if parsed_delta_2xx is not None else count_2xx_writes(new_mut_lines)
+        if py_2xx_writes_out is not None and (eff_delta_2xx > 0 or new_mut_lines):
+            py_2xx_writes_out.append(eff_delta_2xx)
         if new_mut_lines:
             if parsed_total_lines is None:
                 new_mut_count += len(new_mut_lines)
-            if py_2xx_writes_out is not None:
-                py_2xx_writes_out.append(count_2xx_writes(new_mut_lines))
             raw_mut = "\n".join(new_mut_lines)
             receipt_block = format_mutation_receipts(raw_mut)
             for ml in new_mut_lines:
@@ -1823,6 +1903,8 @@ class VNPTBuilderAgent(BaseAgent):
             combined_shown = combined.strip() or "(empty output)"
 
         tool_text = f"exit_code={rc} (script={save_as}, {nbytes}B)\n{combined_shown}"
+        if regress_notes:
+            tool_text += "\n" + "\n".join(regress_notes)
         if out_files:
             tool_text += "\n[Đầu ra /app/output]: " + ", ".join(out_files[:8])
         if receipt_block:
@@ -1850,328 +1932,19 @@ class VNPTBuilderAgent(BaseAgent):
         reocr_counts: dict[tuple[str, int, int], int] | None = None,
         read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] | None = None,
     ) -> tuple[str, bool, int, int]:
-        """Batch parallel OCR/vision extraction with (path, size, mtime, hp, prompt_hash) caching and /tmp/work/ocr/ persistence."""
-        raw_paths = args.get("paths")
-        paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
-        if not paths:
-            return "Lỗi `extract_vision`: danh sách `paths` rỗng.", False, 0, 0
-        prompt_extra = str(args.get("prompt") or "").strip()
-        p_start = max(1, _safe_int(args.get("page_start"), 1))
-        p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
-        high_precision = bool(args.get("high_precision", False))
-        force_reocr = bool(args.get("force_reocr", False))
-        prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
-        max_items = 6 if high_precision else 12
-
-        stat_py = (
-            "import json, os\n"
-            f"paths = json.loads({json.dumps(paths, ensure_ascii=False)!r})\n"
-            "res = {}\n"
-            "for p in paths:\n"
-            "  if os.path.isfile(p):\n"
-            "    st = os.stat(p)\n"
-            "    res[p] = [int(st.st_size), int(st.st_mtime)]\n"
-            "print(json.dumps(res))\n"
+        return await extract_vision_batch(
+            self,
+            env,
+            client,
+            models,
+            args,
+            remaining_sec=remaining_sec,
+            vision_cache=vision_cache,
+            ws_index=ws_index,
+            ocr_file_index=ocr_file_index,
+            reocr_counts=reocr_counts,
+            read_file_cache=read_file_cache,
         )
-        src_stats: dict[str, tuple[int, int]] = {}
-        rc_st, out_st, _ = await self._exec(env, f"python3 -c {shlex.quote(stat_py)}", timeout_sec=10)
-        if rc_st == 0 and out_st.strip():
-            try:
-                parsed = json.loads(out_st.strip().splitlines()[-1])
-                if isinstance(parsed, dict):
-                    for k, v in parsed.items():
-                        if isinstance(v, list) and len(v) == 2:
-                            src_stats[k] = (int(v[0]), int(v[1]))
-            except ValueError:
-                pass
-
-        items: list[tuple[str, str, tuple[str, int, int, bool, str]]] = []
-        text_blocks: list[str] = []
-        errors: list[str] = []
-        skipped_paths: list[str] = []
-        capped_note = ""
-        for idx_p, p in enumerate(paths):
-            if len(items) >= max_items:
-                skipped_paths.extend(paths[idx_p:])
-                break
-            if p not in src_stats:
-                errors.append(f"=== {p} ===\n(Không tìm thấy tệp `{p}` trong container.)")
-                continue
-            sz, mtime = src_stats[p]
-            if p.lower().endswith(".pdf"):
-                rem_slots = max_items - len(items)
-                eff_end = min(p_end, p_start + rem_slots - 1)
-                rc_inf, out_inf, _ = await self._exec(
-                    env,
-                    f"pdfinfo {shlex.quote(p)} 2>/dev/null | awk '/^Pages:/{{print $2}}' || true",
-                    timeout_sec=8,
-                )
-                if rc_inf == 0 and (out_inf or "").strip().isdigit():
-                    total_pg = int(out_inf.strip())
-                    if total_pg > 0:
-                        if p_start > total_pg:
-                            continue
-                        eff_end = min(eff_end, total_pg)
-                scan_pages: list[int] = []
-                for pg_num in range(p_start, eff_end + 1):
-                    rc_txt, out_txt, _ = await self._exec(
-                        env,
-                        f"pdftotext -layout -f {pg_num} -l {pg_num} {shlex.quote(p)} - 2>/dev/null || true",
-                        timeout_sec=10,
-                    )
-                    clean_txt = (out_txt or "").strip()
-                    if rc_txt == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
-                        text_blocks.append(f"=== {p} (trang {pg_num}, pdftotext) ===\n{clean_txt}")
-                    else:
-                        scan_pages.append(pg_num)
-                if eff_end < p_end and not scan_pages:
-                    capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
-                if not scan_pages:
-                    continue
-                ocr_dir = f"/tmp/vnpt_pdf_{uuid.uuid4().hex[:8]}"
-                prefix = f"{ocr_dir}/p"
-                rc_pdf, out_pdf, err_pdf = await self._exec(
-                    env,
-                    f"mkdir -p {ocr_dir} && pdftoppm -jpeg -r 140 -f {min(scan_pages)} -l {max(scan_pages)} {shlex.quote(p)} {prefix} && ls -1 {prefix}*.jpg 2>/dev/null || true",
-                    timeout_sec=30,
-                )
-                jpgs = sorted(ln.strip() for ln in out_pdf.splitlines() if ln.strip().endswith((".jpg", ".jpeg")))
-                if not jpgs:
-                    errors.append(f"=== {p} ===\n(Lỗi chuyển PDF sang ảnh rc={rc_pdf}: {(err_pdf or out_pdf)[:200]})")
-                    continue
-                base_pg = min(scan_pages)
-                scan_set = set(scan_pages)
-                for idx_pg, jpg in enumerate(jpgs):
-                    pg_num = base_pg + idx_pg
-                    if pg_num not in scan_set:
-                        continue
-                    if len(items) >= max_items:
-                        skipped_paths.append(f"{p}#p{pg_num}")
-                        break
-                    label = f"{p} (trang {pg_num})"
-                    items.append((label, jpg, (f"{p}#p{pg_num}", sz, mtime, high_precision, prompt_hash)))
-                if eff_end < p_end:
-                    capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
-            else:
-                items.append((p, p, (p, sz, mtime, high_precision, prompt_hash)))
-        if skipped_paths:
-            preview = ", ".join(skipped_paths[:10]) + (f" (+{len(skipped_paths) - 10})" if len(skipped_paths) > 10 else "")
-            capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
-
-        if not items:
-            if text_blocks:
-                return "\n\n".join(text_blocks + errors) + capped_note, True, 0, 0
-            return "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất.", False, 0, 0
-
-        vision_model = models["pro"] if high_precision else models["swift"]
-        base_prompt = (
-            "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ đúng dấu, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
-            "và trình bày lại mọi bảng biểu thành bảng Markdown chuẩn. Không bịa thêm dữ liệu, đánh dấu `[mờ]` nếu không đọc rõ."
-        )
-        if prompt_extra:
-            base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
-
-        sem = asyncio.Semaphore(2)
-        t_vis_start = time.monotonic()
-
-        async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:
-            tier_tag = "v-pro" if ckey[3] else "v-swift"
-            f_key = (ckey[0], ckey[1], ckey[2])
-            prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
-            if not force_reocr and ckey in vision_cache:
-                cached_txt, saved_p = vision_cache[ckey]
-                preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
-                return (
-                    f"=== {label} (ĐÃ OCR bằng {tier_tag}, lưu tại {saved_p} — dùng exec_python/read_file tra cứu, KHÔNG OCR lặp) ===\n{preview}",
-                    0,
-                    0,
-                    True,
-                )
-            if not force_reocr and prev_any is not None and prev_any[0]:
-                cached_txt, saved_p = prev_any[1], prev_any[2]
-                preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
-                return (
-                    f"=== {label} (ĐÃ OCR v-pro trước đó với prompt khác, lưu tại {saved_p} — KHÔNG OCR lặp; đọc tệp bằng exec_python/read_file) ===\n{preview}",
-                    0,
-                    0,
-                    True,
-                )
-            if force_reocr and prev_any is not None and prev_any[0]:
-                prev_txt, saved_p = prev_any[1], prev_any[2]
-                prev_reocr = reocr_counts.get(f_key, 0) if reocr_counts is not None else 0
-                batch_reocr_too_broad = len(paths) > 1 or remaining_sec < 240.0
-                is_clean_full = len(prev_txt.strip()) >= 120 and "[mờ]" not in prev_txt.lower()
-                if prev_reocr >= 1 or (is_clean_full and batch_reocr_too_broad):
-                    preview = prev_txt[:1500] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(prev_txt) > 1500 else "")
-                    if prev_reocr >= 1:
-                        reason = "đã đạt giới hạn re-OCR (1 lần/ảnh)"
-                    elif len(paths) > 1:
-                        reason = "chỉ cho phép force_reocr=True từng ảnh đơn lẻ khi nghi sai số, không re-OCR cả lô"
-                    else:
-                        reason = "không đủ thời gian (<240s) để re-OCR ảnh đã có bản v-pro"
-                    return (
-                        f"=== {label} (CHẶN RE-OCR LẶP: {reason}; dùng bản lưu tại {saved_p}) ===\n{preview}",
-                        0,
-                        0,
-                        True,
-                    )
-            async with sem:
-                data_url, info = await self._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
-                if not data_url:
-                    return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
-                candidates = [vision_model]
-                if models.get("swift") and models["swift"] != vision_model:
-                    candidates.append(models["swift"])
-                last_err = ""
-                for cand_m in candidates:
-                    kwargs: dict[str, Any] = {
-                        "model": cand_m,
-                        "messages": [
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": base_prompt},
-                                    {"type": "image_url", "image_url": {"url": data_url}},
-                                ],
-                            }
-                        ],
-                        "temperature": 0,
-                        "stream": False,
-                        "max_tokens": 3072,
-                    }
-                    if "pro" not in cand_m.lower():
-                        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                    for att_v in range(3):
-                        rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                        try:
-                            resp = await asyncio.wait_for(
-                                client.chat.completions.create(**kwargs),
-                                timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
-                            )
-                            content = (resp.choices[0].message.content or "").strip() or "(Trống)"
-                            usage = getattr(resp, "usage", None)
-                            pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-                            ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                            used_is_pro = "pro" in cand_m.lower()
-                            used_tier = "v-pro" if used_is_pro else "v-swift"
-                            # Cascade OCR: if fast v-swift pass is uncertain, auto-escalate just this image to v-pro.
-                            if (
-                                not used_is_pro
-                                and models.get("pro")
-                                and models["pro"] != cand_m
-                                and is_uncertain_ocr(content)
-                                and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
-                            ):
-                                try:
-                                    esc_kwargs = dict(kwargs)
-                                    esc_kwargs["model"] = models["pro"]
-                                    esc_kwargs.pop("extra_body", None)
-                                    esc_rem = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                                    esc_resp = await asyncio.wait_for(
-                                        client.chat.completions.create(**esc_kwargs),
-                                        timeout=min(40.0, esc_rem),
-                                    )
-                                    esc_txt = (esc_resp.choices[0].message.content or "").strip()
-                                    esc_usage = getattr(esc_resp, "usage", None)
-                                    pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
-                                    ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
-                                    if esc_txt and esc_txt != "(Trống)":
-                                        content = esc_txt
-                                        used_is_pro = True
-                                        used_tier = "v-pro (auto)"
-                                except Exception:
-                                    pass
-                            ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
-                            saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
-                            try:
-                                await self._upload_text(env, saved_p, content)
-                            except Exception:
-                                saved_p = ""
-                            vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
-                            if ocr_file_index is not None:
-                                prev_e = ocr_file_index.get(f_key)
-                                if prev_e is None or used_is_pro or not prev_e[0]:
-                                    ocr_file_index[f_key] = (used_is_pro, content, saved_p or "(chưa lưu)")
-                            if force_reocr and reocr_counts is not None:
-                                reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
-                            if force_reocr and read_file_cache is not None and saved_p:
-                                for _rk in [k for k in read_file_cache if k and k[0] == saved_p]:
-                                    read_file_cache.pop(_rk, None)
-                            if ws_index is not None and saved_p:
-                                ws_index.record_ocr_file(ckey[0], saved_p)
-                            save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
-                            return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True
-                        except Exception as exc:
-                            last_err = f"{type(exc).__name__}: {exc}"
-                            is_rl = isinstance(exc, RateLimitError) or "429" in last_err
-                            is_5xx = isinstance(exc, InternalServerError) or (
-                                isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
-                            )
-                            if (is_rl or is_5xx) and att_v < 2 and rem_try >= 45.0:
-                                await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
-                                continue
-                            break
-                return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False
-
-        results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
-        blocks = list(text_blocks) + list(errors)
-        total_pt = 0
-        total_ct = 0
-        any_ok = False
-        for blk, pt, ct, ok_i in results:
-            blocks.append(blk)
-            total_pt += pt
-            total_ct += ct
-            if ok_i:
-                any_ok = True
-        merged = "\n\n".join(blocks) + capped_note
-        if len(merged) <= 5500:
-            return merged, any_ok, total_pt, total_ct
-
-        summary_rows: list[str] = []
-        err_blocks: list[str] = list(errors)
-        if text_blocks:
-            tb_raw = "\n\n".join(text_blocks)
-            tb_id = hashlib.sha1(tb_raw[:4000].encode("utf-8", "ignore")).hexdigest()[:10]
-            tb_path = f"/tmp/work/ocr/pdf_text_{tb_id}.txt"
-            try:
-                await self._upload_text(env, tb_path, tb_raw)
-            except Exception:
-                tb_path = "(chưa lưu)"
-            tb_snip = re.sub(r"\s+", " ", tb_raw.strip())[:140].replace("|", "/")
-            summary_rows.append(
-                f"| pdftotext ({len(text_blocks)} trang) | {len(tb_raw)} ký tự / {tb_raw.count(chr(10)) + 1} dòng | `{tb_path}` | {tb_snip} |"
-            )
-        for (lbl, _ip, ck), (blk, _pt, _ct, ok_i) in zip(items, results):
-            if not ok_i:
-                err_blocks.append(blk)
-                continue
-            cached_e = vision_cache.get(ck)
-            if cached_e is None and ocr_file_index is not None:
-                prev_e = ocr_file_index.get((ck[0], ck[1], ck[2]))
-                if prev_e is not None:
-                    cached_e = (prev_e[1], prev_e[2])
-            full_txt = cached_e[0] if cached_e else blk
-            saved_p = cached_e[1] if cached_e else "(chưa lưu)"
-            src_sz = src_stats.get(ck[0].split("#p", 1)[0])
-            sz_tag = f"{src_sz[0]}B, " if src_sz else ""
-            n_lines = full_txt.count("\n") + 1
-            snip = re.sub(r"\s+", " ", full_txt.strip())[:140].replace("|", "/")
-            lbl_safe = str(lbl).replace("|", "/")
-            summary_rows.append(
-                f"| `{lbl_safe}` | {sz_tag}{len(full_txt)} ký tự / {n_lines} dòng | `{saved_p}` | {snip} |"
-            )
-        header = (
-            f"[TÓM TẮT OCR ({len(results)} ảnh/trang, tổng gốc {len(merged)} ký tự > 5500 — "
-            "toàn văn đã lưu tại `/tmp/work/ocr/*.txt` để giữ ngữ cảnh gọn)]\n"
-            "| Nguồn | Kích thước | Tệp toàn văn | Trích ngắn |\n"
-            "|---|---|---|---|\n"
-            + "\n".join(summary_rows)
-            + "\nDùng 1 script `exec_python` (hoặc gọi song song nhiều `read_file` trong 1 lượt) để đọc/parse các tệp `/tmp/work/ocr/*.txt` trên đĩa — KHÔNG đọc lẻ từng file mỗi lượt và KHÔNG gọi `extract_vision` lặp."
-        )
-        if err_blocks:
-            header += "\n\n" + "\n\n".join(err_blocks)
-        return header + capped_note, any_ok, total_pt, total_ct
 
     async def _collect_red_team_evidence(
         self,
@@ -2294,6 +2067,7 @@ class VNPTBuilderAgent(BaseAgent):
         gui_state_change_clicks: int = 0,
         bash_write_count: int = 0,
         mutations_line_count: int = 0,
+        mutations_2xx_count: int | None = None,
         gui_zero_write_warned: bool = False,
         biz_zero_write_warned: bool = False,
     ) -> tuple[bool, str, bool, int]:
@@ -2357,11 +2131,12 @@ class VNPTBuilderAgent(BaseAgent):
                 "Hãy đọc lại trạng thái thật và cập nhật tệp kết quả trong `/app/output/` nếu cần trước khi gọi `finish`."
             )
             return False, tool_text, False, finish_audit_bounces
+        eff_mut_2xx = mutations_line_count if mutations_2xx_count is None else mutations_2xx_count
         if (
             surface_type in ("x11", "http_gui", "gui_api")
             and gui_write_count == 0
             and gui_state_change_clicks < 2
-            and mutations_line_count == 0
+            and eff_mut_2xx == 0
             and bash_write_count == 0
             and remaining_sec >= 40.0
             and not gui_zero_write_warned
@@ -2376,11 +2151,12 @@ class VNPTBuilderAgent(BaseAgent):
             return False, tool_text, False, finish_audit_bounces
         if (
             surface_type == "biz_only"
-            and mutations_line_count == 0
+            and eff_mut_2xx == 0
             and bash_write_count == 0
             and remaining_sec >= 40.0
             and not biz_zero_write_warned
             and finish_audit_bounces == 0
+            and (not has_output_files or not (instruction or "").strip() or _instruction_implies_system_write(instruction))
         ):
             self._last_biz_zero_write_warned = True
             tool_text = (
@@ -2463,6 +2239,10 @@ class VNPTBuilderAgent(BaseAgent):
         file_schema = dossier["schema"]
         probe_imgs = extract_probe_images(probe_raw)
         api_map = str(dossier.get("api_map") or "").strip()
+        if api_map:
+            _m_seed_url = re.search(r"https?://(?!gui\.local\b)[^/\s,;:\]]+", api_map, flags=re.I)
+            if _m_seed_url:
+                await self._upload_text(environment, "/tmp/work/cache/http_base_url.txt", _m_seed_url.group(0))
         blocked_http_hosts: list[str] = []
         non_gui_hosts = [h for h in probe_hosts if h.endswith(".local") and "gui" not in h.lower()]
         _surf_parts: list[str] = []
@@ -2687,6 +2467,7 @@ class VNPTBuilderAgent(BaseAgent):
         biz_zero_write_warned = False
         last_turn_image_msgs = 0
         mutations_line_count = 0
+        mutations_2xx_count = 0
         step_warn_sent = False
         finalize_mode_sent = False
         self._last_rt_tokens = (0, 0)
@@ -2809,7 +2590,8 @@ class VNPTBuilderAgent(BaseAgent):
                         "role": "user",
                         "content": (
                             f"[VÙNG CHỐT KẾT QUẢ — {int(elapsed)}s/{TASK_SOFT_BUDGET_SEC}s, bước {step_idx}/{MAX_STEPS}] "
-                            "Dừng đọc phân trang hoặc khám phá mới. Chạy script ghi kết quả đã xác minh (không tự bịa tệp rỗng `[]`/`{}`), kiểm tra nhẹ (<=10s) rồi gọi `finish` ngay."
+                            "Dừng đọc phân trang hoặc khám phá mới. Chạy script ghi kết quả đã xác minh "
+                            "(chỉ ghi `0`/`[]`/`{}` khi đã xác minh thật không có mục nào thỏa mãn), kiểm tra nhẹ (<=10s) rồi gọi `finish` ngay."
                         ),
                     })
 
@@ -2853,35 +2635,14 @@ class VNPTBuilderAgent(BaseAgent):
                         "rollup": context_budget.last_rollup_count,
                     }
 
-                active_model, use_pro_effort, force_tool = select_turn_model(
-                    models,
-                    route_mode=route_mode,
-                    escalate_next=escalate_next or pro_cooldown > 0,
-                    consecutive_errors=consecutive_errors,
-                    saw_image_next=saw_image_next,
-                    visual_detail_needed=bool(
-                        visual_detail_task
-                        and (last_gui_diff_pct is None or last_gui_diff_pct >= 8.0)
-                    ),
-                    unproductive_loop=bool(
-                        gui_in_error_or_loop
-                        or gui_stuck_count > 0
-                        or micro_diff_streak >= 2
-                    ),
-                    last_tool_name=last_tool_name,
-                    last_tool_args=last_tool_args,
-                    finalize_mode=finalize_mode,
-                    gui_prefer_pro=GUI_PREFER_PRO,
-                    is_gui_surface=bool(has_gui_api or has_x11),
-                )
-                step_effort = "medium" if (
-                    rem_sec_now >= max(90.0, 6.0 * latency_tracker.estimate_sec())
-                    and (
-                        escalate_next
-                        or consecutive_errors >= 2
-                        or force_medium_next
-                    )
-                ) else "low"
+                _gui_surface_flag = bool(has_gui_api or has_x11)
+                _gui_first_screen = bool(_gui_surface_flag and last_gui_diff_pct is None and saw_image_next)
+                _gui_large_diff = bool(_gui_surface_flag and saw_image_next and last_gui_diff_pct is not None and last_gui_diff_pct >= 18.0)
+                _has_effort_budget = bool(rem_sec_now >= max(90.0, 6.0 * latency_tracker.estimate_sec()))
+                _esc_before_clear = escalate_next
+                _pro_cd_before_clear = (pro_cooldown > 0)
+                _force_med_before_clear = force_medium_next
+                _saw_img_before_clear = saw_image_next
                 escalate_next = False
                 saw_image_next = False
                 force_medium_next = False
@@ -2986,10 +2747,46 @@ class VNPTBuilderAgent(BaseAgent):
                     if _kept:
                         step_tools = _kept
 
+                _sent_prompt_chars = _estimate_chars(send_messages)
+                active_model, use_pro_effort, force_tool, step_effort, _route_reason = select_turn_decision(
+                    models,
+                    route_mode=route_mode,
+                    escalate_next=_esc_before_clear,
+                    pro_cooldown_active=_pro_cd_before_clear,
+                    consecutive_errors=consecutive_errors,
+                    saw_image_next=_saw_img_before_clear,
+                    visual_detail_needed=bool(
+                        visual_detail_task
+                        and (last_gui_diff_pct is None or last_gui_diff_pct >= 8.0)
+                    ),
+                    unproductive_loop=bool(
+                        gui_in_error_or_loop
+                        or gui_stuck_count > 0
+                        or micro_diff_streak >= 2
+                    ),
+                    last_tool_name=last_tool_name,
+                    last_tool_args=last_tool_args,
+                    finalize_mode=finalize_mode,
+                    gui_prefer_pro=GUI_PREFER_PRO,
+                    is_gui_surface=_gui_surface_flag,
+                    gui_first_screen=_gui_first_screen,
+                    gui_large_diff=_gui_large_diff,
+                    prompt_chars=_sent_prompt_chars,
+                    has_effort_budget=_has_effort_budget,
+                    force_medium_next=_force_med_before_clear,
+                )
+                _step_extra["route"] = _route_reason
+
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
-                    budget_ln = _format_budget_line(step_idx, elapsed, is_gui=is_gui_surface, soft_budget=TASK_SOFT_BUDGET_SEC)
+                    budget_ln = _format_budget_line(
+                        step_idx,
+                        elapsed,
+                        is_gui=is_gui_surface,
+                        soft_budget=TASK_SOFT_BUDGET_SEC,
+                        finalize_at=finalize_reserve_sec,
+                    )
                     last_u = dict(send_messages[-1])
                     if isinstance(last_u.get("content"), list):
                         last_u["content"] = [*last_u["content"], {"type": "text", "text": budget_ln}]
@@ -3001,7 +2798,7 @@ class VNPTBuilderAgent(BaseAgent):
                 _llm_t0 = time.monotonic()
                 try:
                     resp = await asyncio.wait_for(
-                        self._call_llm_v4(
+                        self._call_llm(
                             client,
                             active_model,
                             send_messages,
@@ -3013,9 +2810,13 @@ class VNPTBuilderAgent(BaseAgent):
                         ),
                         timeout=llm_cap,
                     )
-                    latency_tracker.record_model(orig_model, time.monotonic() - _llm_t0)
+                    _llm_dt = time.monotonic() - _llm_t0
+                    latency_tracker.record_model(orig_model, _llm_dt)
+                    _step_extra["llm_sec"] = round(_llm_dt, 2)
                 except asyncio.TimeoutError:
                     latency_tracker.record_model(orig_model, llm_cap, timed_out=True)
+                    _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
+                    _step_extra["timed_out"] = True
                     resp = None
                     elapsed_after = time.monotonic() - t0
                     rem_after = TASK_SOFT_BUDGET_SEC - elapsed_after
@@ -3029,9 +2830,10 @@ class VNPTBuilderAgent(BaseAgent):
                                 continue
                             active_model = fb_model
                             fb_timeout = min(fb_cap, max(12.0, (TASK_SOFT_BUDGET_SEC - 10.0) - elapsed_fb))
+                            _fb_t0 = time.monotonic()
                             try:
                                 resp = await asyncio.wait_for(
-                                    self._call_llm_v4(
+                                    self._call_llm(
                                         client,
                                         active_model,
                                         send_messages,
@@ -3043,9 +2845,11 @@ class VNPTBuilderAgent(BaseAgent):
                                     ),
                                     timeout=fb_timeout,
                                 )
+                                latency_tracker.record_model(active_model, time.monotonic() - _fb_t0)
                                 fallback_from = orig_model
                                 break
                             except asyncio.TimeoutError:
+                                latency_tracker.record_model(active_model, fb_timeout, timed_out=True)
                                 continue
                     if resp is None:
                         consecutive_llm_timeouts += 1
@@ -3426,9 +3230,11 @@ class VNPTBuilderAgent(BaseAgent):
                                 global_pdf_tripped=global_pdf_tripped,
                                 py_2xx_writes_out=_py_2xx_out,
                             )
-                            if _py_2xx_out and _py_2xx_out[0] > 0 and _py_code_hash:
-                                py_write_2xx_hashes.add(_py_code_hash)
-                                py_idempotency_warned.discard(_py_code_hash)
+                            if _py_2xx_out and _py_2xx_out[0] > 0:
+                                mutations_2xx_count += _py_2xx_out[0]
+                                if _py_code_hash:
+                                    py_write_2xx_hashes.add(_py_code_hash)
+                                    py_idempotency_warned.discard(_py_code_hash)
                             if _py_pass_note:
                                 tool_text += _py_pass_note
                             exec_python_count += 1
@@ -3476,7 +3282,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 consecutive_errors += 1
                                 if task_surface_type == "biz_only":
                                     escalate_next = True
-                                    pro_cooldown = max(pro_cooldown, 4)
+                                    pro_cooldown = max(pro_cooldown, 1)
                                     force_medium_next = True
 
                     elif fn_name == "extract_vision":
@@ -3568,19 +3374,13 @@ class VNPTBuilderAgent(BaseAgent):
                                         "find /tmp -maxdepth 2 -type f -printf 'F=%T@ %p\\n' 2>/dev/null | sort -rn | head -n 8"
                                     )
                                 if check_mut_file:
-                                    mut_bash_py = (
-                                        "import os\n"
-                                        "p='/tmp/work/writes.jsonl'\n"
-                                        "if os.path.isfile(p):\n"
-                                        "  ls=[l.rstrip('\\n') for l in open(p,'r',encoding='utf-8',errors='replace') if l.strip()]\n"
-                                        "  print(f'TOTAL_LINES={len(ls)}')\n"
-                                        f"  for l in ls[{max(0, mutations_line_count)}:][-20:]: print('MUT='+l)\n"
-                                    )
+                                    mut_bash_py = _build_writes_stat_py(mutations_line_count)
                                     sync_parts.append(f"python3 -c {shlex.quote(mut_bash_py)} 2>/dev/null || true")
                                 _, sync_out, _ = await self._exec(environment, "; ".join(sync_parts), timeout_sec=5)
                                 real_paths: list[str] = []
                                 bash_muts: list[str] = []
                                 bash_total_lines: int | None = None
+                                bash_delta_2xx: int | None = None
                                 for ln in (sync_out or "").splitlines():
                                     if ln.startswith("F="):
                                         parts_f = ln[2:].split(" ", 1)
@@ -3590,6 +3390,10 @@ class VNPTBuilderAgent(BaseAgent):
                                         val_btl = ln[12:].strip()
                                         if val_btl.isdigit():
                                             bash_total_lines = int(val_btl)
+                                    elif ln.startswith("DELTA_2XX="):
+                                        val_bd2 = ln[10:].strip()
+                                        if val_bd2.isdigit():
+                                            bash_delta_2xx = int(val_bd2)
                                     elif ln.startswith("MUT="):
                                         ml = ln[4:].strip()
                                         if ml:
@@ -3604,7 +3408,9 @@ class VNPTBuilderAgent(BaseAgent):
                                     mutations_line_count = bash_total_lines
                                 elif bash_muts:
                                     mutations_line_count += len(bash_muts)
-                                bash_new_writes = max(0, mutations_line_count - prev_ml_bash)
+                                eff_bash_2xx = bash_delta_2xx if bash_delta_2xx is not None else count_2xx_writes(bash_muts)
+                                mutations_2xx_count += eff_bash_2xx
+                                bash_new_writes = max(0, eff_bash_2xx)
                                 if bash_muts:
                                     receipt_b = format_mutation_receipts("\n".join(bash_muts))
                                     if receipt_b:
@@ -4885,6 +4691,7 @@ class VNPTBuilderAgent(BaseAgent):
                             gui_state_change_clicks=gui_state_change_clicks,
                             bash_write_count=bash_write_count,
                             mutations_line_count=mutations_line_count,
+                            mutations_2xx_count=mutations_2xx_count,
                             gui_zero_write_warned=gui_zero_write_warned,
                             biz_zero_write_warned=biz_zero_write_warned,
                         )
@@ -4962,6 +4769,8 @@ class VNPTBuilderAgent(BaseAgent):
                     if _is_err_msg:
                         record_recent_error_sigs(recent_error_sigs, _m_fn, _m_txt, max_entries=4)
 
+                _turn_total_sec = time.monotonic() - step_t0
+                _step_extra["tool_sec"] = round(max(0.0, _turn_total_sec - float(_step_extra.get("llm_sec") or 0.0)), 2)
                 traj.add_step(
                     source="agent",
                     model_name=active_model,

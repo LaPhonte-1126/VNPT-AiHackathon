@@ -341,15 +341,15 @@ def build_system_prompt(
     kit_lines = [
         "5. **`/tmp/vnpt_kit.py`** (thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
         "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
-        "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `detect_vn_encoding`, `auto_decode_vn`, `tcvn3_to_unicode`, `vni_to_unicode`.",
-        "   - Trạng thái: `save_state(key, obj)`, `load_state(key, default=None)`, `load_session(path='/app/.session')`.",
+        "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `strip_vn_accents`, `match_vn_entity(text,cands)`, `detect_vn_encoding`, `auto_decode_vn(s)->(text,enc)`, `tcvn3_to_unicode`, `vni_to_unicode`.",
+        "   - Trạng thái: `save_state(key, obj)`, `load_state(key, default=None)`, `load_session(path='/app/.session')->HttpSession`.",
     ]
     if has_web_api:
         kit_lines.append(
             "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
-            "`HttpSession.from_session_file('/app/.session')` (tắt `from_session`, `.cookies`, tự kế thừa `base_url` đã gọi; "
+            "`HttpSession.from_session_file('/app/.session')` (tắt `from_session`, `.cookies`/`.cookies.get_dict()`, tự kế thừa `base_url`; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
-            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`post_form`/`get_json`/`post_json`."
+            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
         )
     parts = [
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
@@ -359,7 +359,10 @@ def build_system_prompt(
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
     ]
     if has_docs_or_images:
-        parts.append("4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`, không OCR lặp).")
+        parts.append(
+            "4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`, không OCR lặp). "
+            "Tên riêng/dấu thanh dễ nhầm: đối chiếu với danh sách/DB bằng `match_vn_entity` và soi 1:1 bằng `view_image(crop=...)` khi lệch dấu."
+        )
     parts.append("\n".join(kit_lines))
     parts.append(
         "6. **`/tmp/work/`:** tra `read_file(path, query=...)` thay vì lặp việc: "

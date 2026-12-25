@@ -31,6 +31,19 @@ class ActionRecord:
     batched: bool = False
 
 
+def _action_channel(tool: str, target: str) -> str:
+    """Coarse verification channel so unrelated file reads do not clear HTTP/GUI write verification."""
+    tl = (tool or "").lower()
+    tg = (target or "").lower().strip()
+    if tl in ("gui_desktop", "x11_gui") or tg.startswith(("gui", "x11")):
+        return "gui"
+    if tg.startswith(("http://", "https://")) or tg in ("http", "api", "web_api"):
+        return "http"
+    if tl in ("read_file", "write_file", "edit_file") or tg.startswith("/"):
+        return "file"
+    return "generic"
+
+
 class ActionLog:
     """Single source of truth for write/readback/output ordering and soft gates."""
 
@@ -41,9 +54,13 @@ class ActionLog:
         self.warned_output_epoch: int = -1
         self.warned_stale_write_step: int = -1
         self.soft_output_rejects: int = 0
-        self._unverified_write: bool = False
+        self._unverified_channels: set[str] = set()
         self._write_count: int = 0
         self._last_step_by_kind: dict[str, int] = {}
+
+    @property
+    def _unverified_write(self) -> bool:
+        return bool(self._unverified_channels)
 
     def record(
         self,
@@ -72,15 +89,25 @@ class ActionLog:
         if not ok:
             return
         self._last_step_by_kind[kind] = max(self._last_step_by_kind.get(kind, 0), step)
+        ch = _action_channel(tool, target)
         if kind == "write":
-            if not self._unverified_write:
+            if not self._unverified_channels:
                 self.write_epoch += 1
                 self.warned_output_epoch = -1
-            self._unverified_write = True
+            self._unverified_channels.add(ch)
             self._write_count += 1
-        elif kind == "read":
-            if self._unverified_write:
-                self._unverified_write = False
+        elif kind == "read" and self._unverified_channels:
+            cleared = False
+            if ch in self._unverified_channels:
+                self._unverified_channels.discard(ch)
+                cleared = True
+            elif ch != "generic" and "generic" in self._unverified_channels:
+                self._unverified_channels.discard("generic")
+                cleared = True
+            elif ch == "generic" and "generic" in self._unverified_channels:
+                self._unverified_channels.discard("generic")
+                cleared = True
+            if cleared and not self._unverified_channels:
                 self.warned_output_epoch = -1
 
     @property
@@ -194,8 +221,15 @@ def parse_output_report(raw: str) -> OutputReport:
     return OutputReport(raw=text, hard=hard_f, soft=soft_f)
 
 
-def budget_zone(elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
+def budget_zone(
+    elapsed: float,
+    soft_budget: float = TASK_SOFT_BUDGET_SEC,
+    *,
+    finalize_at: float | None = None,
+) -> str:
     """Return universal proportional budget zone: 'GREEN' | 'AMBER' | 'RED'."""
+    if finalize_at is not None and elapsed >= finalize_at:
+        return "RED"
     ratio = elapsed / max(1.0, soft_budget)
     if ratio >= 0.88:
         return "RED"
@@ -205,7 +239,7 @@ def budget_zone(elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> st
 
 
 def finalize_threshold_sec(soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
-    """Universal finalize threshold (82% of soft budget; e.g. ~443s of 540s)."""
+    """Static fallback finalize threshold (82% of soft budget) when no StepLatencyTracker is active."""
     return round(soft_budget * 0.82, 1)
 
 
@@ -215,12 +249,13 @@ def format_budget_line(
     *,
     soft_budget: float = TASK_SOFT_BUDGET_SEC,
     max_steps: int = 75,
+    finalize_at: float | None = None,
 ) -> str:
     """Single proportional 3-zone pacing line shared by all 4 task surfaces."""
     rem = max(0, int(soft_budget - elapsed))
-    zone = budget_zone(elapsed, soft_budget)
+    zone = budget_zone(elapsed, soft_budget, finalize_at=finalize_at)
     if zone == "RED":
-        msg = "ĐỎ: dừng mở việc mới — chỉ ghi kết quả ĐÃ xác minh thật vào `/app/output/` (không suy diễn phần chưa làm) rồi gọi `finish` ngay."
+        msg = "ĐỎ: dừng mở việc mới — chỉ ghi kết quả ĐÃ xác minh thật vào `/app/output/` (không suy diễn phần chưa làm; ghi `0`/`[]` nếu đã xác minh không có mục nào) rồi gọi `finish` ngay."
     elif zone == "AMBER":
         msg = "VÀNG: bỏ đọc nguồn phụ, gộp phần còn lại theo lô và chuẩn bị đối chiếu kết quả cuối."
     else:

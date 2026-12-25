@@ -27,18 +27,19 @@ REQUIRED_TOOL_ARGS = {
     "run_bash": "command",
     "read_file": "path",
     "write_file": "path",
+    "edit_file": "path",
     "view_image": "path",
     "pin_fact": "fact",
+    "start_job": "command",
+    "kill_job": "job_id",
+    "exec_python": "code",
+    "extract_vision": "paths",
 }
 PROTECTED_DIRS = ("/app/files", "/app/du_lieu_cu", "/app/backup")
 OVERFLOW_CAT_RE = re.compile(r"\bcat\s+(/tmp/work/outputs/cmd_\d+\.txt)")
 API_ERR_OUT_RE = re.compile(r'("error"\s*:|"errors"\s*:|không có thao tác|method not allowed|404 not found|401 unauthorized|403 forbidden|invalid_action)', re.IGNORECASE)
 
 
-REQUIRED_TOOL_ARGS_V3 = {
-    **REQUIRED_TOOL_ARGS,
-    "edit_file": "path",
-}
 CHECKPOINT_STEPS = (25, 40)
 URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 HTML_ERROR_RE = re.compile(
@@ -58,16 +59,11 @@ LOGIN_WALL_RE = re.compile(
     r"|<title>[^<]*(?:đăng nhập|login|sign\s*in)[^<]*</title>[\s\S]{0,2000}<input[^>]+type=['\"]?password['\"]?",
     re.IGNORECASE,
 )
-GUI_PREFER_PRO = True
+# Blind surface-wide v-pro override disabled; controller routes GUI turns by
+# observed state (first screen, large layout diff, visual detail, errors, loops).
+GUI_PREFER_PRO = False
 GUI_MAX_WAIT_SEC = 0.6
 
-REQUIRED_TOOL_ARGS_V4 = {
-    **REQUIRED_TOOL_ARGS_V3,
-    "start_job": "command",
-    "kill_job": "job_id",
-    "exec_python": "code",
-    "extract_vision": "paths",
-}
 JOB_DIR = "/tmp/work/jobs"
 TRANSCRIPT_PATH = "/tmp/work/history.jsonl"
 

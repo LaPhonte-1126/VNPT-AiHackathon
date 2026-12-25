@@ -6,9 +6,16 @@ import json
 import pathlib
 import re
 import sys
-from datetime import datetime
 
-JOBS_DIR = pathlib.Path(r"C:\prc\VNPT\kit\jobs")
+from job_metrics import agent_elapsed_sec, iter_trial_dirs
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+JOBS_DIR = REPO_ROOT / "kit" / "jobs"
+try:
+    sys.path.insert(0, str(REPO_ROOT / "kit"))
+    from vnpt_agent.helper.config import MAX_STEPS as HARNESS_MAX_STEPS
+except Exception:
+    HARNESS_MAX_STEPS = 75
 MOD_RE = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
 FNF_RE = re.compile(r"FileNotFoundError: \[Errno \d+\] [^:]+: '([^']+)'")
 SYN_RE = re.compile(r"\bSyntaxError\b")
@@ -32,25 +39,22 @@ def audit_job(job_name: str) -> None:
     fnfs: collections.Counter[str] = collections.Counter()
     signals: collections.Counter[str] = collections.Counter()
 
-    for d in sorted(jp.iterdir()):
+    for d in iter_trial_dirs(jp):
         rp = d / "result.json"
         if not rp.exists():
             continue
         r = json.loads(rp.read_text(encoding="utf-8"))
-        tn = r.get("task_name", "").replace("btc/", "")
+        tn = r.get("task_name", "").replace("btc/", "") or d.name.split("__")[0]
         dm = tn.split(".")[0]
         if r.get("exception_info"):
             exc += 1
+            dom_tot[dm] += 1
+            dom_nf[dm] += 1
+            reasons["exception"] += 1
             continue
         tot += 1
         dom_tot[dm] += 1
-        sec = 0.0
-        ae = r.get("agent_execution") or {}
-        if ae.get("started_at") and ae.get("finished_at"):
-            sec = (
-                datetime.fromisoformat(ae["finished_at"].replace("Z", "+00:00"))
-                - datetime.fromisoformat(ae["started_at"].replace("Z", "+00:00"))
-            ).total_seconds()
+        sec = agent_elapsed_sec(r) or 0.0
 
         fin = False
         steps = 0
@@ -88,8 +92,8 @@ def audit_job(job_name: str) -> None:
         if not fin:
             nf += 1
             dom_nf[dm] += 1
-            if steps >= 64:
-                reasons["max_steps(>=64)"] += 1
+            if steps >= HARNESS_MAX_STEPS:
+                reasons[f"max_steps(>={HARNESS_MAX_STEPS})"] += 1
             elif sec >= 530:
                 reasons["soft_timeout(>=530s)"] += 1
             elif sec >= 470:
@@ -97,7 +101,8 @@ def audit_job(job_name: str) -> None:
             else:
                 reasons["early_exit(<470s)"] += 1
 
-    print(f"=== {jp.name}: completed={tot}, exc={exc}, not_fin={nf}/{tot} ===")
+    seen = tot + exc
+    print(f"=== {jp.name}: seen={seen}, completed={tot}, exc={exc}, not_fin={nf}/{tot} ===")
     print("  BY_DOMAIN      :", {k: f"{dom_nf[k]}/{dom_tot[k]}" for k in sorted(dom_tot)})
     print("  NOT_FIN_REASONS:", dict(reasons))
     print("  SIGNALS        :", dict(signals))
@@ -108,6 +113,13 @@ def audit_job(job_name: str) -> None:
 
 
 if __name__ == "__main__":
-    targets = sys.argv[1:] or ["b0004", "b0005"]
+    targets = sys.argv[1:]
+    if not targets and JOBS_DIR.is_dir():
+        recent = sorted(
+            [p.name for p in JOBS_DIR.iterdir() if p.is_dir()],
+            key=lambda n: (JOBS_DIR / n).stat().st_mtime,
+            reverse=True,
+        )
+        targets = recent[:2]
     for name in targets:
         audit_job(name)

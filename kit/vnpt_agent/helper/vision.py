@@ -1,0 +1,380 @@
+"""Parallel vision/OCR extraction helper decoupled from VNPTBuilderAgent."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import random
+import re
+import shlex
+import time
+import uuid
+from typing import Any
+
+from harbor.environments.base import BaseEnvironment
+from openai import APIStatusError, AsyncOpenAI, InternalServerError, RateLimitError
+
+from .config import RATE_LIMIT_BACKOFF_SEC
+from .controller import is_uncertain_ocr
+from .probe import _safe_int
+from .workspace import WorkspaceIndex
+
+
+async def extract_vision_batch(
+    agent: Any,
+    env: BaseEnvironment,
+    client: AsyncOpenAI,
+    models: dict[str, str],
+    args: dict[str, Any],
+    *,
+    remaining_sec: float,
+    vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]],
+    ws_index: WorkspaceIndex | None = None,
+    ocr_file_index: dict[tuple[str, int, int], tuple[bool, str, str]] | None = None,
+    reocr_counts: dict[tuple[str, int, int], int] | None = None,
+    read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] | None = None,
+) -> tuple[str, bool, int, int]:
+    """Batch parallel OCR/vision extraction with adaptive DPI, anti-diacritic-hallucination prompt, and caching."""
+    raw_paths = args.get("paths")
+    paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
+    if not paths:
+        return "Lỗi `extract_vision`: danh sách `paths` rỗng.", False, 0, 0
+    prompt_extra = str(args.get("prompt") or "").strip()
+    p_start = max(1, _safe_int(args.get("page_start"), 1))
+    p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
+    high_precision = bool(args.get("high_precision", False))
+    force_reocr = bool(args.get("force_reocr", False))
+    prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
+    max_items = 6 if high_precision else 12
+    pdf_dpi = 200 if high_precision else 160
+    pdf_fmt_flag = "-png" if high_precision else "-jpeg"
+    pdf_glob_ext = ".png" if high_precision else ".jpg"
+
+    stat_py = (
+        "import json, os\n"
+        f"paths = json.loads({json.dumps(paths, ensure_ascii=False)!r})\n"
+        "res = {}\n"
+        "for p in paths:\n"
+        "  if os.path.isfile(p):\n"
+        "    st = os.stat(p)\n"
+        "    res[p] = [int(st.st_size), int(st.st_mtime)]\n"
+        "print(json.dumps(res))\n"
+    )
+    src_stats: dict[str, tuple[int, int]] = {}
+    rc_st, out_st, _ = await agent._exec(env, f"python3 -c {shlex.quote(stat_py)}", timeout_sec=10)
+    if rc_st == 0 and out_st.strip():
+        try:
+            parsed = json.loads(out_st.strip().splitlines()[-1])
+            if isinstance(parsed, dict):
+                for k, v in parsed.items():
+                    if isinstance(v, list) and len(v) == 2:
+                        src_stats[k] = (int(v[0]), int(v[1]))
+        except ValueError:
+            pass
+
+    items: list[tuple[str, str, tuple[str, int, int, bool, str]]] = []
+    text_blocks: list[str] = []
+    errors: list[str] = []
+    skipped_paths: list[str] = []
+    capped_note = ""
+    for idx_p, p in enumerate(paths):
+        if len(items) >= max_items:
+            skipped_paths.extend(paths[idx_p:])
+            break
+        if p not in src_stats:
+            errors.append(f"=== {p} ===\n(Không tìm thấy tệp `{p}` trong container.)")
+            continue
+        sz, mtime = src_stats[p]
+        if p.lower().endswith(".pdf"):
+            rem_slots = max_items - len(items)
+            eff_end = min(p_end, p_start + rem_slots - 1)
+            rc_inf, out_inf, _ = await agent._exec(
+                env,
+                f"pdfinfo {shlex.quote(p)} 2>/dev/null | awk '/^Pages:/{{print $2}}' || true",
+                timeout_sec=8,
+            )
+            if rc_inf == 0 and (out_inf or "").strip().isdigit():
+                total_pg = int(out_inf.strip())
+                if total_pg > 0:
+                    if p_start > total_pg:
+                        continue
+                    eff_end = min(eff_end, total_pg)
+            scan_pages: list[int] = []
+            for pg_num in range(p_start, eff_end + 1):
+                rc_txt, out_txt, _ = await agent._exec(
+                    env,
+                    f"pdftotext -layout -f {pg_num} -l {pg_num} {shlex.quote(p)} - 2>/dev/null || true",
+                    timeout_sec=10,
+                )
+                clean_txt = (out_txt or "").strip()
+                if rc_txt == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
+                    text_blocks.append(f"=== {p} (trang {pg_num}, pdftotext) ===\n{clean_txt}")
+                else:
+                    scan_pages.append(pg_num)
+            if eff_end < p_end and not scan_pages:
+                capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+            if not scan_pages:
+                continue
+            ocr_dir = f"/tmp/vnpt_pdf_{uuid.uuid4().hex[:8]}"
+            prefix = f"{ocr_dir}/p"
+            rc_pdf, out_pdf, err_pdf = await agent._exec(
+                env,
+                f"if mkdir -p {ocr_dir}; then pdftoppm {pdf_fmt_flag} -r {pdf_dpi} -f {min(scan_pages)} -l {max(scan_pages)} {shlex.quote(p)} {prefix}; _rc=$?; else _rc=$?; fi; ls -1 {prefix}*{pdf_glob_ext} 2>/dev/null; exit $_rc",
+                timeout_sec=35 if high_precision else 30,
+            )
+            imgs = sorted(ln.strip() for ln in out_pdf.splitlines() if ln.strip().endswith((".png", ".jpg", ".jpeg")))
+            if not imgs:
+                errors.append(f"=== {p} ===\n(Lỗi chuyển PDF sang ảnh rc={rc_pdf}: {(err_pdf or out_pdf)[:200]})")
+                continue
+            if rc_pdf != 0:
+                errors.append(
+                    f"=== {p} ===\n(Cảnh báo: pdftoppm chỉ kết xuất được {len(imgs)} trang nhưng thoát với rc={rc_pdf}; có thể thiếu trang: {(err_pdf or '')[:200]})"
+                )
+            base_pg = min(scan_pages)
+            scan_set = set(scan_pages)
+            for idx_pg, img_p in enumerate(imgs):
+                pg_num = base_pg + idx_pg
+                if pg_num not in scan_set:
+                    continue
+                if len(items) >= max_items:
+                    skipped_paths.append(f"{p}#p{pg_num}")
+                    break
+                label = f"{p} (trang {pg_num})"
+                items.append((label, img_p, (f"{p}#p{pg_num}", sz, mtime, high_precision, prompt_hash)))
+            if eff_end < p_end:
+                capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+        else:
+            items.append((p, p, (p, sz, mtime, high_precision, prompt_hash)))
+    if skipped_paths:
+        preview = ", ".join(skipped_paths[:10]) + (f" (+{len(skipped_paths) - 10})" if len(skipped_paths) > 10 else "")
+        capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
+
+    if not items:
+        if text_blocks:
+            return "\n\n".join(text_blocks + errors) + capped_note, True, 0, 0
+        return "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất.", False, 0, 0
+
+    vision_model = models["pro"] if high_precision else models["swift"]
+    base_prompt = (
+        "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
+        "và trình bày mọi bảng biểu thành bảng Markdown chuẩn. "
+        "QUAN TRỌNG: Đọc theo đúng hình nét trên ảnh — KHÔNG tự sửa dấu thanh hoặc chuẩn hóa tên riêng ít gặp sang từ/tên phổ biến hơn; "
+        "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán."
+    )
+    if prompt_extra:
+        base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
+
+    sem = asyncio.Semaphore(2)
+    t_vis_start = time.monotonic()
+
+    async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:
+        tier_tag = "v-pro" if ckey[3] else "v-swift"
+        f_key = (ckey[0], ckey[1], ckey[2])
+        prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
+        if not force_reocr and ckey in vision_cache:
+            cached_txt, saved_p = vision_cache[ckey]
+            preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
+            return (
+                f"=== {label} (ĐÃ OCR bằng {tier_tag}, lưu tại {saved_p} — dùng exec_python/read_file tra cứu, KHÔNG OCR lặp) ===\n{preview}",
+                0,
+                0,
+                True,
+            )
+        if not force_reocr and prev_any is not None and prev_any[0]:
+            cached_txt, saved_p = prev_any[1], prev_any[2]
+            preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
+            return (
+                f"=== {label} (ĐÃ OCR v-pro trước đó với prompt khác, lưu tại {saved_p} — KHÔNG OCR lặp; đọc tệp bằng exec_python/read_file) ===\n{preview}",
+                0,
+                0,
+                True,
+            )
+        if force_reocr and prev_any is not None and prev_any[0]:
+            prev_txt, saved_p = prev_any[1], prev_any[2]
+            prev_reocr = reocr_counts.get(f_key, 0) if reocr_counts is not None else 0
+            batch_reocr_too_broad = len(paths) > 1 or remaining_sec < 240.0
+            is_clean_full = len(prev_txt.strip()) >= 120 and "[mờ]" not in prev_txt.lower() and "[nghi ngờ dấu]" not in prev_txt.lower()
+            if prev_reocr >= 1 or (is_clean_full and batch_reocr_too_broad):
+                preview = prev_txt[:1500] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(prev_txt) > 1500 else "")
+                if prev_reocr >= 1:
+                    reason = "đã đạt giới hạn re-OCR (1 lần/ảnh)"
+                elif len(paths) > 1:
+                    reason = "chỉ cho phép force_reocr=True từng ảnh đơn lẻ khi nghi sai số/dấu, không re-OCR cả lô"
+                else:
+                    reason = "không đủ thời gian (<240s) để re-OCR ảnh đã có bản v-pro"
+                return (
+                    f"=== {label} (CHẶN RE-OCR LẶP: {reason}; dùng bản lưu tại {saved_p}) ===\n{preview}",
+                    0,
+                    0,
+                    True,
+                )
+        async with sem:
+            data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
+            if not data_url:
+                return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
+            candidates = [vision_model]
+            if models.get("swift") and models["swift"] != vision_model:
+                candidates.append(models["swift"])
+            last_err = ""
+            for cand_m in candidates:
+                kwargs: dict[str, Any] = {
+                    "model": cand_m,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": base_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        }
+                    ],
+                    "temperature": 0,
+                    "stream": False,
+                    "max_tokens": 3072,
+                }
+                if "pro" not in cand_m.lower():
+                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                for att_v in range(3):
+                    rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.chat.completions.create(**kwargs),
+                            timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
+                        )
+                        content = (resp.choices[0].message.content or "").strip() or "(Trống)"
+                        usage = getattr(resp, "usage", None)
+                        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                        used_is_pro = "pro" in cand_m.lower()
+                        used_tier = "v-pro" if used_is_pro else "v-swift"
+                        if (
+                            not used_is_pro
+                            and models.get("pro")
+                            and models["pro"] != cand_m
+                            and is_uncertain_ocr(content)
+                            and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
+                        ):
+                            try:
+                                hi_url, _ = await agent._read_image_data_url(env, img_path, max_dim=1800)
+                                esc_url = hi_url or data_url
+                                esc_kwargs = {
+                                    "model": models["pro"],
+                                    "messages": [
+                                        {
+                                            "role": "user",
+                                            "content": [
+                                                {"type": "text", "text": base_prompt},
+                                                {"type": "image_url", "image_url": {"url": esc_url}},
+                                            ],
+                                        }
+                                    ],
+                                    "temperature": 0,
+                                    "stream": False,
+                                    "max_tokens": 3072,
+                                }
+                                esc_rem = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                                esc_resp = await asyncio.wait_for(
+                                    client.chat.completions.create(**esc_kwargs),
+                                    timeout=min(40.0, esc_rem),
+                                )
+                                esc_txt = (esc_resp.choices[0].message.content or "").strip()
+                                esc_usage = getattr(esc_resp, "usage", None)
+                                pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
+                                ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
+                                if esc_txt and esc_txt != "(Trống)":
+                                    content = esc_txt
+                                    used_is_pro = True
+                                    used_tier = "v-pro (auto)"
+                            except Exception:
+                                pass
+                        ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
+                        saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
+                        try:
+                            await agent._upload_text(env, saved_p, content)
+                        except Exception:
+                            saved_p = ""
+                        vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
+                        if ocr_file_index is not None:
+                            prev_e = ocr_file_index.get(f_key)
+                            if prev_e is None or used_is_pro or not prev_e[0]:
+                                ocr_file_index[f_key] = (used_is_pro, content, saved_p or "(chưa lưu)")
+                        if force_reocr and reocr_counts is not None:
+                            reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
+                        if force_reocr and read_file_cache is not None and saved_p:
+                            for _rk in [k for k in read_file_cache if k and k[0] == saved_p]:
+                                read_file_cache.pop(_rk, None)
+                        if ws_index is not None and saved_p:
+                            ws_index.record_ocr_file(ckey[0], saved_p)
+                        save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
+                        return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True
+                    except Exception as exc:
+                        last_err = f"{type(exc).__name__}: {exc}"
+                        is_rl = isinstance(exc, RateLimitError) or "429" in last_err
+                        is_5xx = isinstance(exc, InternalServerError) or (
+                            isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
+                        )
+                        if (is_rl or is_5xx) and att_v < 2 and rem_try >= 45.0:
+                            await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
+                            continue
+                        break
+            return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False
+
+    results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
+    blocks = list(text_blocks) + list(errors)
+    total_pt = 0
+    total_ct = 0
+    any_ok = False
+    for blk, pt, ct, ok_i in results:
+        blocks.append(blk)
+        total_pt += pt
+        total_ct += ct
+        if ok_i:
+            any_ok = True
+    merged = "\n\n".join(blocks) + capped_note
+    if len(merged) <= 5500:
+        return merged, any_ok, total_pt, total_ct
+
+    summary_rows: list[str] = []
+    err_blocks: list[str] = list(errors)
+    if text_blocks:
+        tb_raw = "\n\n".join(text_blocks)
+        tb_id = hashlib.sha1(tb_raw[:4000].encode("utf-8", "ignore")).hexdigest()[:10]
+        tb_path = f"/tmp/work/ocr/pdf_text_{tb_id}.txt"
+        try:
+            await agent._upload_text(env, tb_path, tb_raw)
+        except Exception:
+            tb_path = "(chưa lưu)"
+        tb_snip = re.sub(r"\s+", " ", tb_raw.strip())[:140].replace("|", "/")
+        summary_rows.append(
+            f"| pdftotext ({len(text_blocks)} trang) | {len(tb_raw)} ký tự / {tb_raw.count(chr(10)) + 1} dòng | `{tb_path}` | {tb_snip} |"
+        )
+    for (lbl, _ip, ck), (blk, _pt, _ct, ok_i) in zip(items, results):
+        if not ok_i:
+            err_blocks.append(blk)
+            continue
+        cached_e = vision_cache.get(ck)
+        if cached_e is None and ocr_file_index is not None:
+            prev_e = ocr_file_index.get((ck[0], ck[1], ck[2]))
+            if prev_e is not None:
+                cached_e = (prev_e[1], prev_e[2])
+        full_txt = cached_e[0] if cached_e else blk
+        saved_p = cached_e[1] if cached_e else "(chưa lưu)"
+        src_sz = src_stats.get(ck[0].split("#p", 1)[0])
+        sz_tag = f"{src_sz[0]}B, " if src_sz else ""
+        n_lines = full_txt.count("\n") + 1
+        snip = re.sub(r"\s+", " ", full_txt.strip())[:140].replace("|", "/")
+        lbl_safe = str(lbl).replace("|", "/")
+        summary_rows.append(
+            f"| `{lbl_safe}` | {sz_tag}{len(full_txt)} ký tự / {n_lines} dòng | `{saved_p}` | {snip} |"
+        )
+    header = (
+        f"[TÓM TẮT OCR ({len(results)} ảnh/trang, tổng gốc {len(merged)} ký tự > 5500 — "
+        "toàn văn đã lưu tại `/tmp/work/ocr/*.txt` để giữ ngữ cảnh gọn)]\n"
+        "| Nguồn | Kích thước | Tệp toàn văn | Trích ngắn |\n"
+        "|---|---|---|---|\n"
+        + "\n".join(summary_rows)
+        + "\nDùng 1 script `exec_python` (hoặc gọi song song nhiều `read_file` trong 1 lượt) để đọc/parse các tệp `/tmp/work/ocr/*.txt` trên đĩa — KHÔNG đọc lẻ từng file mỗi lượt và KHÔNG gọi `extract_vision` lặp."
+    )
+    if err_blocks:
+        header += "\n\n" + "\n\n".join(err_blocks)
+    return header + capped_note, any_ok, total_pt, total_ct

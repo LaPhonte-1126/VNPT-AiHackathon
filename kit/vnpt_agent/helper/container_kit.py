@@ -233,9 +233,108 @@ def read_json(path: str) -> Any:
         return json.load(f)
 
 
+def _is_empty_json_value(val: Any) -> bool:
+    """True when a parsed JSON value is structurally empty (None, '', [], {}, or nested empties).
+
+    Numeric 0 and boolean False are valid populated values and are NOT treated as empty.
+    """
+    if val is None or val == "" or val == [] or val == {}:
+        return True
+    if isinstance(val, list):
+        return all(_is_empty_json_value(x) for x in val)
+    if isinstance(val, dict):
+        if not val:
+            return True
+        return all(_is_empty_json_value(v) for v in val.values())
+    return False
+
+
+def _backup_if_regressed_json(path: str, new_data: Any) -> str | None:
+    """Back up an existing populated JSON file if overwritten by an empty JSON structure."""
+    if not os.path.isfile(path) or not _is_empty_json_value(new_data):
+        return None
+    try:
+        raw = open(path, "rb").read()
+        if not raw or len(raw) > 262_144:
+            return None
+        old_obj = json.loads(raw.decode("utf-8", errors="replace"))
+        if _is_empty_json_value(old_obj):
+            return None
+        bdir = "/tmp/work/cache"
+        os.makedirs(bdir, exist_ok=True)
+        bak = os.path.join(bdir, f"prev_{os.path.basename(path)}.bak")
+        with open(bak, "wb") as bf:
+            bf.write(raw)
+        return bak
+    except Exception:
+        return None
+
+
+def _snap_out(out_dir: str = "/app/output", snap_path: str = "/tmp/work/cache/.out_snap.json") -> None:
+    """Internal: snapshot populated /app/output/*.json files before exec_python runs."""
+    try:
+        if not os.path.isdir(out_dir):
+            return
+        snap: dict[str, list[Any]] = {}
+        for fn in sorted(os.listdir(out_dir)):
+            if not fn.lower().endswith(".json"):
+                continue
+            p = os.path.join(out_dir, fn)
+            if not os.path.isfile(p):
+                continue
+            sz = os.path.getsize(p)
+            if sz <= 0 or sz > 65_536:
+                continue
+            raw = open(p, "rb").read()
+            obj = json.loads(raw.decode("utf-8", errors="replace"))
+            if not _is_empty_json_value(obj):
+                snap[p] = [sz, raw.decode("utf-8", errors="replace")]
+        os.makedirs(os.path.dirname(snap_path), exist_ok=True)
+        with open(snap_path, "w", encoding="utf-8") as sf:
+            json.dump(snap, sf, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _check_out(snap_path: str = "/tmp/work/cache/.out_snap.json", bak_dir: str = "/tmp/work/cache") -> None:
+    """Internal: emit REGRESS=... lines if populated /app/output/*.json got overwritten with empty JSON."""
+    try:
+        if not os.path.isfile(snap_path):
+            return
+        snap = json.loads(open(snap_path, "r", encoding="utf-8").read())
+        os.unlink(snap_path)
+        for p, info in snap.items():
+            old_sz, old_txt = int(info[0]), str(info[1])
+            os.makedirs(bak_dir, exist_ok=True)
+            bak = os.path.join(bak_dir, f"prev_{os.path.basename(p)}.bak")
+            if not os.path.isfile(p):
+                with open(bak, "w", encoding="utf-8") as bf:
+                    bf.write(old_txt)
+                print(f"REGRESS={p}|{old_sz}|0|{bak}")
+                continue
+            raw = open(p, "rb").read()
+            new_sz = len(raw)
+            try:
+                new_obj = json.loads(raw.decode("utf-8", errors="replace"))
+                regressed = _is_empty_json_value(new_obj)
+            except ValueError:
+                regressed = new_sz < 10
+            if regressed:
+                with open(bak, "w", encoding="utf-8") as bf:
+                    bf.write(old_txt)
+                print(f"REGRESS={p}|{old_sz}|{new_sz}|{bak}")
+    except Exception:
+        pass
+
+
 def write_json(path: str, data: Any, indent: int = 2) -> str:
-    """Write UTF-8 JSON (ensure_ascii=False, creates parent dirs)."""
+    """Write UTF-8 JSON (ensure_ascii=False, creates parent dirs, backs up populated file if overwritten with empty)."""
     os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    bak = _backup_if_regressed_json(path, data)
+    if bak:
+        sys.stderr.write(
+            f"[WARN] Overwriting populated {path} with empty JSON; previous copy saved at {bak}\n"
+        )
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=indent)
     return path
@@ -682,17 +781,13 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
             for r in rows[1:]
             if any(v is not None and str(v).strip() != "" for v in r)
         ]
-    for enc in ("utf-8-sig", "utf-8", "cp1258", "cp1252"):
-        try:
-            with open(path, "r", encoding=enc, errors="strict", newline="") as f:
-                raw_all = f.read()
-            sample = raw_all[:4096]
-            delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
-            reader = csv.DictReader(io.StringIO(raw_all, newline=""), delimiter=delim)
-            return [dict(r) for r in reader]
-        except UnicodeDecodeError:
-            continue
-    raise ValueError(f"Cannot decode table file: {path}")
+    with open(path, "rb") as fb:
+        raw_bytes = fb.read()
+    raw_all, _enc_used = decode_vn_bytes(raw_bytes)
+    sample = raw_all[:4096]
+    delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
+    reader = csv.DictReader(io.StringIO(raw_all, newline=""), delimiter=delim)
+    return [dict(r) for r in reader]
 
 
 def recalc_xlsx(path: str, timeout: int = 30) -> list[str]:
@@ -1306,19 +1401,45 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
         pass
 
 
+class CookieDict(dict):
+    """Plain dict subclass supporting requests.CookieJar `.get_dict()` compatibility."""
+
+    def get_dict(self) -> dict[str, str]:
+        return dict(self)
+
+
 class HttpSession:
     """Stateful HTTP client keeping CookieJar across login/CSRF/POST/PUT/PATCH/DELETE steps."""
 
-    def __init__(self, cookie: str | None = None, base_url: str = "") -> None:
+    def __init__(self, cookie: Any = None, base_url: str = "") -> None:
         self.cj = http.cookiejar.CookieJar()
-        self.default_cookie = self._clean_cookie(cookie)
+        self.default_cookie: str | None = None
         self.base_url: str = self._normalize_base_url(base_url)
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+        if isinstance(cookie, HttpSession):
+            for c in cookie.cj:
+                self.cj.set_cookie(c)
+            self.default_cookie = cookie.default_cookie
+            if not self.base_url and cookie.base_url:
+                self.base_url = cookie.base_url
+        elif isinstance(cookie, (dict, http.cookiejar.CookieJar)):
+            self.cookies = cookie
+        else:
+            self.default_cookie = self._clean_cookie(cookie)
 
     @property
-    def cookies(self) -> dict[str, str]:
-        """Return CookieJar entries as a plain dict."""
-        return {c.name: c.value for c in self.cj}
+    def cookies(self) -> CookieDict:
+        """Return CookieJar + default_cookie entries as a CookieDict (dict with `.get_dict()`)."""
+        out = CookieDict()
+        if self.default_cookie:
+            for part in self.default_cookie.split(";"):
+                p = part.strip()
+                if "=" in p:
+                    k, v = p.split("=", 1)
+                    out[k.strip()] = v.strip()
+        for c in self.cj:
+            out[c.name] = c.value
+        return out
 
     @cookies.setter
     def cookies(self, value: Any) -> None:
@@ -1524,12 +1645,16 @@ class HttpSession:
         return hdr
 
     @staticmethod
-    def _decode_body(txt: str, parse_json: bool) -> Any:
+    def _decode_body(txt: str, parse_json: bool, *, url: str = "", status: int = 0) -> Any:
         if not parse_json:
             return txt
         try:
             return json.loads(txt)
         except ValueError:
+            snip = re.sub(r"\s+", " ", (txt or "").strip())[:140]
+            sys.stderr.write(
+                f"[vnpt_kit WARN] Expected JSON from {url or 'response'} (status={status}), got non-JSON text: {snip!r}\n"
+            )
             return txt
 
     def _send(
@@ -1554,11 +1679,11 @@ class HttpSession:
             with self.opener.open(req, timeout=timeout) as resp:
                 txt = "" if m == "HEAD" else resp.read().decode("utf-8", "replace")
                 _record_mutation(m, full_url, resp.status, body, txt)
-                return resp.status, self._decode_body(txt, parse_json)
+                return resp.status, self._decode_body(txt, parse_json, url=full_url, status=resp.status)
         except urllib.error.HTTPError as e:
             txt = "" if m == "HEAD" else e.read().decode("utf-8", "replace")
             _record_mutation(m, full_url, e.code, body, txt)
-            return e.code, self._decode_body(txt, parse_json)
+            return e.code, self._decode_body(txt, parse_json, url=full_url, status=e.code)
         except Exception as e:
             _record_mutation(m, full_url, 0, body, repr(e))
             raise
@@ -1892,32 +2017,72 @@ class HttpSession:
         return last_status, all_items
 
 
+def _resolve_session(session: Any = None, cookie: Any = None) -> HttpSession:
+    if isinstance(session, HttpSession):
+        return session
+    if session is not None:
+        return HttpSession(cookie=session)
+    if cookie is not None:
+        return HttpSession(cookie=cookie)
+    return HttpSession.from_session_file("/app/.session")
+
+
 def http_get(
     url: str,
-    cookie: str | None = None,
+    cookie: Any = None,
     params: dict[str, Any] | None = None,
     timeout: int = 20,
+    *,
+    headers: dict[str, str] | None = None,
+    session: Any = None,
 ) -> tuple[int, str]:
-    """Perform a simple HTTP GET returning (status_code, body_text), reusing /app/.session if present."""
-    sess = HttpSession(cookie=cookie) if cookie is not None else HttpSession.from_session_file("/app/.session")
-    return sess.get(url, params=params, timeout=timeout)
+    """Perform an HTTP GET returning (status_code, body_text), reusing session or /app/.session."""
+    sess = _resolve_session(session=session, cookie=cookie)
+    return sess.get(url, params=params, headers=headers, timeout=timeout)
 
 
-def get_json(url: str, params: dict[str, Any] | None = None, timeout: int = 20) -> tuple[int, Any]:
-    """Shortcut using /app/.session cookie file to GET JSON."""
-    return HttpSession.from_session_file("/app/.session").get_json(url, params=params, timeout=timeout)
+def get_json(
+    url: str,
+    params: dict[str, Any] | None = None,
+    timeout: int = 20,
+    *,
+    headers: dict[str, str] | None = None,
+    session: Any = None,
+    cookie: Any = None,
+) -> tuple[int, Any]:
+    """Shortcut using session or /app/.session cookie file to GET JSON."""
+    return _resolve_session(session=session, cookie=cookie).get_json(url, params=params, headers=headers, timeout=timeout)
 
 
-def post_json(url: str, payload: Any, headers: dict[str, str] | None = None, timeout: int = 20) -> tuple[int, Any]:
-    """Shortcut using /app/.session cookie file to POST JSON."""
-    return HttpSession.from_session_file("/app/.session").post_json(url, payload, headers=headers, timeout=timeout)
+def post_json(
+    url: str,
+    payload: Any,
+    headers: dict[str, str] | None = None,
+    timeout: int = 20,
+    *,
+    session: Any = None,
+    cookie: Any = None,
+) -> tuple[int, Any]:
+    """Shortcut using session or /app/.session cookie file to POST JSON."""
+    return _resolve_session(session=session, cookie=cookie).post_json(url, payload, headers=headers, timeout=timeout)
 
 
-def post_form(url: str, data: dict[str, Any], referer: str | None = None, timeout: int = 20) -> tuple[int, str]:
-    """Shortcut using /app/.session cookie file to POST form data."""
-    return HttpSession.from_session_file("/app/.session").post_form(url, data, referer=referer, timeout=timeout)
+def post_form(
+    url: str,
+    data: dict[str, Any],
+    referer: str | None = None,
+    timeout: int = 20,
+    *,
+    headers: dict[str, str] | None = None,
+    session: Any = None,
+    cookie: Any = None,
+) -> tuple[int, str]:
+    """Shortcut using session or /app/.session cookie file to POST form data."""
+    return _resolve_session(session=session, cookie=cookie).post_form(url, data, referer=referer, headers=headers, timeout=timeout)
 
 
+http_get_json = get_json
+http_post_json = post_json
 http_post_form = post_form
 
 
@@ -1965,14 +2130,10 @@ def read_file(path: str, sheet: str | None = None) -> Any:
         return read_xml(path)
     if ext == ".json":
         return read_json(path)
-    for enc in ("utf-8-sig", "utf-8", "cp1258", "cp1252"):
-        try:
-            with open(path, "r", encoding=enc, errors="strict") as f:
-                return f.read()
-        except UnicodeDecodeError:
-            continue
-    with open(path, "r", encoding="utf-8", errors="replace") as f:
-        return f.read()
+    with open(path, "rb") as fb:
+        raw_bytes = fb.read()
+    txt_dec, _enc_used = decode_vn_bytes(raw_bytes)
+    return txt_dec
 
 
 _STATE_CACHE_DIR = "/tmp/work/cache"
@@ -2024,7 +2185,12 @@ def _load_vn_encoding_src() -> str:
     src = Path(__file__).with_name("vn_encoding.py").read_text(encoding="utf-8")
     kept = [
         ln for ln in src.splitlines()
-        if ln.strip() not in ("from __future__ import annotations", "import re", "import unicodedata")
+        if ln.strip() not in (
+            "from __future__ import annotations",
+            "import re",
+            "import unicodedata",
+            "from typing import Any",
+        )
     ]
     return "\n\n# --- vn_encoding (auto-embedded from helper/vn_encoding.py) ---\n" + "\n".join(kept) + "\n"
 

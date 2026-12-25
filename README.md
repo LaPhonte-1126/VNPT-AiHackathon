@@ -26,11 +26,17 @@ kit/vnpt_agent/
     skills.py         # 7 gói hướng dẫn ngắn chèn tĩnh theo đúng bề mặt nhiệm vụ
     verifier.py       # Bộ rà soát chéo trước finish (red-team)
     verifier_exec.py  # Kiểm 100% file đầu ra, checklist JSON mặc định FAIL và báo cáo theo bề mặt
-    vn_encoding.py    # Hỗ trợ chuẩn hóa/đọc mã hóa tiếng Việt (UTF-8, TCVN3, VNI, cp1258)
+    vn_encoding.py    # Giải mã TCVN3/VNI bằng chấm điểm chính tả, decode_vn_bytes (UTF-8 trước cp1258) và đối chiếu tên riêng lệch dấu (match_vn_entity)
+    vision.py         # Tách luồng OCR ảnh/PDF thích ứng (PNG 200dpi high_precision, tự nâng cấp v-swift -> v-pro ở 1800px, cảnh báo pdftoppm lỗi một phần)
 src/
   monitor_batch.py    # Theo dõi trực tiếp tiến độ, tốc độ, token và lỗi theo domain
   audit_job.py        # Kiểm kê chi tiết trajectory sau lượt chạy
   test_vnpt_agent.py  # Bộ kiểm tra offline cục bộ trước khi chạy Docker (gitignored)
+  job_metrics.py      # Hàm dùng chung đọc cấu trúc trial phẳng/lồng, thời gian agent thực và lọc lỗi JSON thật
+  compare_jobs.py     # Đối chiếu nhanh chỉ số giữa hai job (bước, token, lỗi, thời gian)
+  smoke_eval.py       # Đánh giá gọn các lượt smoke/canary trên cả layout phẳng và lồng
+  ab_compare.py       # So sánh A/B giữa hai chế độ định tuyến hoặc bản harness
+  peek_job.py         # Xem nhanh tiến độ/kết quả một job
 docs/
   05-track-2-the-builder-spec.md        # Đặc tả Track 2 và cách chấm điểm
   07-so-sanh-baseline-va-hien-tai.md    # Đối chiếu thay đổi, số liệu Docker và các điểm còn mở

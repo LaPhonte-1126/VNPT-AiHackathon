@@ -6,29 +6,22 @@ import argparse
 import json
 import pathlib
 import statistics
-from datetime import datetime
 
-
-def _parse_iso(ts: str | None) -> float | None:
-    if not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+from job_metrics import agent_elapsed_sec, has_real_json_error, iter_trial_dirs
 
 
 def load_job(job_dir: pathlib.Path) -> dict[str, dict]:
     records: dict[str, dict] = {}
-    for res_path in sorted(job_dir.glob("*/result.json")):
+    for trial_dir in iter_trial_dirs(job_dir):
+        res_path = trial_dir / "result.json"
+        if not res_path.is_file():
+            continue
         try:
             r = json.loads(res_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
-        task = r.get("task_name") or res_path.parent.name.split("__")[0]
-        ae = r.get("agent_execution") or {}
-        t0, t1 = _parse_iso(ae.get("started_at")), _parse_iso(ae.get("finished_at"))
-        dur = max(0.0, t1 - t0) if (t0 is not None and t1 is not None) else 0.0
+        task = r.get("task_name") or trial_dir.name.split("__")[0]
+        dur = agent_elapsed_sec(r) or 0.0
         err = bool(r.get("exception_info"))
 
         fin = False
@@ -64,7 +57,7 @@ def load_job(job_dir: pathlib.Path) -> dict[str, dict]:
                             attr_err += 1
                         if "exit_code=124" in c:
                             t124_err += 1
-                        if "Không có thao tác" in c or '"error"' in c:
+                        if has_real_json_error(c):
                             soft_err += 1
                 fm = tr.get("final_metrics") or {}
                 tok = int((fm.get("total_prompt_tokens") or 0) + (fm.get("total_completion_tokens") or 0))

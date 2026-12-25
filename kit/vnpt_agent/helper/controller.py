@@ -11,7 +11,10 @@ from typing import Any
 from .config import TASK_SOFT_BUDGET_SEC
 
 _BROKEN_TABLE_MIN_ROWS = 3
-_OCR_UNCERTAIN_RE = re.compile(r"\[mờ\]|\[không đọc rõ\]|không thể đọc|không rõ chữ", re.IGNORECASE)
+_OCR_UNCERTAIN_RE = re.compile(
+    r"\[mờ\]|\[không đọc rõ\]|\[nghi ngờ dấu\]|\[khó đọc\]|không thể đọc|không rõ chữ",
+    re.IGNORECASE,
+)
 _EXEC_HEADER_META_RE = re.compile(r"^(exit_code=-?\d+)\s*\([^)]*\)\s*$", re.MULTILINE)
 _VOLATILE_META_RE = re.compile(
     r"\b(?:elapsed|duration|pid|timestamp|script)\s*=\s*[^\s,;)]+",
@@ -36,6 +39,16 @@ def normalize_exec_obs_for_hash(text: str) -> str:
     return "\n".join(lines)
 
 
+def model_bucket(model_name: str) -> str:
+    """Classify a model ID into one of 3 independent latency buckets: pro | flash | swift."""
+    low = (model_name or "").lower()
+    if "pro" in low:
+        return "pro"
+    if "flash" in low:
+        return "flash"
+    return "swift"
+
+
 class StepLatencyTracker:
     """EWMA + recent-window tracker for real LLM+tool turn latency inside one task."""
 
@@ -49,7 +62,7 @@ class StepLatencyTracker:
         self._model_timeouts: dict[str, int] = {}
 
     def record_model(self, model_name: str, duration_sec: float, *, timed_out: bool = False) -> None:
-        key = "pro" if "pro" in (model_name or "").lower() else "swift"
+        key = model_bucket(model_name)
         val = max(0.5, min(90.0, float(duration_sec)))
         buf = self._model_samples.setdefault(key, [])
         buf.append(val)
@@ -62,18 +75,19 @@ class StepLatencyTracker:
 
     def llm_cap_for(self, model_name: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
         """Dynamic per-call timeout derived from measured per-model latency and recent timeouts."""
-        key = "pro" if "pro" in (model_name or "").lower() else "swift"
+        key = model_bucket(model_name)
         buf = self._model_samples.get(key) or []
-        base = 45.0 if key == "pro" else 35.0
+        base = 38.0 if key == "pro" else 28.0
+        cap_hi = 55.0 if key == "pro" else 42.0
         if len(buf) >= 2:
             ordered = sorted(buf)
             p75 = ordered[min(len(ordered) - 1, int(0.75 * (len(ordered) - 1)))]
-            est = max(12.0, min(75.0, max(base, 2.8 * p75)))
+            est = max(12.0, min(cap_hi, max(base, 2.4 * p75)))
         else:
             est = base
         to_n = self._model_timeouts.get(key, 0)
         if to_n > 0:
-            est = min(75.0, est + 10.0 * min(2, to_n))
+            est = min(cap_hi + 10.0, est + 8.0 * min(2, to_n))
         rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
         return round(min(est, rem_safe), 1)
 
@@ -240,6 +254,89 @@ class ProgressTracker:
         return None
 
 
+def select_turn_decision(
+    models: dict[str, str],
+    *,
+    route_mode: str,
+    escalate_next: bool,
+    consecutive_errors: int,
+    saw_image_next: bool,
+    visual_detail_needed: bool,
+    unproductive_loop: bool,
+    last_tool_name: str | None,
+    last_tool_args: dict[str, Any] | None,
+    finalize_mode: bool = False,
+    gui_prefer_pro: bool = False,
+    is_gui_surface: bool = False,
+    pro_cooldown_active: bool = False,
+    gui_first_screen: bool = False,
+    gui_large_diff: bool = False,
+    prompt_chars: int = 0,
+    flash_ctx_threshold_chars: int = 44000,
+    has_effort_budget: bool = True,
+    force_medium_next: bool = False,
+) -> tuple[str, bool, bool, str, str]:
+    """Single source of truth for per-turn model AND reasoning effort selection.
+
+    Returns `(model_id, use_pro_effort, force_tool, reasoning_effort, reason)`.
+    Policy (all 3 models share equal 150M/day quota; gateway adds ~10s spikes per turn):
+    - `v-swift`: routine discovery, deterministic scripts, follow-up GUI actions on known layouts.
+    - `v-flash`: proactively selected when sent prompt is large (leverages 128K window).
+    - `v-pro`: targeted escalation on errors, loops, visual detail, first GUI screen / large
+      layout transitions, code edits after failure, or explicit `gui_prefer_pro` / `pro` mode.
+    """
+    _ = finalize_mode
+    mode = (route_mode or "balanced").strip().lower()
+    if mode not in ("pro", "balanced", "swift"):
+        mode = "balanced"
+
+    hard_escalate = bool(escalate_next or consecutive_errors >= 2 or unproductive_loop or force_medium_next)
+    effort = "medium" if (has_effort_budget and hard_escalate) else "low"
+
+    if mode == "pro":
+        return models["pro"], True, False, effort, "mode_pro"
+
+    if mode == "swift":
+        if escalate_next or consecutive_errors >= 2:
+            return models["pro"], True, False, effort, "swift_escalate"
+        return models["swift"], False, False, "low", "mode_swift"
+
+    pro_reason = ""
+    if escalate_next:
+        pro_reason = "escalate"
+    elif pro_cooldown_active:
+        pro_reason = "pro_cooldown"
+    elif consecutive_errors >= 2:
+        pro_reason = "errors"
+    elif unproductive_loop:
+        pro_reason = "loop"
+    elif saw_image_next and visual_detail_needed:
+        pro_reason = "visual_detail"
+    elif is_gui_surface and saw_image_next and last_tool_name is not None and last_tool_name != "extract_vision":
+        # Empirical evidence (verify_arch_gui vs verify_final_gui): gateway adds ~10.5s/turn
+        # to all models, so keeping screenshot-driven GUI turns on v-swift increases steps,
+        # tokens, and loops. Use v-pro (effort=low by default) whenever deciding from a live
+        # GUI screenshot, while non-image GUI-task turns (read/bash/output) stay on v-swift.
+        pro_reason = "gui_screen_vision"
+    elif is_gui_surface and last_tool_name is not None and last_tool_name != "extract_vision" and (gui_first_screen or gui_large_diff):
+        pro_reason = "gui_transition"
+    elif gui_prefer_pro and (saw_image_next or is_gui_surface) and last_tool_name is not None and last_tool_name != "extract_vision":
+        pro_reason = "gui_prefer_pro"
+    elif last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
+        lp = str((last_tool_args or {}).get("path", "")).lower()
+        if lp.endswith(".py"):
+            pro_reason = "py_fix"
+
+    if pro_reason:
+        return models["pro"], True, False, effort, pro_reason
+
+    flash_model = models.get("flash") or ""
+    if flash_model and prompt_chars >= flash_ctx_threshold_chars:
+        return flash_model, False, False, "low", "flash_long_ctx"
+
+    return models["swift"], False, False, "low", "swift_default"
+
+
 def select_turn_model(
     models: dict[str, str],
     *,
@@ -254,33 +351,30 @@ def select_turn_model(
     finalize_mode: bool = False,
     gui_prefer_pro: bool = False,
     is_gui_surface: bool = False,
+    pro_cooldown_active: bool = False,
+    gui_first_screen: bool = False,
+    gui_large_diff: bool = False,
+    prompt_chars: int = 0,
+    flash_ctx_threshold_chars: int = 44000,
 ) -> tuple[str, bool, bool]:
-    """Cascade model router: `v-swift` default, escalate to `v-pro` only on observed uncertainty."""
-    mode = (route_mode or "balanced").strip().lower()
-    if mode not in ("pro", "balanced", "swift"):
-        mode = "balanced"
-    if mode == "pro":
-        return models["pro"], True, False
-
-    if mode == "swift":
-        if escalate_next or consecutive_errors >= 2:
-            return models["pro"], True, False
-        return models["swift"], False, False
-
-    # Balanced cascade: routine CLI/OCR stay on fast v-swift (120B multimodal);
-    # escalate to v-pro on uncertainty, visual detail, or active GUI tasks when enabled.
-    if (
-        escalate_next
-        or consecutive_errors >= 2
-        or unproductive_loop
-        or (saw_image_next and visual_detail_needed)
-        or (gui_prefer_pro and (saw_image_next or is_gui_surface) and last_tool_name is not None and last_tool_name != "extract_vision")
-    ):
-        return models["pro"], True, False
-
-    if last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
-        lp = str((last_tool_args or {}).get("path", "")).lower()
-        if lp.endswith(".py"):
-            return models["pro"], True, False
-
-    return models["swift"], False, False
+    """Backward-compatible 3-tuple wrapper around `select_turn_decision`."""
+    m, use_pro, force_tool, _, _ = select_turn_decision(
+        models,
+        route_mode=route_mode,
+        escalate_next=escalate_next,
+        consecutive_errors=consecutive_errors,
+        saw_image_next=saw_image_next,
+        visual_detail_needed=visual_detail_needed,
+        unproductive_loop=unproductive_loop,
+        last_tool_name=last_tool_name,
+        last_tool_args=last_tool_args,
+        finalize_mode=finalize_mode,
+        gui_prefer_pro=gui_prefer_pro,
+        is_gui_surface=is_gui_surface,
+        pro_cooldown_active=pro_cooldown_active,
+        gui_first_screen=gui_first_screen,
+        gui_large_diff=gui_large_diff,
+        prompt_chars=prompt_chars,
+        flash_ctx_threshold_chars=flash_ctx_threshold_chars,
+    )
+    return m, use_pro, force_tool

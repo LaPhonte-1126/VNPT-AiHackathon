@@ -103,7 +103,9 @@ from .controller import (
     ProgressTracker,
     StepLatencyTracker,
     is_uncertain_ocr,
+    model_bucket,
     normalize_exec_obs_for_hash,
+    select_turn_decision,
     select_turn_model,
 )
 from .gui_driver import (
@@ -161,5 +163,14 @@ from .verifier_exec import (
     build_checklist_audit_summary,
     build_full_output_audit_py,
     format_audit_for_verifier,
+)
+from .vision import extract_vision_batch
+from .vn_encoding import (
+    auto_decode_vn,
+    detect_vn_encoding,
+    match_vn_entity,
+    strip_vn_accents,
+    tcvn3_to_unicode,
+    vni_to_unicode,
 )
 from .workspace import WorkspaceIndex

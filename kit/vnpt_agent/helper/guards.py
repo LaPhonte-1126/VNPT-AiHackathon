@@ -20,7 +20,7 @@ from .config import (
     PDF_PATH_RE,
     PROTECTED_DIRS,
     PY_MUTATION_RE,
-    REQUIRED_TOOL_ARGS_V4,
+    REQUIRED_TOOL_ARGS,
     URL_RE,
 )
 
@@ -320,7 +320,7 @@ def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, An
         return True
     if fn_name == "pin_fact" and bool(args.get("delete")):
         return not str(args.get("key", "")).strip()
-    req = REQUIRED_TOOL_ARGS_V4.get(fn_name)
+    req = REQUIRED_TOOL_ARGS.get(fn_name)
     if req and not str(args.get(req, "")).strip():
         return True
     if fn_name == "edit_file":

@@ -14,16 +14,9 @@ import pathlib
 import sys
 from typing import Any
 
+from job_metrics import agent_elapsed_sec, iter_trial_dirs, parse_iso
+
 QUOTA_TOKENS = 150_000_000
-
-
-def parse_iso(ts: str | None) -> dt.datetime | None:
-    if not ts:
-        return None
-    try:
-        return dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
-    except ValueError:
-        return None
 
 
 def read_json(path: pathlib.Path) -> dict[str, Any] | None:
@@ -74,14 +67,25 @@ def extract_trajectory_metrics(trial_dir: pathlib.Path) -> dict[str, Any]:
                 if isinstance(m, dict):
                     pt = m.get("prompt_tokens") or m.get("input_tokens") or 0
                     ct = m.get("completion_tokens") or m.get("output_tokens") or 0
-                    prompt_tokens += int(pt) if isinstance(pt, (int, float)) else 0
-                    completion_tokens += int(ct) if isinstance(ct, (int, float)) else 0
+                    pt_i = int(pt) if isinstance(pt, (int, float)) else 0
+                    ct_i = int(ct) if isinstance(ct, (int, float)) else 0
+                    prompt_tokens += pt_i
+                    completion_tokens += ct_i
                     tt = m.get("total_tokens")
-                    if isinstance(tt, (int, float)):
+                    if pt_i + ct_i > 0:
+                        total_tokens += pt_i + ct_i
+                    elif isinstance(tt, (int, float)):
                         total_tokens += int(tt)
                 model = s.get("model_name") or s.get("model")
                 if model:
                     models[str(model)] += 1
+                obs = s.get("observation") or {}
+                for r in (obs.get("results") or []) if isinstance(obs, dict) else ():
+                    c = str((r or {}).get("content") or "") if isinstance(r, dict) else str(r)
+                    if any(k in c for k in ("Traceback", "exit_code=1", "exit_code=124", "Lỗi ")):
+                        lines_e = [ln.strip() for ln in c.splitlines() if ln.strip()]
+                        if lines_e:
+                            last_error = lines_e[-1][:160]
             if step_list and isinstance(step_list[-1], dict):
                 last_msg = str(step_list[-1].get("message") or "")[:200]
         final = data.get("final_metrics") or {}
@@ -111,14 +115,11 @@ def extract_trajectory_metrics(trial_dir: pathlib.Path) -> dict[str, Any]:
 def analyze_job(job_dir: pathlib.Path) -> dict[str, Any]:
     job_res = read_json(job_dir / "result.json") or {}
     job_cfg = read_json(job_dir / "config.json") or {}
-    n_total = job_res.get("n_total_trials") or len(
-        [p for p in job_dir.iterdir() if p.is_dir() and "__" in p.name]
-    )
+    trial_dirs = iter_trial_dirs(job_dir)
+    n_total = job_res.get("n_total_trials") or len(trial_dirs)
 
     trials: list[dict[str, Any]] = []
-    for entry in sorted(job_dir.iterdir()):
-        if not entry.is_dir() or "__" not in entry.name:
-            continue
+    for entry in trial_dirs:
         task_name = entry.name.split("__")[0]
         domain = task_name.split(".")[0]
         res = read_json(entry / "result.json")
@@ -126,9 +127,7 @@ def analyze_job(job_dir: pathlib.Path) -> dict[str, Any]:
         checks_json = read_json(entry / "verifier" / "checks.json")
         traj = extract_trajectory_metrics(entry)
 
-        started = parse_iso((res or {}).get("started_at"))
-        finished = parse_iso((res or {}).get("finished_at"))
-        elapsed_s = (finished - started).total_seconds() if (started and finished) else None
+        elapsed_s = agent_elapsed_sec(res)
 
         status = "running"
         exc_type = None
@@ -186,6 +185,7 @@ def analyze_job(job_dir: pathlib.Path) -> dict[str, Any]:
             "total_tokens": traj["total_tokens"],
             "models": traj["models"],
             "has_trajectory": traj["has_trajectory"],
+            "last_error": traj["last_error"],
             "failed_checks": failed_checks[:6],
             "last_msg": traj["last_msg"],
         })
@@ -193,7 +193,8 @@ def analyze_job(job_dir: pathlib.Path) -> dict[str, Any]:
     done_trials = [t for t in trials if t["status"] in ("done", "error")]
     times = [t["elapsed_s"] for t in done_trials if t["elapsed_s"] is not None]
     total_tok = sum(t["total_tokens"] for t in trials)
-    avg_tok = (total_tok / len(done_trials)) if done_trials else 0
+    done_tok = sum(t["total_tokens"] for t in done_trials)
+    avg_tok = (done_tok / len(done_trials)) if done_trials else 0
     avg_time = (sum(times) / len(times)) if times else 0
     projected_100_tok = avg_tok * 100
 

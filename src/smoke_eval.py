@@ -258,11 +258,11 @@ def load_trial(trial_dir: Path) -> Optional[Dict[str, Any]]:
     }
 
 
+from job_metrics import iter_trial_dirs
+
 def load_job(job_dir: Path) -> Dict[str, Dict[str, Any]]:
     trials: Dict[str, Dict[str, Any]] = {}
-    for sub in sorted(job_dir.iterdir()):
-        if not sub.is_dir():
-            continue
+    for sub in iter_trial_dirs(job_dir):
         rec = load_trial(sub)
         if rec is None:
             continue

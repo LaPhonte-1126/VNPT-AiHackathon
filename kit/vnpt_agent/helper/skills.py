@@ -67,7 +67,7 @@ def select_skills(
         keys.append("gui_api")
     if has_x11:
         keys.append("x11_gui")
-    if api_map or any(k in inst_low for k in ("api", "http://", "session", "endpoint", "đơn hàng", "tồn kho")):
+    if api_map or any(k in inst_low for k in ("api", "http://", "https://", "session", "endpoint", "portal", "web")):
         if not (has_gui_api and not api_map):
             keys.append("web_api")
 
@@ -86,8 +86,8 @@ def select_skills(
     ):
         keys.append("doc_xml_vn")
     if (
-        any(f.endswith((".log", ".jsonl")) for f in files)
-        or any(k in inst_low for k in ("nhật ký", "log", "utc", "múi giờ", "lưu lượng"))
+        any(f.endswith((".log", ".jsonl", ".csv")) for f in files)
+        or any(k in inst_low for k in ("nhật ký", "log", "timestamp", "timezone", "utc", "múi giờ"))
     ):
         keys.append("logs_bulk")
 
