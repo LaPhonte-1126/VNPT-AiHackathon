@@ -13,14 +13,19 @@ kit/vnpt_agent/
   helper/
     config.py         # Hằng số, ngưỡng giới hạn và regex dùng chung
     compaction.py     # Nén ngữ cảnh, cửa sổ _build_windowed_messages (giữ prefix cache), MIME ảnh
-    probe.py          # ENV_PROBE_CMD, tóm tắt cấu trúc tệp đầu bài (FILE_SCHEMA=) và phân tích môi trường
-    guards.py         # Chốt an toàn đường dẫn gốc, gợi ý lỗi/timeout, routing, kiểm tra lệnh
+    context_manager.py # ContextBudget tách raw/sent, nén epoch-frozen, giữ chữ ký lỗi qua compaction
+    controller.py     # Theo dõi độ trễ thực, ProgressTracker chống lách hash nbytes và định tuyến model
+    probe.py          # ENV_PROBE_CMD (cổng 8080/80/8000/3000/5000), FILE_SCHEMA= và phân tích môi trường
+    guards.py         # Chốt an toàn đường dẫn gốc, idempotency exec_python, kiểm tra lệnh
+    gui_driver.py     # Chuẩn hóa action/keys GUI, combo-safe blocked keys, lọc thao tác ghi thật
+    runtime.py        # ActionLog, OutputReport và kiểm tra đường dẫn /app/output/*
     workspace.py      # WorkspaceIndex ưu tiên phần quan trọng và gợi ý đường dẫn trùng tên
     container_kit.py  # Chuỗi mã nguồn /tmp/vnpt_kit.py (stdlib + HTTP/Excel/DOCX/XML/PDF)
     inspectors.py     # Đọc resource probe, thông báo job nền đủ log, script đọc Excel/Word/text/JSONL
-    png_grid.py       # Vẽ lưới tọa độ host-side thuần stdlib, đặc trưng ảnh 16×9 và phát hiện đổi màn hình 3 tầng
+    png_grid.py       # Vẽ lưới tọa độ host-side thuần Pillow, đặc trưng ảnh 16×9 và phát hiện đổi màn hình 3 tầng
     skills.py         # 7 gói hướng dẫn ngắn chèn tĩnh theo đúng bề mặt nhiệm vụ
     verifier.py       # Bộ rà soát chéo trước finish (red-team)
+    verifier_exec.py  # Kiểm 100% file đầu ra, checklist JSON mặc định FAIL và báo cáo theo bề mặt
     vn_encoding.py    # Hỗ trợ chuẩn hóa/đọc mã hóa tiếng Việt (UTF-8, TCVN3, VNI, cp1258)
 src/
   monitor_batch.py    # Theo dõi trực tiếp tiến độ, tốc độ, token và lỗi theo domain

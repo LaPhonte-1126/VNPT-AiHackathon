@@ -1,52 +1,51 @@
 # So sánh Baseline (`terminus-2`) và Harness Hiện Tại (`kit/vnpt_agent/`)
 
-Tài liệu này tóm tắt chỉnh sửa giữa baseline mặc định của ban tổ chức (`terminus-2` chạy `v-swift`) và bộ harness duy nhất hiện tại (`kit/vnpt_agent/` kèm `kit/vnpt_agent/helper/`), kèm số liệu thực tế đã đo trên Docker đến commit `235f225` (24/12/2026).
+Tài liệu này tóm tắt ngắn gọn các thay đổi từ baseline mặc định của ban tổ chức (`terminus-2` chạy `v-swift`) đến bộ harness hiện tại (`kit/vnpt_agent/` tại commit `3c5de33`, ngày 25/12/2026) và cách harness hoạt động.
 
-## 1. Bảng so sánh tổng quan
+## 1. Cách harness hoạt động (luồng chính)
 
-| Hạng mục | Baseline (`terminus-2`) | Hiện tại (`kit/vnpt_agent/`) | Lý do thay đổi |
+1. **Khởi tạo & dò môi trường (`probe.py`, `skills.py`, `tools.py`):** quét cấu trúc file đầu bài (`FILE_SCHEMA=`), dò dịch vụ/API trong container (`ENV_PROBE_CMD` qua các cổng `8080, 80, 8000, 3000, 5000`), phân loại đúng bề mặt (`biz_only`, `pure_cli`, `x11`, `gui_api`), rồi chỉ cấp tool và hướng dẫn tĩnh tương ứng để giữ cố định prefix cache.
+2. **Nhịp giải bài 3 pha:** (1) gom đọc file / OCR ảnh song song (`read_file`, `extract_vision`) → (2) viết 1 script Python tính & kiểm tra toàn bộ dữ liệu (`/tmp/work/plan.json`, với bài nhiều mục có thể ghi `/tmp/work/checklist.json` mặc định `pending`) → (3) thực thi ghi thật (HTTP/API hoặc GUI) và read-back kiểm chứng sớm trước mốc mềm `540s`.
+3. **Quản lý ngữ cảnh & lỗi (`context_manager.py`, `compaction.py`, `controller.py`):** tách riêng số đo `raw` vs `sent`, đóng băng mốc nén theo epoch để tránh phá KV-cache mỗi lượt, đẩy output dài (`extract_vision > 8KB`, tool output cũ `> 4.5KB`) ra đĩa `/tmp/work/`, giới hạn khôi phục nguyên văn `read_file_cache` tối đa `1` lần/file, đồng thời **giữ lại chữ ký lỗi gần đây** (`[LỖI GIỮ LẠI]`, `[LỖI GẦN ĐÂY]`) để model không lặp lại tham số sai sau khi nén.
+4. **An toàn thao tác & định tuyến mô hình (`guards.py`, `gui_driver.py`, `png_grid.py`):** chặn ghi vào dữ liệu gốc, chặn mềm 1 lần khi chạy lại đúng hash script `exec_python` đã ghi HTTP `2xx`, kiểm soát độ trễ thực (`timed_out=True`), tự nâng `v-swift -> v-pro` khi gặp kẹt vòng lặp (đã chuẩn hóa `_obs_hash` bỏ header `nbytes` biến động). Trên GUI, vẽ lưới tọa độ host-side thuần Pillow, dò đổi màn hình 3 tầng + `Abort-on-Surprise`.
+5. **Kiểm chứng trước khi `finish` (`verifier.py`, `verifier_exec.py`, `runtime.py`):** kiểm tự động 100% file đầu ra trong `/app/output/*` (0 token LLM), đối chiếu `/tmp/work/checklist.json` bắt `UNVERIFIED_CLAIM`, kiểm kênh ghi đúng theo bề mặt (`biz_only` báo `WRITES_LOG=0` là `BLOCKER`; `gui_api`/`x11` báo `GUI_WRITES_OBSERVED`; `pure_cli` bỏ qua), và chạy Red-Team verifier không lịch sử khi còn đủ thời gian (`min_rem = max(75s, 3 * t_step)`). Quy tắc chống suy đoán cấm điền tạm dữ liệu khi chưa xác minh hoặc sát giờ.
+
+## 2. So sánh tổng quan với baseline
+
+| Hạng mục | Baseline (`terminus-2`) | Hiện tại (`kit/vnpt_agent/`, `3c5de33`) | Tác động chính |
 | :--- | :--- | :--- | :--- |
-| Cấu trúc mã nguồn | Không áp dụng | 1 bộ tệp không đánh số phiên bản (`agent.py`, `helpers.py`, `tools.py`, `trajectory.py`) + `11` mô-đun phụ trong `helper/` | Giữ luồng điều phối thống nhất, không phân mảnh `v2`/`v3`/`v4` |
-| Gọi công cụ & prompt theo bề mặt | Khối lệnh bash tự do | Native OpenAI `tool_calls`; `build_system_prompt` lọc phần mô tả và ẩn tool không liên quan theo bề mặt (giảm `~3,9–4,2K` ký tự cố định mỗi bước) | Tránh gọi nhầm tool GUI ở bài CLI và hạ token/bước |
-| Chạy song song & job nền | Tuần tự từng lệnh | `parallel_tool_calls=True`, `run_parallel` (giới hạn theo CPU/RAM), `start_job`/`check_jobs`/`kill_job` có `setsid` và log `/tmp/work/jobs/j*.out` | Giảm lượt chờ ở pha đọc dữ liệu/OCR, dùng chung `_check_bash_guards` |
-| Đọc tệp và tiền xử lý | Bash thủ công (`cat`, cài `tesseract`) | Tiền xử lý `FILE_SCHEMA=` đầu bài + `read_file` thống nhất (text, JSON, CSV, XML, `.docx`, `.xlsx`/`.xls`, `.pdf` tự OCR, ảnh) + `/tmp/vnpt_kit.py` thuần stdlib | Bao phủ `403` `.pdf`, `138` `.png`, `29` `.xlsx`, `16` `.xml`, `14` `.docx` khi container không có internet |
-| Lập kế hoạch & skill theo bề mặt | Không có | `pin_fact(key='plan')` / `key='policy'`, bộ giám sát nhắc lập kế hoạch và chặn lặp trượt ngang dòng; `skills.py` chèn tĩnh `7` hướng dẫn ngắn ở bước `1` | Giảm làm mò/lặp thao tác cũ mà vẫn giữ nguyên prefix cache |
-| Lưu trữ & nén ngữ cảnh | Context phình sát `64K` (`776K` token trên `d3`) | `_build_windowed_messages` giữ prefix cache tĩnh; `MAX_HISTORY_CHARS=38.000`; giữ đủ đầu ra tràn tới `20M` ký tự tại `/tmp/work/outputs/cmd_*.txt`, lịch sử `/tmp/work/history.jsonl`, cache `/tmp/work/ocr/*.txt` | Khóa phẳng token/bước nhưng vẫn tra lại được dữ liệu cũ không bị mất |
-| Bảo toàn dữ liệu gốc (`g.gate`) | Chỉ nhắc trong prompt | Kiểm tra SHA-256 trước `finish` và chặn trực tiếp `write_file`/`edit_file` vào thư mục gốc được bảo vệ | Chốt chấm `g.gate` đánh rớt nếu sửa/xóa nhầm dữ liệu gốc |
-| Giao diện GUI & lưới tọa độ | Không có công cụ riêng | `gui_desktop` (`gui.local:8000`) & `x11_gui` (`DISPLAY=:99`); `png_grid.py` vẽ lưới tọa độ host-side thuần stdlib (khắc phục lỗi thiếu `PIL` ở `67/76` lượt GUI trước đây); `triple_click` tách `[click, ctrl+a]` (`gui_desktop`) / `click 1 + ctrl+a` (`x11_gui`); `drag` chuẩn hóa `end_x/end_y → to_x/to_y`; `scroll dy` trong `[-10, 10]` | Hết hoàn toàn lỗi HTTP `400` (`51 → 0` trên `smoke_3tier`), không còn mất lưới tọa độ |
-| Phát hiện đổi màn hình & trace | So mã byte tuyệt đối | `png_grid.py` đo đặc trưng lưới `16×9` từ thumbnail `64×36`, `ROI ±80px`, `scroll_shift`, lịch sử `5` trạng thái; `classify_screen_change` (`none`, `micro_visual`, `cyclic_repeat`, `local_ui`, `scroll_moved`, `structural`); opt-in `VNPT_SAVE_GUI_TRACE=1` lưu ảnh gốc/lưới + `trace.jsonl` | Tránh bị nhiễu hover/byte nhỏ đánh lừa và cho phép đo kiểm trên ảnh thật |
-| Định tuyến mô hình | Cố định `v-swift` | Mặc định `VNPT_ROUTE_MODE=balanced` (kết hợp `v-swift` cho CLI/điều hướng nhanh, `v-pro` cho bước khó/kẹt/soi ảnh chi tiết/rà cuối), fallback khi LLM timeout | Đủ tốc độ dưới trần mềm `540s` trong khi vẫn giữ suy luận sâu đúng chỗ |
+| Cấu trúc | Khối lệnh bash tự do | `1` harness không đánh số phiên bản (`agent.py` + `16` mô-đun trong `helper/`) | Gom chung 1 luồng điều phối, không phân mảnh `v2`/`v3` |
+| Tool & prompt | Một bộ cố định | Native `tool_calls` + lọc tool/skill theo `4` bề mặt, prefix cache tĩnh | Tránh gọi nhầm tool, giảm token cố định mỗi bước |
+| Xử lý file & OCR | Bash thủ công | `read_file` thống nhất (text, JSON, CSV, XML, `.docx`, `.xlsx`, `.pdf`, ảnh) + `/tmp/vnpt_kit.py` + `extract_vision` song song | Chạy tốt trong container offline; tránh nhồi OCR dài vào ngữ cảnh |
+| Quản lý ngữ cảnh | Phình sát `64K` (`d3` tốn `776K` tok) | `ContextBudget` tách `raw`/`sent`, nén epoch-frozen, spill ra `/tmp/work/`, cap khôi phục `read_file_cache` `1` lần/file, giữ chữ ký lỗi | Chặn phình prompt lặp lại (`over12k`, `rst=6–12`) và giảm vỡ cache |
+| Xác minh & ghi DB | Tự tin báo xong dù thiếu ghi | `_is_output_write_call` cho mọi `/app/output/*`, `writes.jsonl` không lệch con trỏ (`>50` dòng), Red-Team theo bề mặt, checklist mặc định `FAIL` | Chặn `finish` giả khi chưa ghi DB thật (vd. `d1.s0106` bị bounce ở `s21` và ghi được `38` dòng) |
+| Chống lặp & idempotency | Dễ kẹt hoặc gửi trùng | `ProgressTracker` bỏ header `nbytes`, bỏ cảnh báo HTTP/DB giả trên `pure_cli`, idempotency guard cho `exec_python` | Phát hiện kẹt thật, tránh gửi POST trùng khi retry |
+| Giao diện GUI | Không có công cụ riêng | `gui_desktop` (`gui.local:8000`) & `x11_gui` (`DISPLAY=:99`), `png_grid.py` thuần Pillow, `coerce_gui_actions`, combo-safe `blocked_gui_keys`, `scroll_stitch` hỗ trợ `scroll_dir`, `Abort-on-Surprise` dùng PNG gốc | Khắc phục lỗi mất lưới, lỗi JSON `actions` dạng string, cuộn sai chiều và chữ thập đỏ ma |
+| Định tuyến mô hình | Cố định `v-swift` | `VNPT_ROUTE_MODE=balanced` (phối hợp `v-swift`, `v-flash`, `v-pro`), ghi cả lượt timeout | Cân bằng tốc độ dưới trần `540s` và chất lượng suy luận |
 
-## 2. Cấu trúc mô-đun hiện tại (`kit/vnpt_agent/`)
+## 3. Cấu trúc tệp `kit/vnpt_agent/`
 
-- `agent.py` (`3.894` dòng): lớp điều phối `VNPTBuilderAgent`.
-- `tools.py` (`357` dòng): schema công cụ và `build_system_prompt` theo bề mặt.
-- `trajectory.py` (`85` dòng): ghi `trajectory.json` chuẩn ATIF-v1.8.
-- `helpers.py` (`22` dòng): lớp chuyển tiếp tương thích ngược trỏ vào `helper/`.
-- `helper/` (`11` mô-đun): `config.py` (`77`), `compaction.py` (`322`), `probe.py` (`279`), `guards.py` (`322`), `workspace.py` (`254`), `container_kit.py` (`1.691`), `inspectors.py` (`436`), `png_grid.py` (`666`), `skills.py` (`122`), `verifier.py` (`151`), `vn_encoding.py` (`186`).
+- `agent.py` (`4.933` dòng): lớp điều phối `VNPTBuilderAgent`.
+- `tools.py` (`382` dòng): schema công cụ và `build_system_prompt` (kèm nhịp 3 pha và quy tắc chống suy đoán).
+- `trajectory.py` (`94` dòng): ghi `trajectory.json` chuẩn ATIF-v1.8.
+- `helpers.py` (`24` dòng): lớp chuyển tiếp tương thích ngược trỏ vào `helper/`.
+- `helper/` (`16` mô-đun): `config.py` (`81`), `compaction.py` (`345`), `context_manager.py` (`357`), `controller.py` (`286`), `container_kit.py` (`1.863`), `guards.py` (`420`), `gui_driver.py` (`561`), `inspectors.py` (`452`), `png_grid.py` (`658`), `probe.py` (`399`), `runtime.py` (`227`), `skills.py` (`129`), `verifier.py` (`173`), `verifier_exec.py` (`291`), `vn_encoding.py` (`201`), `workspace.py` (`272`).
 
-## 3. Kết quả thực tế qua các mốc Docker
+## 4. Kết quả thực tế qua các mốc chính
 
-| Lượt chạy | Quy mô / Commit | Hoàn tất (`fin`) | Thời gian TB / Tổng | Token | Ghi chú nổi bật |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| Baseline `terminus-2` (`v-swift`) | Mẫu `d1–d4` | — | `~174–315s` (`d1` timeout `655s`) | Dự phóng `~61,9M / 100` | Lỗi HTTP `429` ×2 ở `-n 2`, `d3` ngốn `776K` token |
-| `b0002` (`v-pro`) | `100/100`, `-n 3` | `56/100` | `437,7s` | `35,87M` | Điểm thật BTC **`47,3 / 100`**, `err=0`, `protected_changed=0` |
-| `smoke_hard` (`67988d7`) | `6` bài khó, `-n 3` | `4/6` | `15m 36s` | `2,72M` | `d1.s0103`, `d2.s0100`, `d3.s0100`, `d4.s0100` đạt; `s0112` dính image cache `0B` cũ |
-| `smoke_2` (`f61bd89`) | `2` bài (`s0112`, `s0105`), `-n 2` | `1/2` | `9m 38s` | `1,06M` | `s0112` `fin=True` (`33` bước); `s0105` `fin=False` (`47` bước) |
-| `smoke_plan` (`6575c3d`) | `2` bài (`d2.s0100`, `s0105`), `-n 2` | `2/2` | `9m 14s` | `0,56M` | `d2.s0100` giảm còn `15` bước/`229K` tok; `s0105` mới xử lý `1/5` phiếu do thiếu lưới & `3×45s` timeout |
-| `smoke_3tier` (`235f225`) | `4` bài GUI (`2 gui_api + 2 x11`), `-n 2` | `3/4` | `11m 32s` | `1,03M` | `0` exc, **`0` HTTP 400**, **`0` timeout `v-pro`**; `d4.s0101` `9` bước (`52,8K`), `d4.s0102` `11` bước (`74,4K`), `s0116` `38` bước (`382K`), `s0105` `51` bước (`525K`, lưu DB `2/5` phiếu) |
+| Lượt chạy | Quy mô / Commit | Hoàn tất (`fin`) | Token / Thời gian | Ghi chú nổi bật |
+| :--- | :--- | :--- | :--- | :--- |
+| Baseline `terminus-2` (`v-swift`) | Mẫu `d1–d4` | — | Dự phóng `~61,9M / 100` | `429` ×2 ở `-n 2`, `d3` ngốn `776K` token |
+| `b0002` (`v-pro`) | `100/100`, `-n 3` | `56/100` | `35,87M` / TB `437,7s` | Điểm portal gần nhất: **`47,3 / 100`**, `protected_changed=0` |
+| `smoke_gui_fix7` (`a26422a`) | `x11` + `biz_only` | `2/2` | `384K` (`d2`), `1,05M` (`d5`) | `d2.duyet-chi-quy.s0101` khớp **5/5 DB + `answer.json`** |
+| `smoke_fix8` (`750fb62`) | `pure_cli` + `biz_only` | `2/2` | `142K` (`d3`), `582K` (`d5`) | `d3.s0100` giảm `59%` bước / `76%` tok; `d5.s0100` giảm `35%` bước / `45%` tok |
+| `b0009` (`750fb62`, dừng sớm) | `23/100`, `-n 3` | `16/23` | `9,44M` (dự phóng `~41M / 100`) | Máy ngủ ~96 phút gây 3 timeout `d2`; `9/17` `d1` `db_diff n=0`; `over12k=37,7%`, `rst=6–12` → cơ sở cho Wave 1 & Wave 2 |
+| **Offline `3c5de33` (Wave 1 + 2)** | `test_vnpt_agent.py` (`#1–#36`) + AST | Đạt toàn bộ | `BENCH_PNG_GRID_3TIER_MS=57,9` | `AST_SCAN files=23 errs=0`; **chưa có điểm portal live** |
 
-- **Ngân sách token thực tế sau `smoke_3tier`:** `114.496.192 / 150.000.000` (`76,33%`), còn lại **`35.503.808`**.
+*(Lưu ý: hạn mức được ban tổ chức đặt ở mức **150 triệu token/ngày**, tính chung cho 3 model.)*
 
-## 4. `4` vấn đề còn mở phát hiện từ `smoke_3tier` (`235f225`)
+## 5. Chưa xác minh & lưu ý vận hành
 
-1. **Dương tính giả `cyclic_repeat` (`25/65` bản ghi, `micro_visual=0`):** điều kiện `hist_age >= 2 and hist_min <= 1.2` trong `helper/png_grid.py` đánh dấu cả việc chuyển tab bình thường (`Phiếu chi ↔ Quy chế PDF` ở `s0105`) và sửa số lương nhỏ (`s0101`, `diff=0.39%`, `roi=13.83%`) là lặp vòng, ép `v-pro` chạy quá nhiều bước (`31/49` ở `s0105`, `24/37` ở `s0116`).
-2. **Giải nén PNG thật chậm (`overlay_ms`):** trung vị `891ms` (`min=453ms`, `p95=1.406ms`, `max=1.703ms`), cao hơn `~12×` so với benchmark tổng hợp `72,5ms` vì PNG Chromium dùng nhiều filter `Up`/`Paeth`/`Sub` mà `_unfilter_scanlines` đang chạy vòng lặp Python thuần (`>92%` thời gian).
-3. **Thông tin cửa sổ `x11_gui` rỗng `9/9` lần:** `xdotool getactivewindow 2>/dev/null || true` nuốt lỗi trong container và code vẫn ghi dict rỗng `{'window_id': '', 'window_name': '', 'geometry': ''}`.
-4. **Va chạm thư mục lưu trace:** `_resolve_gui_trace_dir` dùng `logs_dir.name`, mà Harbor đặt cả `4` bài là `agent` nên ghi đè ảnh và trộn chung `trace.jsonl` vào `_gui_trace/agent/`.
-
-## 5. Lưu ý vận hành
-
-- Chạy `-n 2` hoặc `-n 3` ổn định hơn `-n 6` với cổng API và RAM Docker hiện tại.
-- Khi dừng ngang `track2 batch` và xóa container cũ, luôn chạy `docker network prune -f` trước khi `resume`.
-- Không đưa `kit/.env.team`, `kit/jobs/` hay `batch_*.zip` lên Git.
+- Commit `3c5de33` (Wave 1 + Wave 2) đã đạt toàn bộ kiểm tra offline và đang sẵn sàng đánh giá live trên đủ `4` bề mặt (đo trực tiếp `over12k`, `rst <= 1`, `db_diff n > 0`, `0` false red-team bounce) trước khi chạy batch chính thức nộp portal.
+- Khi dừng ngang `track2 batch` và xóa container cũ, luôn chạy `docker network prune -f` trước khi chạy lại để tránh hết dải mạng bridge.
+- Gói nộp chính thức (`track2 batch run`) phải chạy liền 1 lượt với key đội trong `kit/.env.team`; tuyệt đối không đưa `kit/.env.*`, `kit/jobs/` hay `batch_*.zip` lên Git.
