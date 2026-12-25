@@ -18,7 +18,7 @@ def build_full_output_audit_py() -> str:
         "files_report = []\n"
         "anomalies = []\n"
         "out_ids = set()\n"
-        "id_re = re.compile(r'\\b[A-Z]{2,5}-\\d{2,}\\b')\n"
+        "id_re = re.compile(r'\\b[A-Z]{2,6}[-_]?\\d{2,}\\b')\n"
         "def _sample(seq):\n"
         "  n = len(seq)\n"
         "  if n <= 8: return seq\n"
@@ -40,7 +40,7 @@ def build_full_output_audit_py() -> str:
         "    null_cnt = collections.Counter()\n"
         "    num_sum = collections.Counter()\n"
         "    key_seen = collections.Counter()\n"
-        "    id_keys = [k for k in records[0].keys() if str(k).lower() in ('id','ma','code','ma_phieu','ma_don','ma_kh','ma_nv','ma_sp','sku')]\n"
+        "    id_keys = [k for k in records[0].keys() if str(k).strip().lower() in ('id','ma','code','sku') or str(k).strip().lower().endswith(('_id','_code')) or str(k).strip().lower().startswith(('ma_','so_'))]\n"
         "    for r in records:\n"
         "      if not isinstance(r, dict): continue\n"
         "      for k, v in r.items():\n"
@@ -144,7 +144,13 @@ def build_full_output_audit_py() -> str:
     )
 
 
-def format_audit_for_verifier(audit: dict[str, Any], out_check: str) -> tuple[str, str]:
+def format_audit_for_verifier(
+    audit: dict[str, Any],
+    out_check: str,
+    surface_type: str = "biz_only",
+    gui_write_count: int = 0,
+    bash_write_count: int = 0,
+) -> tuple[str, str]:
     """Format full-coverage audit dict into `(preview, evidence)` for zero-history red-team."""
     files = audit.get("files") or []
     anomalies = audit.get("anomalies") or []
@@ -152,6 +158,9 @@ def format_audit_for_verifier(audit: dict[str, Any], out_check: str) -> tuple[st
     writes_total = int(audit.get("writes_total") or 0)
     writes_err = int(audit.get("writes_err") or 0)
     writes_tail = audit.get("writes_tail") or []
+    surf = str(surface_type or "biz_only").strip().lower()
+    gui_wc = max(0, int(gui_write_count or 0))
+    bash_wc = max(0, int(bash_write_count or 0))
 
     preview = json.dumps(
         {
@@ -170,8 +179,25 @@ def format_audit_for_verifier(audit: dict[str, Any], out_check: str) -> tuple[st
         ev_lines.append(
             f"CODE_OVERLAP_REF (chỉ tham khảo mẫu mã, có thể gồm SKU sản phẩm): mut_only={cross.get('mut_only', [])}, out_only={cross.get('out_only', [])}"
         )
-    if writes_total == 0:
-        ev_lines.append("WRITES_LOG: total=0 (chưa có lệnh POST/PUT/PATCH/DELETE nào ghi lên web/API — nếu đề yêu cầu duyệt/từ chối/cập nhật/gửi thư thì ĐÂY LÀ BLOCKER!)")
+    if surf == "biz_only":
+        if writes_total == 0 and bash_wc == 0:
+            ev_lines.append("WRITES_LOG: total=0 (chưa có lệnh POST/PUT/PATCH/DELETE nào ghi lên web/API — nếu đề yêu cầu duyệt/từ chối/cập nhật/gửi thư thì ĐÂY LÀ BLOCKER!)")
+        elif writes_total == 0:
+            ev_lines.append(f"WRITES_LOG: total=0 (chưa ghi nhận qua writes.jsonl; bash_write_count={bash_wc})")
+        else:
+            ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
+    elif surf in ("x11", "http_gui", "gui_api"):
+        if gui_wc == 0:
+            ev_lines.append("GUI_WRITES_OBSERVED: count=0 (chưa ghi nhận thao tác ghi qua GUI — nếu đề yêu cầu thay đổi trạng thái trên giao diện thì kiểm tra lại)")
+        else:
+            ev_lines.append(f"GUI_WRITES_OBSERVED: count={gui_wc}")
+        if writes_total > 0:
+            ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
+    elif surf == "pure_cli":
+        if writes_total > 0:
+            ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
+        else:
+            ev_lines.append("WRITES_LOG: n/a (pure_cli)")
     else:
         ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
     if writes_tail:

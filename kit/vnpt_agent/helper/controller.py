@@ -12,6 +12,28 @@ from .config import TASK_SOFT_BUDGET_SEC
 
 _BROKEN_TABLE_MIN_ROWS = 3
 _OCR_UNCERTAIN_RE = re.compile(r"\[mờ\]|\[không đọc rõ\]|không thể đọc|không rõ chữ", re.IGNORECASE)
+_EXEC_HEADER_META_RE = re.compile(r"^(exit_code=-?\d+)\s*\([^)]*\)\s*$", re.MULTILINE)
+_VOLATILE_META_RE = re.compile(
+    r"\b(?:elapsed|duration|pid|timestamp|script)\s*=\s*[^\s,;)]+",
+    re.IGNORECASE,
+)
+
+
+def normalize_exec_obs_for_hash(text: str) -> str:
+    """Strip volatile execution header/metadata (script name, byte count, timings) before hashing.
+
+    Prevents comment-only script edits from dodging ProgressTracker cycle detection.
+    """
+    raw = (text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        return ""
+    raw = _EXEC_HEADER_META_RE.sub(r"\1", raw)
+    lines: list[str] = []
+    for ln in raw.splitlines():
+        cleaned = _VOLATILE_META_RE.sub("", ln).strip()
+        if cleaned:
+            lines.append(re.sub(r"[ \t]+", " ", cleaned))
+    return "\n".join(lines)
 
 
 class StepLatencyTracker:
@@ -153,6 +175,7 @@ class ProgressTracker:
         self.progress_epoch += 1
         self._seen_edges_in_epoch.clear()
         self._recent_no_progress.clear()
+        self._last_nudge_step = -100
         if state_hash:
             self._seen_states.add(state_hash)
 

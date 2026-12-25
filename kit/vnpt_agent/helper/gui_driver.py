@@ -79,6 +79,36 @@ def _parse_actions_arg(raw_actions: Any) -> list[dict[str, Any]] | None:
     return None
 
 
+def coerce_gui_actions(raw_actions: Any) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Coerce `actions` (list, dict, or JSON string) safely to a list of action dicts.
+
+    Returns `(actions_list, error_message)`. When `raw_actions` is None, returns `(None, None)`.
+    """
+    if raw_actions is None:
+        return None, None
+    parsed = raw_actions
+    if isinstance(raw_actions, str):
+        s = raw_actions.strip()
+        if not s:
+            return None, "Lỗi `actions`: chuỗi rỗng; cần truyền JSON array các object thao tác."
+        if not s.startswith(("[", "{")):
+            return None, "Lỗi `actions`: chuỗi JSON phải bắt đầu bằng `[` hoặc `{`."
+        try:
+            parsed = json.loads(s)
+        except ValueError as exc:
+            return None, f"Lỗi `actions`: không parse được JSON ({exc})."
+    if isinstance(parsed, dict):
+        return [parsed], None
+    if isinstance(parsed, list):
+        items = [a for a in parsed if isinstance(a, dict)]
+        if not items:
+            return None, "Lỗi `actions`: danh sách rỗng hoặc không chứa object thao tác hợp lệ."
+        if len(items) != len(parsed):
+            return None, "Lỗi `actions`: mọi phần tử trong danh sách phải là object (dict)."
+        return items, None
+    return None, f"Lỗi `actions`: kiểu dữ liệu không hỗ trợ ({type(raw_actions).__name__}); cần list[dict] hoặc chuỗi JSON."
+
+
 def _normalize_keys_arg(raw_keys: Any, *, key_alias: dict[str, str] | None = None) -> list[str]:
     """Split string/list key specs like 'alt+Left' or ['ctrl+shift+r'] and normalize aliases."""
     if isinstance(raw_keys, list):
@@ -115,24 +145,65 @@ def _normalize_x11_key(item: dict[str, Any]) -> str:
     return "+".join(mapped) if mapped else "Return"
 
 
-def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
+def has_gui_text_input(seq: list[dict[str, Any]]) -> bool:
+    """True when a GUI sequence types text outside a Ctrl+F find bar."""
+    in_find = False
     for item in seq:
-        act = str(item.get("type") or item.get("action") or "screenshot").strip().lower()
-        if act in ("screenshot", "wait", "scroll", "move"):
+        if not isinstance(item, dict):
             continue
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
         if act == "key":
             toks = set(_extract_key_tokens(item))
-            if not toks:
+            if ("ctrl" in toks or "control" in toks) and "f" in toks:
+                in_find = True
+            elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
+                in_find = False
+        elif act == "type":
+            if in_find:
                 continue
-            if toks <= {
-                "ctrl", "control", "f", "tab", "shift", "esc", "escape",
-                "up", "down", "left", "right", "page_up", "page_down",
-                "pageup", "pagedown", "home", "end", "f5", "r",
-            }:
-                continue
-        if act in ("click", "double_click", "triple_click", "type", "key", "drag"):
             return True
+        elif act in ("click", "double_click", "triple_click"):
+            in_find = False
     return False
+
+
+def is_gui_submit_like(seq: list[dict[str, Any]], *, prev_had_type: bool = False) -> bool:
+    """True when a GUI sequence submits/saves (Enter outside Ctrl+F, Ctrl+S, or non-find type+click)."""
+    has_type = prev_had_type
+    has_click = False
+    in_find = False
+    for item in seq:
+        if not isinstance(item, dict):
+            continue
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act == "key":
+            toks = set(_extract_key_tokens(item))
+            if ("ctrl" in toks or "control" in toks) and "f" in toks:
+                in_find = True
+            elif "escape" in toks or "esc" in toks:
+                in_find = False
+            elif ("ctrl" in toks or "control" in toks) and "s" in toks:
+                return True
+            elif "enter" in toks or "return" in toks:
+                if in_find:
+                    in_find = False
+                    continue
+                return True
+        elif act == "type":
+            if in_find:
+                continue
+            has_type = True
+        elif act in ("click", "double_click"):
+            in_find = False
+            has_click = True
+        elif act == "triple_click":
+            in_find = False
+    return bool(has_type and has_click)
+
+
+def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
+    """Return True only for text input or submit/save actions, not bare clicks/navigation."""
+    return bool(has_gui_text_input(seq) or is_gui_submit_like(seq))
 
 
 def _gui_seq_has_reload(seq: list[dict[str, Any]]) -> bool:

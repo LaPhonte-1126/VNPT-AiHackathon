@@ -18,38 +18,64 @@ _EXIT_CODE_RE = re.compile(r"^exit_code=(-?\d+)")
 
 
 class ContextBudget:
-    """Closed-loop token pressure tracker fed by real API `usage.prompt_tokens`."""
+    """Closed-loop token pressure tracker fed by real API `usage.prompt_tokens`.
+
+    Tracks `last_sent_chars` (the exact payload sent to the API) separately from
+    `last_raw_chars` (unwindowed message history) so callers never subtract a
+    windowed byte count from a raw message list.
+    """
 
     def __init__(self, *, target_tokens: int = TARGET_PROMPT_TOKENS, chars_per_token: float = 3.6) -> None:
         self.target_tokens = max(2000, int(target_tokens))
-        self._last_prompt_tokens: int = 0
-        self._last_est_chars: int = 0
-        self._chars_per_token: float = float(chars_per_token)
+        self.last_prompt_tokens: int = 0
+        self.last_sent_chars: int = 0
+        self.last_raw_chars: int = 0
+        self.chars_per_token: float = float(chars_per_token)
+        self.frozen_cutoff: int = 0
 
-    def update_usage(self, prompt_tokens: int, messages_chars: int = 0) -> None:
-        """Calibrate estimate from real API `usage.prompt_tokens` after each call."""
+    def record_turn(self, sent_chars: int, prompt_tokens: int, raw_chars: int | None = None) -> None:
+        """Record actual API usage and payload sizes in their own bases."""
         pt = int(prompt_tokens or 0)
         if pt <= 0:
             return
-        self._last_prompt_tokens = pt
-        if messages_chars > 0:
-            self._last_est_chars = messages_chars
-            ratio = messages_chars / float(pt)
+        self.last_prompt_tokens = pt
+        sc = int(sent_chars or 0)
+        if sc > 0:
+            self.last_sent_chars = sc
+            ratio = sc / float(pt)
             # Blend slowly, clamped to sane range for mixed Vietnamese/JSON/code prompts.
             ratio = max(1.8, min(6.0, ratio))
-            self._chars_per_token = 0.6 * self._chars_per_token + 0.4 * ratio
+            self.chars_per_token = 0.6 * self.chars_per_token + 0.4 * ratio
+        if raw_chars is not None and int(raw_chars) > 0:
+            self.last_raw_chars = int(raw_chars)
 
-    def estimate_tokens(self, messages: list[dict[str, Any]]) -> int:
-        chars = _estimate_chars(messages)
-        if self._last_prompt_tokens > 0 and self._last_est_chars > 0:
-            # Extrapolate delta from last measured API prompt token count.
-            delta_chars = chars - self._last_est_chars
-            est = self._last_prompt_tokens + int(delta_chars / max(1.8, self._chars_per_token))
+    def update_usage(self, prompt_tokens: int, messages_chars: int = 0, raw_chars: int | None = None) -> None:
+        """Backward-compatible alias for `record_turn`."""
+        eff_raw = messages_chars if raw_chars is None and messages_chars > 0 else raw_chars
+        self.record_turn(sent_chars=messages_chars, prompt_tokens=prompt_tokens, raw_chars=eff_raw)
+
+    def estimate_tokens_for_chars(self, chars: int, *, basis: str = "sent") -> int:
+        c = max(0, int(chars or 0))
+        cpt = max(1.8, self.chars_per_token)
+        ref_chars = self.last_raw_chars if basis == "raw" else self.last_sent_chars
+        if self.last_prompt_tokens > 0 and ref_chars > 0:
+            # Extrapolate strictly within the same basis (`raw` vs `raw`, `sent` vs `sent`).
+            delta_chars = c - ref_chars
+            est = self.last_prompt_tokens + int(delta_chars / cpt)
             return max(0, est)
-        return max(0, int(chars / max(1.8, self._chars_per_token)))
+        return max(0, int(c / cpt))
 
-    def pressure(self, messages: list[dict[str, Any]]) -> float:
-        return self.estimate_tokens(messages) / float(self.target_tokens)
+    def estimate_tokens(self, messages: list[dict[str, Any]], *, basis: str = "raw") -> int:
+        return self.estimate_tokens_for_chars(_estimate_chars(messages), basis=basis)
+
+    def pressure_chars(self, chars: int, basis: str = "sent") -> float:
+        return self.estimate_tokens_for_chars(chars, basis=basis) / float(self.target_tokens)
+
+    def pressure(self, messages: list[dict[str, Any]], *, basis: str = "raw") -> float:
+        return self.pressure_chars(_estimate_chars(messages), basis=basis)
+
+    def sent_pressure(self, sent_messages: list[dict[str, Any]]) -> float:
+        return self.pressure_chars(_estimate_chars(sent_messages), basis="sent")
 
 
 def _extract_target_from_args(tool_name: str, raw_args: str) -> str:
@@ -119,6 +145,35 @@ def _index_tool_calls(messages: list[dict[str, Any]]) -> dict[str, tuple[str, st
     return lookup
 
 
+def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
+    """Return the index where the most recent assistant/tool turn starts (clamped <= len-2)."""
+    n = len(messages)
+    if n <= 2:
+        return n
+    i = n - 1
+    while i >= 2 and messages[i].get("role") == "user":
+        i -= 1
+    while i >= 2 and messages[i].get("role") == "tool":
+        i -= 1
+    if i >= 2 and messages[i].get("role") == "assistant":
+        return min(n - 2, i)
+    return n - 2
+
+
+def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str:
+    """Collapse an oversized non-final tool message in `keep_recent` to head+tail + re-read hint."""
+    saved_m = _SAVED_PATH_RE.search(content)
+    hint_target = f"read_file('{saved_m.group(1)}')" if saved_m else "read_file/exec_python"
+    marker = (
+        f"\n... [tool output cũ đã rút gọn, gốc {len(content)} ký tự; "
+        f"cần chi tiết giữa thì gọi {hint_target}] ...\n"
+    )
+    usable = max(200, preview_cap - len(marker))
+    head_len = int(usable * 0.55)
+    tail_len = usable - head_len
+    return f"{content[:head_len]}{marker}{content[-tail_len:]}"
+
+
 def compact_with_budget(
     messages: list[dict[str, Any]],
     budget: ContextBudget,
@@ -128,9 +183,13 @@ def compact_with_budget(
     noise_indices: set[int] | None = None,
     keep_images: int = 1,
     protect_last_image_msgs: int = 1,
+    epoch_size: int = 4,
+    recent_tool_cap: int = 4500,
 ) -> float:
     """Compact old tool turns into typed receipts based on real token pressure.
 
+    Freezes compaction `cutoff` to epoch boundaries (multiples of `epoch_size`) while
+    `pressure < 1.12` to preserve prefix KV-cache reuse, advancing immediately on spikes.
     Returns the measured/estimated pressure ratio before compaction.
     """
     immutable = immutable_indices or set()
@@ -161,26 +220,41 @@ def compact_with_budget(
 
     aggressive = pressure >= 1.25
     keep_recent = 6 if aggressive else 8
-    cutoff = max(2, len(messages) - keep_recent)
+    raw_cutoff = max(2, len(messages) - keep_recent)
+    step_epoch = max(1, int(epoch_size))
+    if pressure >= 1.12:
+        cutoff = raw_cutoff
+        budget.frozen_cutoff = raw_cutoff
+    else:
+        epoch_cutoff = max(2, (raw_cutoff // step_epoch) * step_epoch)
+        if budget.frozen_cutoff > raw_cutoff:
+            budget.frozen_cutoff = raw_cutoff
+        if epoch_cutoff > budget.frozen_cutoff:
+            budget.frozen_cutoff = epoch_cutoff
+        cutoff = max(2, min(raw_cutoff, budget.frozen_cutoff or epoch_cutoff))
     arg_cap = 220 if aggressive else 360
     tc_lookup = _index_tool_calls(messages)
 
-    # Shrink bulky code/file payloads in recent assistant turns too (except the latest assistant turn)
-    # so repeated exec_python/write_file rewrites (8-11 KB each) cannot push prompts past the 12K knee.
-    recent_arg_end = max(cutoff, len(messages) - 2)
+    # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
+    # while keeping the latest turn completely intact so prompts stay below the 12K knee.
+    recent_end = max(cutoff, _latest_turn_start(messages))
     recent_arg_cap = 320 if pressure >= 1.10 else 520
-    for idx in range(cutoff, recent_arg_end):
+    for idx in range(cutoff, recent_end):
         if idx in immutable:
             continue
         msg = messages[idx]
-        if msg.get("role") != "assistant":
-            continue
-        for tc in msg.get("tool_calls") or []:
-            fn = tc.get("function")
-            if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
-                continue
-            if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 900:
-                fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=recent_arg_cap)
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function")
+                if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+                    continue
+                if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 900:
+                    fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=recent_arg_cap)
+        elif role == "tool" and isinstance(msg.get("content"), str):
+            content = msg["content"]
+            if len(content) > recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
+                msg["content"] = _compact_recent_tool_output(content)
 
     for idx in range(2, cutoff):
         if idx in immutable:

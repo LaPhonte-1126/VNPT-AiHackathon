@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import posixpath
 import re
 
 from .config import TASK_SOFT_BUDGET_SEC
@@ -151,6 +152,15 @@ class OutputReport:
     raw: str
     hard: list[str]
     soft: list[str]
+
+
+def is_output_path(path: str) -> bool:
+    """Return True iff `path` resolves inside `/app/output/` (POSIX-normalized)."""
+    raw = str(path or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    norm = posixpath.normpath(raw).lower()
+    return norm.startswith("/app/output/")
 
 
 def parse_output_report(raw: str) -> OutputReport:

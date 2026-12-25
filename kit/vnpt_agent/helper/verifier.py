@@ -24,8 +24,8 @@ _BIZ_RE = re.compile(
 
 RED_TEAM_SYSTEM_PROMPT: str = """Bạn là RED-TEAM VERIFIER độc lập (QA đối kháng) cho một bài benchmark tự động.
 Bạn CHỈ được đối chiếu: (1) đặc tả gốc của bài, (2) quy tắc/pinned facts, (3) output cuối cùng và bằng chứng thực thi được cung cấp. KHÔNG có lịch sử chat; không suy đoán, không bịa yêu cầu ngoài văn bản.
-Nhiệm vụ: tìm lỗi chặn hoàn thành có thể CHỨNG MINH từ văn bản: thiếu yêu cầu/điều kiện vai trò, bỏ sót dòng/mục, sai định dạng bắt buộc, mutation chưa được xác minh, hoặc kết quả cuối không khớp đặc tả.
-Chỉ đánh dấu confidence="high" VÀ severity="blocker" khi có mâu thuẫn cụ thể, chứng minh được trực tiếp từ các phần được cung cấp. Nếu còn nghi ngờ, thiếu bằng chứng, hoặc thiếu bảng ánh xạ phân nhóm/danh mục từ phần mềm gốc (TUYỆT ĐỐI không suy diễn nhóm hàng từ tên sản phẩm tiếng Việt để gắn blocker), hoặc chỉ là lỗi phong cách/nhỏ không nằm trong đặc tả: dùng confidence "medium"/"low" hoặc severity "minor". TUYỆT ĐỐI không suy diễn thêm yêu cầu; không flag lỗi style vặt.
+Nhiệm vụ: tìm lỗi chặn hoàn thành có thể CHỨNG MINH từ văn bản: thiếu yêu cầu/điều kiện vai trò, thiếu số lượng hoặc bỏ sót dòng/mục, sai định dạng bắt buộc, không khớp dữ liệu gốc, thiếu thao tác ghi thật đã xác minh khi đề yêu cầu thay đổi trạng thái, hoặc kết quả cuối không khớp đặc tả.
+Chỉ đánh dấu confidence="high" VÀ severity="blocker" khi có mâu thuẫn cụ thể, chứng minh được trực tiếp từ các phần được cung cấp. Nếu còn nghi ngờ, thiếu bằng chứng, thiếu quy tắc/bảng ánh xạ rõ ràng từ dữ liệu gốc, hoặc chỉ là lỗi phong cách/nhỏ không nằm trong đặc tả: dùng confidence "medium"/"low" hoặc severity "minor". TUYỆT ĐỐI không suy diễn thêm yêu cầu; không flag lỗi style vặt.
 Trả về DUY NHẤT một JSON object hợp lệ (không markdown, không chữ thừa) đúng schema:
 {"verdict":"PASS"|"FAIL","confidence":"high"|"medium"|"low","defects":[{"severity":"blocker"|"minor","category":"...","evidence":"...","fix_hint":"..."}]}
 Gate: chỉ verdict="FAIL" + confidence="high" + ít nhất một defect severity="blocker" mới đủ chặn kết thúc. Nếu không chứng minh được blocker, trả verdict="PASS" hoặc FAIL không có blocker với confidence thấp hơn. defects rỗng nếu không có lỗi."""
@@ -68,7 +68,7 @@ def should_run_red_team(
     t_step: float | None = None,
 ) -> bool:
     """Return True iff the one-shot red-team verifier is safe and useful to run."""
-    min_rem = max(45.0, 2.5 * float(t_step)) if t_step is not None else 95.0
+    min_rem = max(75.0, 3.0 * float(t_step)) if t_step is not None else 95.0
     return bool(
         not finalize_mode
         and finish_audit_bounces < 1

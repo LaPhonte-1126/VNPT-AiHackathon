@@ -40,10 +40,6 @@ REQUIRED_TOOL_ARGS_V3 = {
     "edit_file": "path",
 }
 CHECKPOINT_STEPS = (25, 40)
-COMPLEX_KEYWORDS_V3 = (
-    "đối chiếu", "xếp lịch", "ưu tiên", "quy chế", "thứ tự", "hoàn tiền", "hủy", "đổi đơn", "b2b", "dự thầu",
-    "chấm công", "bảng lương", "thuế", "kiểm kê", "phiếu chi", "bảng mã", "tcvn", "vni",
-)
 URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 HTML_ERROR_RE = re.compile(
     r"<title>\s*(?:không tìm thấy|lỗi)\b"

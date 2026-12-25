@@ -58,11 +58,12 @@ def _estimate_chars(messages: list[dict[str, Any]]) -> int:
 
 IMPORTANT_LINE_RE = re.compile(
     r"(hiệu lực|áp dụng|loại trừ|ngoại lệ|không tính|đã hủy|hoàn tiền|chiết khấu|giảm giá|"
-    r"lưu ý|tổng\b|kết quả|thành công|thất bại|lỗi|error|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\d+%|"
+    r"lưu ý|tổng\b|tổng cộng|kết quả|thành công|thất bại|lỗi|error|warning|exception|chênh lệch|"
+    r"\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b|\d+(?:[.,]\d+)?%|"
+    r"\b\d{1,3}(?:[.,]\d{3})+(?:\s*(?:vnd|vnđ|đ|usd|€|\$))?|"
     r"http/\d|status|csrf|<form|<input|/api/|m=\w+|"
     r"total_lines=|sheet|header|columns|encoding|bảng mã|tcvn|vni|cp1258|"
-    r"chênh lệch|phụ cấp|khấu trừ|thuế|bảo hiểm|làm thêm|thực lĩnh|thử việc|"
-    r"\b(?:nv|px|pn|kk|dh|pc|pt|hd)[-_]?\d+)",
+    r"\b[A-Za-z]{2,5}[-_]\d{2,}\b|\b[A-Z]{2,4}\d{3,}\b)",
     re.IGNORECASE,
 )
 
@@ -156,6 +157,7 @@ def _shrink_tool_call_args(raw_args: str, cap: int = 280) -> str:
     return json.dumps(slim, ensure_ascii=False)
 
 
+# DEPRECATED: kept temporarily for legacy caller in agent.py (will be migrated in Phase B).
 def _compact_messages(
     messages: list[dict[str, Any]],
     *,
@@ -258,13 +260,18 @@ def _build_windowed_messages(
     max_messages: int = 40,
     keep_recent_turns: int = 6,
     max_pinned_tool_msgs: int = 12,
+    force_by_pressure: bool = False,
+    max_chars: int = 0,
 ) -> list[dict[str, Any]]:
     """Build a bounded-size view of `messages` keeping tool_call/tool pairs intact.
 
+    Triggers when `len(messages) > max_messages`, `force_by_pressure=True`, or
+    `max_chars > 0` and estimated chars exceed `max_chars`.
     Never mutates `messages`, so index sets stay valid across steps.
     """
     n = len(messages)
-    if n <= max_messages:
+    over_chars = max_chars > 0 and _estimate_chars(messages) > max_chars
+    if not force_by_pressure and not over_chars and n <= max_messages:
         return messages
 
     groups: list[list[int]] = []

@@ -98,6 +98,7 @@ from .controller import (
     ProgressTracker,
     StepLatencyTracker,
     is_uncertain_ocr,
+    normalize_exec_obs_for_hash,
     select_turn_model,
 )
 from .gui_driver import (
@@ -126,6 +127,7 @@ from .gui_driver import (
     _strip_redundant_screenshots,
     _count_effective_gui_actions,
     _batch_has_blind_select_submit,
+    coerce_gui_actions,
 )
 from .runtime import (
     ActionLog,
@@ -134,6 +136,7 @@ from .runtime import (
     budget_zone,
     finalize_threshold_sec,
     format_budget_line,
+    is_output_path,
     parse_output_report,
 )
 from .verifier import (
