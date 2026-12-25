@@ -133,6 +133,17 @@ def build_full_output_audit_py() -> str:
         "missing_in_out = sorted(mut_ids - out_ids)[:12] if (mut_ids and out_ids) else []\n"
         "missing_in_mut = sorted(out_ids - mut_ids)[:12] if (mut_ids and out_ids) else []\n"
         "if mut_err: anomalies.append(f'writes.jsonl: {mut_err} lệnh ghi trả HTTP >=400')\n"
+        "checklist_obj = None\n"
+        "cp = '/tmp/work/checklist.json'\n"
+        "if os.path.isfile(cp):\n"
+        "  try:\n"
+        "    if os.path.getsize(cp) <= 65536:\n"
+        "      _co = json.loads(open(cp, 'r', encoding='utf-8-sig', errors='replace').read())\n"
+        "      if isinstance(_co, list):\n"
+        "        checklist_obj = _co[:200]\n"
+        "      elif isinstance(_co, dict) and isinstance(_co.get('items'), list):\n"
+        "        checklist_obj = {'items': _co['items'][:200]}\n"
+        "  except Exception: pass\n"
         "print(json.dumps({\n"
         "  'files': files_report,\n"
         "  'anomalies': anomalies,\n"
@@ -140,8 +151,71 @@ def build_full_output_audit_py() -> str:
         "  'writes_err': mut_err,\n"
         "  'writes_tail': mut_lines[-10:],\n"
         "  'id_cross_check': {'mut_only': missing_in_out, 'out_only': missing_in_mut},\n"
+        "  'checklist': checklist_obj,\n"
         "}, ensure_ascii=False))\n"
     )
+
+
+def build_checklist_audit_summary(
+    checklist_obj: Any,
+    *,
+    surface_type: str = "biz_only",
+    writes_total: int = 0,
+    bash_write_count: int = 0,
+    gui_write_count: int = 0,
+) -> str:
+    """Summarize optional `/tmp/work/checklist.json` with default-FAIL ratchet checks (0 LLM tokens)."""
+    if checklist_obj is None:
+        return ""
+    if isinstance(checklist_obj, dict):
+        raw_items = checklist_obj.get("items")
+    elif isinstance(checklist_obj, list):
+        raw_items = checklist_obj
+    else:
+        return ""
+    if not isinstance(raw_items, list):
+        return ""
+    items = [it for it in raw_items if isinstance(it, dict)]
+    if not items:
+        return ""
+
+    surf = str(surface_type or "biz_only").strip().lower()
+    wt = max(0, int(writes_total or 0))
+    bwc = max(0, int(bash_write_count or 0))
+    gwc = max(0, int(gui_write_count or 0))
+    biz_no_writes = (surf == "biz_only" and wt == 0 and bwc == 0)
+    gui_no_writes = (surf in ("x11", "http_gui", "gui_api") and gwc == 0)
+
+    counts = {"verified": 0, "written": 0, "in_progress": 0, "pending": 0}
+    unverified_claims: list[str] = []
+    for idx, it in enumerate(items):
+        item_id = str(it.get("id") or it.get("item_id") or f"#{idx + 1}").strip()[:48]
+        st = str(it.get("status") or "pending").strip().lower()
+        if st not in counts:
+            st = "pending"
+        counts[st] += 1
+        if st in ("written", "verified"):
+            ev_ref = it.get("evidence_ref")
+            has_ev = bool(ev_ref.strip()) if isinstance(ev_ref, str) else bool(ev_ref)
+            reasons: list[str] = []
+            if not has_ev:
+                reasons.append("thiếu evidence_ref")
+            if biz_no_writes:
+                reasons.append("biz_only writes=0")
+            elif gui_no_writes:
+                reasons.append("gui_writes=0")
+            if reasons:
+                unverified_claims.append(f"{item_id}({', '.join(reasons)})")
+
+    base = (
+        f"CHECKLIST_AUDIT: total={len(items)}, verified={counts['verified']}, "
+        f"written={counts['written']}, pending={counts['pending']}"
+    )
+    if counts["in_progress"]:
+        base += f", in_progress={counts['in_progress']}"
+    if unverified_claims:
+        base += f" | UNVERIFIED_CLAIM ({len(unverified_claims)}): " + "; ".join(unverified_claims[:10])
+    return base
 
 
 def format_audit_for_verifier(
@@ -150,6 +224,7 @@ def format_audit_for_verifier(
     surface_type: str = "biz_only",
     gui_write_count: int = 0,
     bash_write_count: int = 0,
+    checklist_summary: str = "",
 ) -> tuple[str, str]:
     """Format full-coverage audit dict into `(preview, evidence)` for zero-history red-team."""
     files = audit.get("files") or []
@@ -202,4 +277,15 @@ def format_audit_for_verifier(
         ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
     if writes_tail:
         ev_lines.append("WRITES_TAIL:\n" + "\n".join(str(x)[:200] for x in writes_tail[-8:]))
+    eff_checklist = str(checklist_summary or "").strip()
+    if not eff_checklist and audit.get("checklist") is not None:
+        eff_checklist = build_checklist_audit_summary(
+            audit.get("checklist"),
+            surface_type=surf,
+            writes_total=writes_total,
+            bash_write_count=bash_wc,
+            gui_write_count=gui_wc,
+        )
+    if eff_checklist:
+        ev_lines.append(eff_checklist)
     return preview, "\n".join(ev_lines)

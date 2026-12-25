@@ -34,7 +34,10 @@ from .guards import (
     _result_gist,
     _should_block_pdf_retry,
     _timeout_hint,
+    check_exec_python_idempotency,
+    count_2xx_writes,
     format_mutation_receipts,
+    normalize_python_code_hash,
 )
 from .inspectors import (
     build_docx_inspect_py,
@@ -92,7 +95,9 @@ from .context_manager import (
     TARGET_PROMPT_TOKENS,
     ContextBudget,
     compact_with_budget,
+    extract_error_signatures,
     format_typed_receipt,
+    record_recent_error_sigs,
 )
 from .controller import (
     ProgressTracker,
@@ -128,6 +133,8 @@ from .gui_driver import (
     _count_effective_gui_actions,
     _batch_has_blind_select_submit,
     coerce_gui_actions,
+    find_blocked_gui_key_hits,
+    parse_blocked_gui_keys,
 )
 from .runtime import (
     ActionLog,
@@ -147,6 +154,7 @@ from .verifier import (
     should_run_red_team,
 )
 from .verifier_exec import (
+    build_checklist_audit_summary,
     build_full_output_audit_py,
     format_audit_for_verifier,
 )

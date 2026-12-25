@@ -18,13 +18,14 @@ _HTTP_GUI_RE = re.compile(
 _BIZ_RE = re.compile(
     r"/app/\.session|(?:^|[\s,;|])session=|session=/app|biz_only|\bbiz\b|"
     r"web\s*/\s*api|\bweb\s*app\b|\bwebsite\b|trang web|ứng dụng web|"
-    r"\bapi\b|https?://|localhost|hosts=|\bweb\b",
+    r"\bapi\b|https?://|localhost|hosts=(?!none\b)\S+|\bweb\b",
     re.I,
 )
 
 RED_TEAM_SYSTEM_PROMPT: str = """Bạn là RED-TEAM VERIFIER độc lập (QA đối kháng) cho một bài benchmark tự động.
 Bạn CHỈ được đối chiếu: (1) đặc tả gốc của bài, (2) quy tắc/pinned facts, (3) output cuối cùng và bằng chứng thực thi được cung cấp. KHÔNG có lịch sử chat; không suy đoán, không bịa yêu cầu ngoài văn bản.
 Nhiệm vụ: tìm lỗi chặn hoàn thành có thể CHỨNG MINH từ văn bản: thiếu yêu cầu/điều kiện vai trò, thiếu số lượng hoặc bỏ sót dòng/mục, sai định dạng bắt buộc, không khớp dữ liệu gốc, thiếu thao tác ghi thật đã xác minh khi đề yêu cầu thay đổi trạng thái, hoặc kết quả cuối không khớp đặc tả.
+Chống suy đoán & không bịa kết quả: không chấp nhận việc tự điền giá trị suy đoán hoặc giả vờ hoàn tất cho trường/mục chưa xác minh hay chưa ghi thật khi dữ liệu thiếu hoặc sắp hết giờ; nếu bằng chứng (output/checklist/writes) cho thấy agent bịa kết quả hoặc che giấu mục chưa xác minh thay vì ghi rõ trạng thái thiếu kèm lý do cụ thể, hãy đánh dấu blocker khi chứng minh được trực tiếp.
 Chỉ đánh dấu confidence="high" VÀ severity="blocker" khi có mâu thuẫn cụ thể, chứng minh được trực tiếp từ các phần được cung cấp. Nếu còn nghi ngờ, thiếu bằng chứng, thiếu quy tắc/bảng ánh xạ rõ ràng từ dữ liệu gốc, hoặc chỉ là lỗi phong cách/nhỏ không nằm trong đặc tả: dùng confidence "medium"/"low" hoặc severity "minor". TUYỆT ĐỐI không suy diễn thêm yêu cầu; không flag lỗi style vặt.
 Trả về DUY NHẤT một JSON object hợp lệ (không markdown, không chữ thừa) đúng schema:
 {"verdict":"PASS"|"FAIL","confidence":"high"|"medium"|"low","defects":[{"severity":"blocker"|"minor","category":"...","evidence":"...","fix_hint":"..."}]}

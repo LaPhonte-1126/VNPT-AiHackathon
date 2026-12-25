@@ -15,6 +15,72 @@ from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shri
 TARGET_PROMPT_TOKENS = 11_000
 _SAVED_PATH_RE = re.compile(r"(/tmp/work/(?:outputs|ocr|jobs)/[A-Za-z0-9._-]+)")
 _EXIT_CODE_RE = re.compile(r"^exit_code=(-?\d+)")
+_ERR_EXIT_RE = re.compile(r"\b(?:exit_code|rc)\s*=\s*-?[1-9]\d*\b", re.I)
+_ERR_HTTP_RE = re.compile(
+    r"(?:\bHTTP(?:/[\d.]+)?\s+(?:Error\s+)?[45]\d{2}\b|\bACT_HTTP_ERR\b|"
+    r"['\"]?status['\"]?\s*[:=]\s*['\"]?(?:[45]\d{2}|error|fail(?:ed|ure)?)\b)",
+    re.I,
+)
+_ERR_EXC_RE = re.compile(r"(?:\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|\b(?:Error|Exception)\s*:|\bBLOCKER\b)")
+_ERR_TB_RE = re.compile(r"\bTraceback\s*\(most recent call last\)", re.I)
+
+
+def extract_error_signatures(text: str, max_items: int = 2) -> list[str]:
+    """Extract concise, deduplicated error lines (HTTP 4xx/5xx, Exception, exit_code!=0, status=error/fail, BLOCKER)."""
+    cap = max(1, int(max_items))
+    primary: list[str] = []
+    fallback: list[str] = []
+    seen: set[str] = set()
+    for raw_ln in str(text or "").splitlines():
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        is_primary = bool(_ERR_EXIT_RE.search(ln) or _ERR_HTTP_RE.search(ln) or _ERR_EXC_RE.search(ln))
+        is_fallback = (not is_primary) and bool(_ERR_TB_RE.search(ln))
+        if not is_primary and not is_fallback:
+            continue
+        clipped = ln[:160]
+        if clipped in seen:
+            continue
+        seen.add(clipped)
+        if is_primary:
+            primary.append(clipped)
+            if len(primary) >= cap:
+                break
+        else:
+            fallback.append(clipped)
+    if len(primary) < cap and fallback:
+        primary.extend(fallback[: cap - len(primary)])
+    return primary[:cap]
+
+
+def record_recent_error_sigs(
+    buf: list[str],
+    tool_name: str,
+    text: str,
+    *,
+    max_entries: int = 4,
+) -> None:
+    """Append deduplicated short error signatures from failed/blocked tool calls into `buf`."""
+    sigs = extract_error_signatures(text, max_items=2)
+    if not sigs:
+        for raw_ln in str(text or "").splitlines():
+            ln = re.sub(r"\s+", " ", raw_ln).strip()
+            if ln:
+                if ln.startswith(("Lỗi ", "Lỗi:", "CHẶN ", "gui_desktop lỗi", "x11_gui lỗi", "OUTPUT BỊ CẮT")):
+                    sigs = [ln[:140]]
+                break
+    if not sigs:
+        return
+    prefix = f"{tool_name}: " if tool_name else ""
+    for sig in sigs:
+        entry = (f"{prefix}{sig}" if prefix and not sig.startswith(prefix) else sig)[:150]
+        if entry in buf:
+            buf.remove(entry)
+        buf.append(entry)
+    limit = max(1, int(max_entries))
+    if len(buf) > limit:
+        del buf[:-limit]
 
 
 class ContextBudget:
@@ -161,12 +227,14 @@ def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
 
 
 def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str:
-    """Collapse an oversized non-final tool message in `keep_recent` to head+tail + re-read hint."""
+    """Collapse an oversized non-final tool message in `keep_recent` to head+tail + preserved error sigs + re-read hint."""
     saved_m = _SAVED_PATH_RE.search(content)
     hint_target = f"read_file('{saved_m.group(1)}')" if saved_m else "read_file/exec_python"
+    err_sigs = extract_error_signatures(content, max_items=3)
+    err_note = f"\n[LỖI GIỮ LẠI]: {' | '.join(err_sigs)}" if err_sigs else ""
     marker = (
         f"\n... [tool output cũ đã rút gọn, gốc {len(content)} ký tự; "
-        f"cần chi tiết giữa thì gọi {hint_target}] ...\n"
+        f"cần chi tiết giữa thì gọi {hint_target}]{err_note} ...\n"
     )
     usable = max(200, preview_cap - len(marker))
     head_len = int(usable * 0.55)

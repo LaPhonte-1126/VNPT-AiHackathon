@@ -353,6 +353,7 @@ Nguyên tắc cốt lõi:
    - `Nguồn (1 lượt):` gom đủ file/PDF/ảnh/API song song; đọc xong ghim `key='policy'` đúng 1 lần, KHÔNG quay lại đọc/zoom/ghim lại.
    - `Hàng đợi & Chuỗi lặp:` CLI/API gom hết `N` mục vào `1` script `exec_python`; GUI liệt kê đủ mã/dòng cần xử lý `[m1, m2, ...]`, dò đúng `1` mục đầu chốt chuỗi mẫu (URL/phím tắt/nút/ô nhập/Lưu), rồi lặp `N-1` mục bằng `actions=[...]` (>=2 thao tác thật mỗi lượt, bỏ `wait`/`screenshot` cuối).
    - `Chốt:` read-back trạng thái thật (DB/API/UI/công thức) trước `finish`, ghi tăng dần kết quả đã xác minh. Chỉ cập nhật `[x]`/`[ ]` theo mốc lớn.
+   - `Nhịp 3 pha:` (1) gom đọc/OCR song song 1–2 lượt đầu → (2) tính & kiểm tra toàn bộ bằng 1 script Python (lưu `/tmp/work/plan.json`; bài nhiều mục có thể lưu `/tmp/work/checklist.json` mặc định `"pending"`) → (3) thực thi ghi batch + read-back xác nhận sớm trước khi sát trần thời gian.
 3. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (không comment dài) chạy thẳng bằng `exec_python` — tránh `write_file` rồi copy lại, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp (không `cat /tmp/work/outputs/cmd_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang script `exec_python`.
 4. **OCR song song (`extract_vision`):** khi có nhiều ảnh/PDF scan, gọi `extract_vision(paths=[...])` 1 lượt (mặc định `v-swift`, tự nâng từng ảnh mờ/lỗi lên `v-pro`, tự dùng `pdftotext` cho PDF text, lưu toàn văn vào `/tmp/work/ocr/*.txt` — không OCR lặp).
 5. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`):
@@ -374,6 +375,7 @@ Nguyên tắc cốt lõi:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
     parts.append("8. **Read-back trước `finish`:** đọc lại trạng thái thật (API/UI — kiểm đúng cột trạng thái/mã lý do đã lưu, KHÔNG báo theo dự định), kiểm tra định dạng/công thức `.xlsx` (không `None`), Unicode NFC, đủ mục theo đề bài. Luôn gọi công cụ mỗi lượt.")
+    parts.append("9. **Chống suy đoán & không bịa kết quả:** không bao giờ tự điền giá trị suy đoán hoặc giả vờ hoàn tất cho trường/mục chưa xác minh hay chưa ghi thật khi dữ liệu thiếu hoặc sắp hết giờ; ghi rõ trạng thái thiếu/chưa xác minh kèm lý do cụ thể.")
     return "\n".join(parts)
 
 

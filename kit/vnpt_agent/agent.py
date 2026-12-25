@@ -89,15 +89,22 @@ from .helper import (
     _strip_redundant_screenshots,
     _count_effective_gui_actions,
     _batch_has_blind_select_submit,
+    build_checklist_audit_summary,
     build_full_output_audit_py,
+    check_exec_python_idempotency,
     coerce_gui_actions,
     compact_with_budget,
+    count_2xx_writes,
+    extract_error_signatures,
+    find_blocked_gui_key_hits,
     format_audit_for_verifier,
     format_budget_line as _rt_format_budget_line,
     is_output_path,
     is_uncertain_ocr,
     normalize_exec_obs_for_hash,
+    parse_blocked_gui_keys,
     parse_output_report,
+    record_recent_error_sigs,
     select_turn_model,
     WorkspaceIndex,
     _attach_index_block,
@@ -1674,6 +1681,7 @@ class VNPTBuilderAgent(BaseAgent):
         mutations_line_count: int = 0,
         failed_pdf_paths: set[str] | None = None,
         global_pdf_tripped: bool = False,
+        py_2xx_writes_out: list[int] | None = None,
     ) -> tuple[str, bool, bool, int, int]:
         """Upload & execute a Python script in one container call with host syntax check and output/mutation footer.
 
@@ -1756,6 +1764,8 @@ class VNPTBuilderAgent(BaseAgent):
         if new_mut_lines:
             if parsed_total_lines is None:
                 new_mut_count += len(new_mut_lines)
+            if py_2xx_writes_out is not None:
+                py_2xx_writes_out.append(count_2xx_writes(new_mut_lines))
             raw_mut = "\n".join(new_mut_lines)
             receipt_block = format_mutation_receipts(raw_mut)
             for ml in new_mut_lines:
@@ -2152,12 +2162,20 @@ class VNPTBuilderAgent(BaseAgent):
             try:
                 audit_obj = json.loads(out.strip().splitlines()[-1])
                 if isinstance(audit_obj, dict):
+                    cl_summary = build_checklist_audit_summary(
+                        audit_obj.get("checklist"),
+                        surface_type=surface_type,
+                        writes_total=int(audit_obj.get("writes_total") or 0),
+                        bash_write_count=bash_write_count,
+                        gui_write_count=gui_write_count,
+                    )
                     return format_audit_for_verifier(
                         audit_obj,
                         out_check,
                         surface_type=surface_type,
                         gui_write_count=gui_write_count,
                         bash_write_count=bash_write_count,
+                        checklist_summary=cl_summary,
                     )
             except (ValueError, TypeError):
                 pass
@@ -2376,10 +2394,16 @@ class VNPTBuilderAgent(BaseAgent):
         api_map = str(dossier.get("api_map") or "").strip()
         blocked_http_hosts: list[str] = []
         non_gui_hosts = [h for h in probe_hosts if h.endswith(".local") and "gui" not in h.lower()]
-        task_surface_type = detect_surface_type(
-            f"{'gui_api ' if has_gui_api else ''}{'x11 ' if has_x11 else ''}{' '.join(probe_hosts)}",
-            instruction,
-        )
+        _surf_parts: list[str] = []
+        if has_gui_api:
+            _surf_parts.append("gui_api")
+        if has_x11:
+            _surf_parts.append("x11")
+        if probe_hosts:
+            _surf_parts.append(f"hosts={','.join(probe_hosts)}")
+        if api_map:
+            _surf_parts.append("api_map")
+        task_surface_type = detect_surface_type(" ".join(_surf_parts), instruction)
         is_pure_gui = surf_probed and (has_gui_api or has_x11) and not api_map
         _parallel_tools = {"run_parallel", "start_job", "check_jobs", "kill_job"}
         active_tools = [
@@ -2546,6 +2570,10 @@ class VNPTBuilderAgent(BaseAgent):
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         plan_nudge_sent = False
         blocked_gui_keys: set[str] = set()
+        blocked_gui_combos: set[frozenset[str]] = set()
+        recent_error_sigs: list[str] = []
+        py_write_2xx_hashes: set[str] = set()
+        py_idempotency_warned: set[str] = set()
         gui_inspect_streak = 0
         single_gui_action_streak = 0
         gui_explore_steps = 0
@@ -2816,6 +2844,8 @@ class VNPTBuilderAgent(BaseAgent):
                 if last_pacing_nudge and not finalize_mode:
                     transient_parts.append(last_pacing_nudge)
                     last_pacing_nudge = ""
+                if recent_error_sigs:
+                    transient_parts.append("[LỖI GẦN ĐÂY]: " + " | ".join(recent_error_sigs[-4:]))
                 raw_pressure = context_budget.pressure(messages, basis="raw")
                 view_messages = _build_windowed_messages(
                     messages,
@@ -3011,6 +3041,7 @@ class VNPTBuilderAgent(BaseAgent):
                 _turn_py_save_as = ""
                 _turn_mut_delta = 0
                 _turn_out_digest = ""
+                _turn_msg_start = len(messages)
                 for tc in raw_tcs:
                     rf_cache_key_to_bind: tuple[Any, ...] | None = None
                     fn_name = tc.function.name
@@ -3245,9 +3276,22 @@ class VNPTBuilderAgent(BaseAgent):
                             if _is_out_py
                             else (None, "")
                         )
+                        _py_code_hash, _py_idem_msg = (
+                            ("", None)
+                            if _py_blk_msg
+                            else check_exec_python_idempotency(
+                                str(args.get("code") or ""),
+                                py_write_2xx_hashes,
+                                py_idempotency_warned,
+                            )
+                        )
                         if _py_blk_msg:
                             tool_text = _py_blk_msg
                             ws_index.record_action(step_idx, "exec_python output soft-blocked pending readback")
+                            consecutive_errors = 0
+                        elif _py_idem_msg:
+                            tool_text = _py_idem_msg
+                            ws_index.record_action(step_idx, "exec_python idempotency soft-blocked")
                             consecutive_errors = 0
                         else:
                             rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
@@ -3255,6 +3299,7 @@ class VNPTBuilderAgent(BaseAgent):
                             prev_mut_lines = mutations_line_count
                             _py_code_len = len(str(args.get("code") or ""))
                             _py_save = str(args.get("save_as") or "/tmp/solve.py").strip() or "/tmp/solve.py"
+                            _py_2xx_out: list[int] = []
                             tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
                                 environment,
                                 args,
@@ -3267,7 +3312,11 @@ class VNPTBuilderAgent(BaseAgent):
                                 mutations_line_count=mutations_line_count,
                                 failed_pdf_paths=failed_pdf_paths,
                                 global_pdf_tripped=global_pdf_tripped,
+                                py_2xx_writes_out=_py_2xx_out,
                             )
+                            if _py_2xx_out and _py_2xx_out[0] > 0 and _py_code_hash:
+                                py_write_2xx_hashes.add(_py_code_hash)
+                                py_idempotency_warned.discard(_py_code_hash)
                             if _py_pass_note:
                                 tool_text += _py_pass_note
                             noise_this = noise_py
@@ -3785,13 +3834,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                                 noise_indices.add(len(messages) - 1)
                                 continue
-                            _hit_blk = [
-                                str(k).lower()
-                                for it in seq_g
-                                if str(it.get("type") or it.get("action") or "").lower() == "key"
-                                for k in _extract_key_tokens(it)
-                                if str(k).lower() in blocked_gui_keys
-                            ]
+                            _hit_blk = find_blocked_gui_key_hits(seq_g, blocked_gui_keys, blocked_gui_combos)
                             if _hit_blk:
                                 tool_text = f"CHẶN PHÍM BỊ KHÓA: sidecar GUI đã từ chối `{_hit_blk}` trước đó — đổi cách thao tác khác."
                                 consecutive_errors = 0
@@ -3888,14 +3931,9 @@ class VNPTBuilderAgent(BaseAgent):
                             except asyncio.TimeoutError:
                                 tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
                             if "ACT_HTTP_ERR" in tool_text and "400" in tool_text:
-                                _m_blk = re.search(r"bị khóa[^:\n]*:\s*\[([^\]]+)\]", tool_text, re.IGNORECASE)
-                                if _m_blk:
-                                    for _tk in re.findall(r"['\"]([^'\"]+)['\"]", _m_blk.group(1)):
-                                        _raw_k = _tk.strip().lower()
-                                        if _raw_k:
-                                            blocked_gui_keys.add(_raw_k)
-                                            for _nk in _normalize_keys_arg(_raw_k):
-                                                blocked_gui_keys.add(str(_nk).lower())
+                                _new_blk_s, _new_blk_c = parse_blocked_gui_keys(tool_text)
+                                blocked_gui_keys.update(_new_blk_s)
+                                blocked_gui_combos.update(_new_blk_c)
                             if is_action_g and not tool_text.startswith("gui_desktop lỗi"):
                                 gui_inspect_streak = 0
                             if data_url:
@@ -4721,6 +4759,28 @@ class VNPTBuilderAgent(BaseAgent):
                         pinned_indices.add(msg_idx)
                     elif noise_this:
                         noise_indices.add(msg_idx)
+
+                _tc_fn_map = {
+                    str(t.get("tool_call_id") or ""): str(t.get("function_name") or "")
+                    for t in traj_tcs
+                }
+                for _mi in range(_turn_msg_start, len(messages)):
+                    _mm = messages[_mi]
+                    if _mm.get("role") != "tool" or not isinstance(_mm.get("content"), str):
+                        continue
+                    _m_txt = _mm["content"]
+                    _m_fn = _tc_fn_map.get(str(_mm.get("tool_call_id") or ""), "")
+                    _is_err_msg = (
+                        (_mi in noise_indices)
+                        or _m_txt.startswith(("Lỗi ", "Lỗi:", "CHẶN ", "gui_desktop lỗi", "x11_gui lỗi", "OUTPUT BỊ CẮT"))
+                        or bool(re.match(r"^exit_code=[1-9]\d*\b", _m_txt))
+                        or (
+                            _m_fn in ("exec_python", "run_bash", "run_parallel", "gui_desktop", "x11_gui")
+                            and bool(extract_error_signatures(_m_txt, max_items=1))
+                        )
+                    )
+                    if _is_err_msg:
+                        record_recent_error_sigs(recent_error_sigs, _m_fn, _m_txt, max_entries=4)
 
                 traj.add_step(
                     source="agent",

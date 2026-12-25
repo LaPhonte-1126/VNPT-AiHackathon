@@ -483,3 +483,79 @@ def _save_gui_trace(
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception:
         pass
+
+
+_MODIFIER_KEYS: frozenset[str] = frozenset({
+    "ctrl", "control", "control_l", "control_r",
+    "shift", "shift_l", "shift_r",
+    "alt", "alt_l", "alt_r",
+    "super", "super_l", "super_r", "meta", "win", "cmd",
+})
+
+
+def parse_blocked_gui_keys(tool_text: str) -> tuple[set[str], set[frozenset[str]]]:
+    """Parse sidecar 400 blocked-key errors into (blocked_singles, blocked_combos).
+
+    Keeps combo rejections like `['ctrl', 'plus']` or `['ctrl+plus']` strictly in
+    `blocked_combos` so modifiers (`ctrl`, `shift`, `alt`, `super`) are never put
+    into `blocked_singles` and legitimate combos like `ctrl+s` / `ctrl+f` remain allowed.
+    """
+    singles: set[str] = set()
+    combos: set[frozenset[str]] = set()
+    m_blk = re.search(r"bị khóa[^:\n]*:\s*\[([^\]]+)\]", tool_text or "", re.IGNORECASE)
+    if not m_blk:
+        return singles, combos
+    raw_items = [t.strip().lower() for t in re.findall(r"['\"]([^'\"]+)['\"]", m_blk.group(1)) if t.strip()]
+    if not raw_items:
+        return singles, combos
+    if any("+" in item and len(item) > 1 for item in raw_items):
+        for item in raw_items:
+            norm = [str(nk).lower() for nk in _normalize_keys_arg(item) if str(nk).strip()]
+            if len(norm) >= 2:
+                combos.add(frozenset(norm))
+            elif len(norm) == 1 and norm[0] not in _MODIFIER_KEYS:
+                singles.add(norm[0])
+                if item not in _MODIFIER_KEYS:
+                    singles.add(item)
+        return singles, combos
+    norm_all = [str(nk).lower() for rk in raw_items for nk in (_normalize_keys_arg(rk) or [rk]) if str(nk).strip()]
+    if len(norm_all) >= 2 and any(t in _MODIFIER_KEYS for t in norm_all):
+        combos.add(frozenset(norm_all))
+    else:
+        for rk in raw_items:
+            if rk not in _MODIFIER_KEYS:
+                singles.add(rk)
+            for nk in _normalize_keys_arg(rk):
+                nl = str(nk).lower()
+                if nl and nl not in _MODIFIER_KEYS:
+                    singles.add(nl)
+    return singles, combos
+
+
+def find_blocked_gui_key_hits(
+    seq: list[dict[str, Any]],
+    blocked_singles: set[str],
+    blocked_combos: set[frozenset[str]],
+) -> list[str]:
+    """Return blocked key/combo labels matched by any `key` action in `seq`."""
+    if not blocked_singles and not blocked_combos:
+        return []
+    hits: list[str] = []
+    for it in seq:
+        if not isinstance(it, dict):
+            continue
+        if str(it.get("type") or it.get("action") or "").lower() != "key":
+            continue
+        toks = [str(k).lower() for k in _extract_key_tokens(it)]
+        if not toks:
+            continue
+        tok_set = frozenset(toks)
+        for t in toks:
+            if t in blocked_singles and t not in hits:
+                hits.append(t)
+        for combo in blocked_combos:
+            if combo and combo.issubset(tok_set):
+                label = "+".join(sorted(combo))
+                if label not in hits:
+                    hits.append(label)
+    return hits

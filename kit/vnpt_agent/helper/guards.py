@@ -371,3 +371,50 @@ def format_mutation_receipts(raw_jsonl: str, limit: int = 8) -> str:
         lines.append(f"- [b{step}] {method} {target} -> {status}{suffix}")
     return "\n".join(lines)
 
+
+def normalize_python_code_hash(code: str) -> str:
+    """Compute SHA-256 of Python code after normalizing line endings, blank lines, and trailing spaces."""
+    norm_lines = [
+        re.sub(r"[ \t]+$", "", ln)
+        for ln in str(code or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+        if ln.strip()
+    ]
+    return hashlib.sha256("\n".join(norm_lines).encode("utf-8", "ignore")).hexdigest()
+
+
+def count_2xx_writes(raw_mut_lines: list[str]) -> int:
+    """Count `/tmp/work/writes.jsonl` entries whose HTTP status is strictly 2xx."""
+    cnt = 0
+    for ln in raw_mut_lines:
+        s = str(ln or "").strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        st = rec.get("status")
+        if isinstance(st, int) and 200 <= st < 300:
+            cnt += 1
+    return cnt
+
+
+def check_exec_python_idempotency(
+    code: str,
+    succeeded_write_hashes: set[str],
+    warned_hashes: set[str],
+) -> tuple[str, str | None]:
+    """Soft-block once when `exec_python` re-runs the exact code hash that already produced HTTP 2xx writes."""
+    code_hash = normalize_python_code_hash(code)
+    if code_hash in succeeded_write_hashes and code_hash not in warned_hashes:
+        warned_hashes.add(code_hash)
+        return (
+            code_hash,
+            "CẢNH BÁO IDEMPOTENCY (chặn mềm 1 lần): script `exec_python` này trùng hệt mã lần chạy trước "
+            "đã ghi HTTP 2xx vào `/tmp/work/writes.jsonl`. Hãy kiểm tra `/tmp/work/writes.jsonl` hoặc read-back "
+            "trước khi gửi lại để tránh ghi trùng; nếu chắc chắn cần chạy lại, gọi lại lần nữa hoặc sửa script.",
+        )
+    return code_hash, None
+
