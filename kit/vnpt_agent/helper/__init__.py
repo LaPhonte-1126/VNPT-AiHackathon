@@ -91,6 +91,44 @@ from .probe import (
     extract_probe_dossier,
     extract_probe_images,
 )
+from .context_manager import (
+    TARGET_PROMPT_TOKENS,
+    ContextBudget,
+    compact_with_budget,
+    format_typed_receipt,
+)
+from .controller import (
+    ProgressTracker,
+    StepLatencyTracker,
+    is_uncertain_ocr,
+    select_turn_model,
+)
+from .gui_driver import (
+    _GUI_KEY_ALIASES,
+    _NAV_KEYS,
+    _X11_KEY_ALIASES,
+    _coord_int,
+    _count_gui_row_band_hits,
+    _extract_key_tokens,
+    _extract_last_click_xy,
+    _gui_action_kind,
+    _gui_seq_ends_with_clear_or_find,
+    _gui_seq_has_reload,
+    _gui_seq_has_save,
+    _gui_seq_is_submit_like,
+    _gui_type_needs_clear_hint,
+    _is_gui_mutating_seq,
+    _is_gui_nav_action,
+    _is_only_scroll_gui_call,
+    _normalize_keys_arg,
+    _normalize_x11_key,
+    _parse_actions_arg,
+    _resolve_gui_trace_dir,
+    _safe_float,
+    _save_gui_trace,
+    _should_soft_block_reload,
+    _strip_redundant_screenshots,
+)
 from .runtime import (
     ActionLog,
     ActionRecord,
@@ -107,5 +145,9 @@ from .verifier import (
     detect_surface_type,
     parse_verifier_verdict,
     should_run_red_team,
+)
+from .verifier_exec import (
+    build_full_output_audit_py,
+    format_audit_for_verifier,
 )
 from .workspace import WorkspaceIndex

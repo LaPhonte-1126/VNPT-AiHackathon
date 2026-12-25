@@ -65,12 +65,14 @@ def should_run_red_team(
     max_steps: int,
     finalize_mode: bool,
     has_output_or_mutation: bool,
+    t_step: float | None = None,
 ) -> bool:
     """Return True iff the one-shot red-team verifier is safe and useful to run."""
+    min_rem = max(45.0, 2.5 * float(t_step)) if t_step is not None else 95.0
     return bool(
         not finalize_mode
         and finish_audit_bounces < 1
-        and remaining_sec >= 95.0
+        and remaining_sec >= min_rem
         and task_tokens < 400_000
         and step_idx <= max_steps - 4
         and has_output_or_mutation

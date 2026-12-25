@@ -70,13 +70,45 @@ from .helper import (
     TRANSCRIPT_PATH,
     VNPT_KIT_PY,
     ActionLog,
+    ContextBudget,
     OutputReport,
+    ProgressTracker,
     StallDetector,
-    WorkspaceIndex,
+    StepLatencyTracker,
+    _GUI_KEY_ALIASES,
+    _NAV_KEYS,
+    _X11_KEY_ALIASES,
+    _coord_int,
+    _count_gui_row_band_hits,
+    _extract_key_tokens,
+    _extract_last_click_xy,
+    _gui_action_kind,
+    _gui_seq_ends_with_clear_or_find,
+    _gui_seq_has_reload,
+    _gui_seq_has_save,
+    _gui_seq_is_submit_like,
+    _gui_type_needs_clear_hint,
+    _is_gui_mutating_seq,
+    _is_gui_nav_action,
+    _is_only_scroll_gui_call,
+    _normalize_keys_arg,
+    _normalize_x11_key,
+    _parse_actions_arg,
+    _resolve_gui_trace_dir,
+    _safe_float,
+    _save_gui_trace,
+    _should_soft_block_reload,
+    _strip_redundant_screenshots,
     budget_zone,
+    build_full_output_audit_py,
+    compact_with_budget,
     finalize_threshold_sec,
+    format_audit_for_verifier,
     format_budget_line as _rt_format_budget_line,
+    is_uncertain_ocr,
     parse_output_report,
+    select_turn_model,
+    WorkspaceIndex,
     _attach_index_block,
     _build_windowed_messages,
     _cap_timeout,
@@ -142,265 +174,6 @@ from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
 
 
-def _coord_int(value: Any, default: int = 0) -> int:
-    if value is None:
-        return default
-    try:
-        return int(round(float(value)))
-    except (TypeError, ValueError):
-        return default
-
-
-def _safe_float(value: Any, default: float) -> float:
-    if value is None:
-        return default
-    try:
-        return float(value)
-    except (TypeError, ValueError):
-        return default
-
-
-_NAV_KEYS = {
-    "pagedown", "page_down", "pgdn", "next",
-    "pageup", "page_up", "pgup", "prior",
-    "home", "end", "down", "up",
-}
-
-
-def _is_gui_nav_action(item: dict[str, Any]) -> bool:
-    act = str(item.get("type") or item.get("action") or "").strip().lower()
-    if act in ("scroll", "screenshot"):
-        return True
-    if act != "key":
-        return False
-    raw_keys = item.get("keys")
-    if isinstance(raw_keys, list) and raw_keys:
-        tokens = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
-    else:
-        k_str = str(item.get("key") or raw_keys or "").strip().lower()
-        tokens = [p.strip() for p in k_str.split("+") if p.strip()] if k_str else []
-    return bool(tokens) and any(t in _NAV_KEYS for t in tokens)
-
-
-_GUI_KEY_ALIASES: dict[str, str] = {
-    "next": "pagedown", "page_down": "pagedown", "pgdn": "pagedown",
-    "prior": "pageup", "page_up": "pageup", "pgup": "pageup",
-    "escape": "esc", "return": "enter", "kp_enter": "enter",
-    "backspace": "backspace", "delete": "delete", "del": "delete",
-    "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl",
-    "alt_l": "alt", "alt_r": "alt", "shift_l": "shift", "shift_r": "shift",
-    "super_l": "super", "super_r": "super", "meta": "super",
-    "minus": "-", "plus": "=", "equal": "=", "equals": "=",
-}
-
-
-def _parse_actions_arg(raw_actions: Any) -> list[dict[str, Any]] | None:
-    """Parse `actions` from list, dict, or JSON string ('[...]' / '{...}') into a list of dicts."""
-    parsed = raw_actions
-    if isinstance(raw_actions, str):
-        s = raw_actions.strip()
-        if not s.startswith(("[", "{")):
-            return None
-        try:
-            parsed = json.loads(s)
-        except ValueError:
-            return None
-    if isinstance(parsed, dict):
-        return [parsed]
-    if isinstance(parsed, list):
-        items = [a for a in parsed if isinstance(a, dict)]
-        return items if items else None
-    return None
-
-
-def _normalize_keys_arg(raw_keys: Any, *, key_alias: dict[str, str] | None = None) -> list[str]:
-    """Split string/list key specs like 'alt+Left' or ['ctrl+shift+r'] and normalize aliases."""
-    if isinstance(raw_keys, list):
-        raw_parts: list[str] = []
-        for k in raw_keys:
-            ks = str(k).strip()
-            if not ks:
-                continue
-            if "+" in ks and len(ks) > 1:
-                raw_parts.extend(p.strip() for p in ks.split("+") if p.strip())
-            else:
-                raw_parts.append(ks)
-    else:
-        ks = str(raw_keys or "").strip()
-        if not ks:
-            return []
-        raw_parts = [p.strip() for p in ks.split("+") if p.strip()] if ("+" in ks and len(ks) > 1) else [ks]
-    aliases = _GUI_KEY_ALIASES if key_alias is None else key_alias
-    return [aliases.get(p.lower(), p) for p in raw_parts]
-
-
-def _extract_key_tokens(item: dict[str, Any]) -> list[str]:
-    raw_keys = item.get("keys")
-    src = raw_keys if (raw_keys is not None and raw_keys != [] and raw_keys != "") else item.get("key")
-    if isinstance(src, str) and " " in src.strip() and "+" not in src:
-        return [p.strip().lower() for p in re.split(r"\s+", src.strip()) if p.strip()]
-    return [t.lower() for t in _normalize_keys_arg(src)]
-
-
-def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "screenshot").strip().lower()
-        if act in ("screenshot", "wait", "scroll", "move"):
-            continue
-        if act == "key":
-            toks = set(_extract_key_tokens(item))
-            if not toks:
-                continue
-            if toks <= {"ctrl", "control", "f", "tab", "shift", "esc", "escape", "up", "down", "left", "right", "page_up", "page_down", "pageup", "pagedown", "home", "end", "f5", "r"}:
-                continue
-        if act in ("click", "double_click", "triple_click", "type", "key", "drag"):
-            return True
-    return False
-
-
-def _gui_seq_has_reload(seq: list[dict[str, Any]]) -> bool:
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act != "key":
-            continue
-        toks = set(_extract_key_tokens(item))
-        if "f5" in toks or (("ctrl" in toks or "control" in toks) and "r" in toks):
-            return True
-    return False
-
-
-def _gui_seq_has_save(seq: list[dict[str, Any]]) -> bool:
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act != "key":
-            continue
-        toks = set(_extract_key_tokens(item))
-        if ("ctrl" in toks or "control" in toks) and "s" in toks:
-            return True
-    return False
-
-
-def _gui_type_needs_clear_hint(seq: list[dict[str, Any]], prev_had_clear_or_find: bool = False) -> bool:
-    """True when a GUI sequence types into a field without triple_click/ctrl+a/backspace/delete or ctrl+f find."""
-    has_clear = prev_had_clear_or_find
-    in_find = False
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act == "triple_click":
-            has_clear = True
-            in_find = False
-        elif act == "key":
-            toks = set(_extract_key_tokens(item))
-            if ("ctrl" in toks or "control" in toks) and "f" in toks:
-                in_find = True
-            elif (("ctrl" in toks or "control" in toks) and "a" in toks) or "backspace" in toks or "delete" in toks:
-                has_clear = True
-            elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
-                in_find = False
-        elif act == "type":
-            if in_find:
-                continue
-            if not has_clear:
-                return True
-            has_clear = False
-    return False
-
-
-def _gui_seq_ends_with_clear_or_find(seq: list[dict[str, Any]]) -> bool:
-    had_clear = False
-    in_find = False
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act == "triple_click":
-            had_clear = True
-            in_find = False
-        elif act == "key":
-            toks = set(_extract_key_tokens(item))
-            if ("ctrl" in toks or "control" in toks) and "f" in toks:
-                in_find = True
-            elif (("ctrl" in toks or "control" in toks) and "a" in toks) or "backspace" in toks or "delete" in toks:
-                had_clear = True
-            elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
-                in_find = False
-        elif act == "type":
-            had_clear = False
-    return had_clear or in_find
-
-
-def _gui_seq_is_submit_like(seq: list[dict[str, Any]], *, prev_had_type: bool = False) -> bool:
-    """True when a GUI sequence looks like a real Save/Approve/Reject submission."""
-    has_type = prev_had_type
-    has_click = False
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act == "type":
-            has_type = True
-        elif act in ("click", "double_click"):
-            has_click = True
-        elif act == "key":
-            toks = set(_extract_key_tokens(item))
-            if ("enter" in toks or "return" in toks) and has_type:
-                return True
-            if ("ctrl" in toks or "control" in toks) and "s" in toks:
-                return True
-    return bool(has_type and has_click)
-
-
-def _strip_redundant_screenshots(seq: list[dict[str, Any]], take_shot: bool) -> list[dict[str, Any]]:
-    """Drop redundant screenshot actions when take_screenshot=True, keeping one if seq is all screenshots."""
-    if not take_shot or len(seq) <= 1:
-        return list(seq)
-    non_shots = [a for a in seq if str(a.get("type") or a.get("action") or "").strip().lower() != "screenshot"]
-    if non_shots:
-        return non_shots
-    return [seq[-1]]
-
-
-def _is_only_scroll_gui_call(args: dict[str, Any]) -> bool:
-    """True when a GUI call executes only scroll (+ optional wait/screenshot) and not scroll_stitch."""
-    seq = _parse_actions_arg(args.get("actions")) or [args]
-    seq = _strip_redundant_screenshots(seq, bool(args.get("take_screenshot", True)))
-    acts = [str(a.get("action") or a.get("type") or "screenshot").strip().lower() for a in seq]
-    if "scroll_stitch" in acts:
-        return False
-    core = [a for a in acts if a not in ("wait", "screenshot")]
-    return bool(core) and all(a == "scroll" for a in core)
-
-
-def _should_soft_block_reload(
-    seq: list[dict[str, Any]],
-    *,
-    step_idx: int,
-    last_type_step: int,
-    reload_warned_for_type: int,
-    last_type_submitted: bool = False,
-    gui_mutated_since_verify: bool = False,
-    in_error_or_loop: bool = False,
-) -> bool:
-    """Soft-block ctrl+r/f5 once only when actively editing an unsubmitted form (not after save/submit or on error pages)."""
-    if not _gui_seq_has_reload(seq):
-        return False
-    if step_idx - last_type_step > 3 or reload_warned_for_type == last_type_step:
-        return False
-    if last_type_submitted or gui_mutated_since_verify or in_error_or_loop:
-        return False
-    return True
-
-
-def _extract_last_mutation_step(ws_index: Any, gui_last_mutation_step: int = 0) -> int:
-    """Return latest successful mutation step across workspace DB/API mutations and GUI submits."""
-    best = int(gui_last_mutation_step or 0)
-    muts = getattr(ws_index, "mutations", None) or []
-    for entry in reversed(muts):
-        m = re.match(r"bước\s+(\d+):", str(entry).strip())
-        if m:
-            step_val = int(m.group(1))
-            if step_val > best:
-                best = step_val
-            break
-    return best
-
-
 def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
     if fn_name in ("write_file", "edit_file"):
         p = str(args.get("path", "") or "").replace("\\", "/").lower()
@@ -426,117 +199,10 @@ def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
     return False
 
 
-def _should_soft_block_answer_json(
-    *,
-    is_gui_task: bool,
-    gui_mutated_since_verify: bool,
-    gui_verify_blocked_once: bool,
-    elapsed: float,
-    gui_submit_like_count: int,
-    fn_name: str,
-    args: dict[str, Any],
-) -> str | None:
-    """Return a one-shot soft-block warning when writing answer.json before verifying real GUI DB state."""
-    if not is_gui_task or gui_verify_blocked_once or not _is_answer_json_write_call(fn_name, args):
-        return None
-    if gui_mutated_since_verify:
-        return (
-            f"CHẶN MỀM ĐỐI CHIẾU TRƯỚC KHI GHI `answer.json` ({fn_name}): Bạn vừa thao tác sửa dữ liệu trên GUI nhưng chưa tải lại/đối chiếu màn hình danh sách thật. "
-            "Hãy quay lại hoặc tải lại trang danh sách trên ứng dụng, chụp màn hình kiểm tra TỪNG mã bản ghi (phòng ban, trạng thái Đã duyệt/Từ chối, reason_code, số tiền) "
-            "— CHỈ ghi các mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên app, KHÔNG suy diễn mục chưa xử lý từ kế hoạch/memory vào `answer.json`."
-        )
-    if elapsed >= GUI_RED_BUDGET_SEC and gui_submit_like_count == 0:
-        return (
-            f"CHẶN MỀM VÙNG ĐỎ TRƯỚC KHI GHI `answer.json` ({fn_name}): Đã vào vùng ĐỎ ({int(elapsed)}s) nhưng chưa ghi nhận thao tác Lưu/Duyệt/Từ chối thật trên app. "
-            "CHỈ ghi các mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên app, TUYỆT ĐỐI KHÔNG suy diễn mục chưa xử lý từ kế hoạch/memory vào `answer.json`."
-        )
-    return None
-
-
-def _resolve_answer_json_verify_gate(
-    *,
-    is_gui_task: bool,
-    gui_mutated_since_verify: bool,
-    gui_verify_epoch: int,
-    gui_verify_blocked_epoch: int,
-    elapsed: float,
-    gui_submit_like_count: int,
-    fn_name: str,
-    args: dict[str, Any],
-) -> tuple[str | None, int, str]:
-    """Unified per-mutation-epoch verify gate shared across all 4 write tools.
-
-    Returns: (block_msg_or_None, new_blocked_epoch, passthrough_note)
-    """
-    if not is_gui_task or not _is_answer_json_write_call(fn_name, args):
-        return None, gui_verify_blocked_epoch, ""
-    already_blocked = gui_verify_blocked_epoch == gui_verify_epoch
-    blk = _should_soft_block_answer_json(
-        is_gui_task=is_gui_task,
-        gui_mutated_since_verify=gui_mutated_since_verify,
-        gui_verify_blocked_once=already_blocked,
-        elapsed=elapsed,
-        gui_submit_like_count=gui_submit_like_count,
-        fn_name=fn_name,
-        args=args,
-    )
-    if blk:
-        return blk, gui_verify_epoch, ""
-    if already_blocked and (
-        gui_mutated_since_verify
-        or (elapsed >= GUI_RED_BUDGET_SEC and gui_submit_like_count == 0)
-    ):
-        return (
-            None,
-            gui_verify_blocked_epoch,
-            "\n(Lưu ý: đã cho qua ghi `answer.json` sau lần chặn mềm trước trong cùng lượt chưa đối chiếu — hãy tải lại/kiểm tra màn hình thật trước khi `finish`.)",
-        )
-    return None, gui_verify_blocked_epoch, ""
-
-
 def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
     """Delegate to structured `parse_output_report` (reads `REPORT_JSON=`, with legacy fallback)."""
     rep = parse_output_report(out_check)
     return rep.hard, rep.soft
-
-
-def _warn_suspicious_money_scale(payload_text: str, context_text: str) -> str:
-    """Warn if an answer.json money total looks truncated by 1000x (e.g. 26910 vs millions context)."""
-    if not payload_text or not context_text:
-        return ""
-    ctx = context_text.lower()
-    has_million_ctx = bool(
-        re.search(r"triệu|\b\d{1,3}(?:[.,]\d{3}){2,}\b|\b\d{7,}\b", ctx)
-    )
-    if not has_million_ctx:
-        return ""
-    try:
-        obj = json.loads(payload_text)
-    except Exception:
-        return ""
-    suspects: list[str] = []
-
-    def _walk(node: Any, prefix: str = "") -> None:
-        if isinstance(node, dict):
-            for k, v in node.items():
-                kl = str(k).lower()
-                if isinstance(v, (int, float)) and not isinstance(v, bool):
-                    if any(tk in kl for tk in ("tong_tien", "tong_da_duyet", "tong_duyet", "total_amount", "so_tien_duyet")):
-                        if 0 < v < 100_000:
-                            suspects.append(f"{prefix}{k}={v}")
-                else:
-                    _walk(v, f"{prefix}{k}.")
-        elif isinstance(node, list):
-            for idx, item in enumerate(node[:20]):
-                _walk(item, f"{prefix}[{idx}].")
-
-    _walk(obj)
-    if not suspects:
-        return ""
-    return (
-        f"\nCẢNH BÁO ĐƠN VỊ TIỀN: Phát hiện {', '.join(suspects[:3])} có giá trị < 100,000 trong khi ngữ cảnh có số tiền triệu — "
-        "kiểm tra lại xem có bị thiếu `000` (đơn vị đồng) không!"
-    )
 
 
 def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
@@ -564,164 +230,6 @@ def _format_budget_line(
 def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
     """Backward-compatible GUI alias for `_format_budget_line`."""
     return _format_budget_line(step_idx, elapsed, is_gui=True, target_steps=target_steps, soft_budget=soft_budget)
-
-
-def _gui_action_kind(seq: list[dict[str, Any]]) -> str:
-    if not seq:
-        return "click"
-    kinds = [str(a.get("type") or a.get("action") or "screenshot").strip().lower() for a in seq]
-    if kinds == ["scroll_stitch"]:
-        return "scroll_stitch"
-    if kinds and all(k == "scroll" for k in kinds):
-        return "scroll"
-    if kinds and all(k == "screenshot" for k in kinds):
-        return "screenshot"
-    last = kinds[-1]
-    if last in ("scroll", "key", "double_click", "triple_click", "drag", "type"):
-        return last
-    return "click"
-
-
-def _resolve_gui_trace_dir(logs_dir: pathlib.Path | None) -> pathlib.Path | None:
-    save_flag = os.environ.get("VNPT_SAVE_GUI_TRACE", "").strip()
-    env_dir = os.environ.get("VNPT_GUI_TRACE_DIR", "").strip()
-    if save_flag != "1" and not env_dir:
-        return None
-    if logs_dir is not None:
-        task_label = logs_dir.parent.name if logs_dir.name == "agent" and logs_dir.parent.name else logs_dir.name
-    else:
-        task_label = "unknown_task"
-    safe_task_id = re.sub(r"[^A-Za-z0-9._-]+", "_", task_label).strip("_") or "task"
-    if env_dir:
-        return pathlib.Path(env_dir) / safe_task_id
-    if logs_dir is not None:
-        return logs_dir / "gui_trace"
-    return pathlib.Path("kit/jobs/_gui_trace") / safe_task_id
-
-
-def _save_gui_trace(
-    trace_dir: pathlib.Path | None,
-    *,
-    step: int,
-    surface: str,
-    actions: Any,
-    change_kind: str,
-    reason: str,
-    overlay_ms: float | None,
-    struct_info: dict[str, str] | None,
-    metrics: dict[str, Any] | None,
-    raw_sha: str,
-    note: str,
-    raw_png_bytes: bytes | None = None,
-    grid_png_bytes: bytes | None = None,
-    stitch_png_bytes: bytes | None = None,
-) -> None:
-    if trace_dir is None:
-        return
-    try:
-        trace_dir.mkdir(parents=True, exist_ok=True)
-        if raw_png_bytes:
-            (trace_dir / f"s{step:02d}_raw.png").write_bytes(raw_png_bytes)
-        if grid_png_bytes:
-            (trace_dir / f"s{step:02d}_grid.png").write_bytes(grid_png_bytes)
-        if stitch_png_bytes:
-            (trace_dir / f"s{step:02d}_stitch.png").write_bytes(stitch_png_bytes)
-        rec = {
-            "step": step,
-            "surface": surface,
-            "actions": actions,
-            "change_kind": change_kind,
-            "reason": reason,
-            "overlay_ms": round(overlay_ms, 2) if overlay_ms is not None else None,
-            "struct_info": struct_info or None,
-            "metrics": metrics or None,
-            "raw_sha": raw_sha,
-            "note": note,
-        }
-        with (trace_dir / "trace.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except Exception:
-        pass
-
-
-def _extract_last_click_xy(args: dict[str, Any]) -> tuple[int, int] | None:
-    raw_actions = args.get("actions")
-    seq = [a for a in raw_actions if isinstance(a, dict)] if isinstance(raw_actions, list) and raw_actions else [args]
-    last_xy: tuple[int, int] | None = None
-    for item in seq:
-        act = str(item.get("action") or item.get("type") or "")
-        if act in ("click", "double_click", "drag") and item.get("x") is not None and item.get("y") is not None:
-            last_xy = (_coord_int(item.get("x"), 0), _coord_int(item.get("y"), 0))
-    return last_xy
-
-
-def _count_gui_row_band_hits(
-    cur_xy: tuple[int, int] | None,
-    recent_gui_states: list[tuple[str, str, tuple[int, int] | None]],
-    *,
-    window: int = 6,
-    y_tol: int = 10,
-    x_tol: int = 260,
-) -> int:
-    """Detect horizontal click sliding along the same table row (evading ±15px 2D guard)."""
-    if cur_xy is None:
-        return 0
-    hits = 0
-    xs: set[int] = {cur_xy[0]}
-    for _, _, st_xy in recent_gui_states[-window:]:
-        if (
-            st_xy is not None
-            and abs(cur_xy[1] - st_xy[1]) <= y_tol
-            and abs(cur_xy[0] - st_xy[0]) <= x_tol
-        ):
-            hits += 1
-            xs.add(st_xy[0])
-    return hits if len(xs) >= 2 else 0
-
-
-_X11_KEY_ALIASES: dict[str, str] = {
-    "enter": "Return",
-    "return": "Return",
-    "kp_enter": "Return",
-    "esc": "Escape",
-    "escape": "Escape",
-    "tab": "Tab",
-    "space": "space",
-    "backspace": "BackSpace",
-    "delete": "Delete",
-    "del": "Delete",
-    "pagedown": "Page_Down",
-    "page_down": "Page_Down",
-    "pgdn": "Page_Down",
-    "pageup": "Page_Up",
-    "page_up": "Page_Up",
-    "pgup": "Page_Up",
-    "home": "Home",
-    "end": "End",
-    "up": "Up",
-    "down": "Down",
-    "left": "Left",
-    "right": "Right",
-    "ctrl": "ctrl",
-    "control": "ctrl",
-    "control_l": "ctrl",
-    "control_r": "ctrl",
-    "alt": "alt",
-    "alt_l": "alt",
-    "alt_r": "alt",
-    "shift": "shift",
-    "shift_l": "shift",
-    "shift_r": "shift",
-    "super": "super",
-    "meta": "super",
-}
-
-
-def _normalize_x11_key(item: dict[str, Any]) -> str:
-    raw_keys = item.get("keys")
-    src = raw_keys if (raw_keys is not None and raw_keys != [] and raw_keys != "") else (item.get("key") or "Return")
-    mapped = _normalize_keys_arg(src, key_alias=_X11_KEY_ALIASES)
-    return "+".join(mapped) if mapped else "Return"
 
 
 class VNPTBuilderAgent(BaseAgent):
@@ -2370,7 +1878,7 @@ class VNPTBuilderAgent(BaseAgent):
         prompt_extra = str(args.get("prompt") or "").strip()
         p_start = max(1, _safe_int(args.get("page_start"), 1))
         p_end = max(p_start, _safe_int(args.get("page_end"), p_start + 7))
-        high_precision = bool(args.get("high_precision", True))
+        high_precision = bool(args.get("high_precision", False))
         force_reocr = bool(args.get("force_reocr", False))
         prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
         max_items = 6 if high_precision else 12
@@ -2565,6 +2073,35 @@ class VNPTBuilderAgent(BaseAgent):
                             usage = getattr(resp, "usage", None)
                             pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                             ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                            used_is_pro = "pro" in cand_m.lower()
+                            used_tier = "v-pro" if used_is_pro else "v-swift"
+                            # Cascade OCR: if fast v-swift pass is uncertain, auto-escalate just this image to v-pro.
+                            if (
+                                not used_is_pro
+                                and models.get("pro")
+                                and models["pro"] != cand_m
+                                and is_uncertain_ocr(content)
+                                and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
+                            ):
+                                try:
+                                    esc_kwargs = dict(kwargs)
+                                    esc_kwargs["model"] = models["pro"]
+                                    esc_kwargs.pop("extra_body", None)
+                                    esc_rem = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                                    esc_resp = await asyncio.wait_for(
+                                        client.chat.completions.create(**esc_kwargs),
+                                        timeout=min(40.0, esc_rem),
+                                    )
+                                    esc_txt = (esc_resp.choices[0].message.content or "").strip()
+                                    esc_usage = getattr(esc_resp, "usage", None)
+                                    pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
+                                    ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
+                                    if esc_txt and esc_txt != "(Trống)":
+                                        content = esc_txt
+                                        used_is_pro = True
+                                        used_tier = "v-pro (auto)"
+                                except Exception:
+                                    pass
                             ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
                             saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
                             try:
@@ -2574,8 +2111,8 @@ class VNPTBuilderAgent(BaseAgent):
                             vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
                             if ocr_file_index is not None:
                                 prev_e = ocr_file_index.get(f_key)
-                                if prev_e is None or ckey[3] or not prev_e[0]:
-                                    ocr_file_index[f_key] = (ckey[3], content, saved_p or "(chưa lưu)")
+                                if prev_e is None or used_is_pro or not prev_e[0]:
+                                    ocr_file_index[f_key] = (used_is_pro, content, saved_p or "(chưa lưu)")
                             if force_reocr and reocr_counts is not None:
                                 reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
                             if force_reocr and read_file_cache is not None and saved_p:
@@ -2584,7 +2121,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if ws_index is not None and saved_p:
                                 ws_index.record_ocr_file(ckey[0], saved_p)
                             save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
-                            return f"=== {label} ({'v-pro' if 'pro' in cand_m.lower() else 'v-swift'}){save_note} ===\n{content}", pt, ct, True
+                            return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True
                         except Exception as exc:
                             last_err = f"{type(exc).__name__}: {exc}"
                             is_rl = isinstance(exc, RateLimitError) or "429" in last_err
@@ -2612,51 +2149,17 @@ class VNPTBuilderAgent(BaseAgent):
         return merged, any_ok, total_pt, total_ct
 
     async def _collect_red_team_evidence(self, env: BaseEnvironment, out_check: str) -> tuple[str, str]:
-        """Collect bounded /app/output previews and recent writes.jsonl receipts (0 LLM tokens)."""
-        py = (
-            "import json, os, sys\n"
-            "out_parts = []\n"
-            "root = '/app/output'\n"
-            "if os.path.isdir(root):\n"
-            "  for dp, _, fns in os.walk(root):\n"
-            "    for fn in sorted(fns):\n"
-            "      p = os.path.join(dp, fn)\n"
-            "      if p.endswith('.xlsx') or p.endswith('.xls'):\n"
-            "        try:\n"
-            "          if '/tmp' not in sys.path: sys.path.append('/tmp')\n"
-            "          import vnpt_kit\n"
-            "          smap = vnpt_kit.read_xlsx_sheets(p)\n"
-            "          for sn, sv in list(smap.items())[:3]:\n"
-            "            tbl = vnpt_kit.read_table(p, sheet=sn)\n"
-            "            out_parts.append(f'=== {p} [{sn}] ({len(tbl)} rows) ===\\n' + json.dumps(tbl[:25], ensure_ascii=False))\n"
-            "        except Exception as e:\n"
-            "          out_parts.append(f'=== {p} (err={e}) ===')\n"
-            "      elif os.path.getsize(p) <= 200000:\n"
-            "        try:\n"
-            "          txt = open(p, 'r', encoding='utf-8-sig', errors='replace').read()\n"
-            "          if len(txt) > 5500: txt = txt[:3800] + '\\n...\\n' + txt[-1500:]\n"
-            "          out_parts.append(f'=== {p} ===\\n' + txt)\n"
-            "        except Exception as e:\n"
-            "          out_parts.append(f'=== {p} (err={e}) ===')\n"
-            "mut_lines = []\n"
-            "mp = '/tmp/work/writes.jsonl'\n"
-            "if os.path.isfile(mp):\n"
-            "  try:\n"
-            "    mut_lines = open(mp, 'r', encoding='utf-8', errors='replace').read().splitlines()[-20:]\n"
-            "  except Exception: pass\n"
-            "print(json.dumps({'preview': '\\n\\n'.join(out_parts)[:6200], 'mutations': '\\n'.join(mut_lines)[:2500]}, ensure_ascii=False))\n"
-        )
-        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=10)
-        preview, muts = "", ""
+        """Run full-file deterministic audit (100% of `/app/output/` + `writes.jsonl`, 0 LLM tokens)."""
+        py = build_full_output_audit_py()
+        rc, out, _ = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=12)
         if rc == 0 and out.strip():
             try:
-                obj = json.loads(out.strip().splitlines()[-1])
-                preview = str(obj.get("preview") or "")
-                muts = str(obj.get("mutations") or "")
+                audit_obj = json.loads(out.strip().splitlines()[-1])
+                if isinstance(audit_obj, dict):
+                    return format_audit_for_verifier(audit_obj, out_check)
             except (ValueError, TypeError):
-                preview = out[:4000]
-        evidence = f"OUT_CHECK: {out_check}\n" + (f"MUTATIONS_LOG:\n{muts}" if muts else "MUTATIONS_LOG: (không có)")
-        return preview, evidence
+                pass
+        return out[:4000] if out else "", f"OUT_CHECK: {out_check}\nAUDIT_FALLBACK: rc={rc}"
 
     async def _run_red_team_verifier(
         self,
@@ -2734,6 +2237,7 @@ class VNPTBuilderAgent(BaseAgent):
         last_mutation_step: int = 0,
         last_answer_write_step: int = 0,
         stale_answer_warned_for_mut: int = 0,
+        t_step: float | None = None,
     ) -> tuple[bool, str, bool, int]:
         """Always validate hashes, outputs, and running bg_jobs on EVERY finish attempt; run 1 red-team or v-pro bounce.
 
@@ -2788,6 +2292,7 @@ class VNPTBuilderAgent(BaseAgent):
             max_steps=MAX_STEPS,
             finalize_mode=finalize_mode,
             has_output_or_mutation=has_out_or_mut,
+            t_step=t_step,
         ):
             out_preview, rt_evidence = await self._collect_red_team_evidence(env, out_check)
             bounce, rt_note, rt_pt, rt_ct = await self._run_red_team_verifier(
@@ -3002,8 +2507,9 @@ class VNPTBuilderAgent(BaseAgent):
         pdf_screen_sids: set[str] = set()
         last_pdf_remind_step = -10
         action_log = ActionLog()
-        stall_detector = StallDetector(cooldown_steps=2)
-        finalize_reserve_sec = finalize_threshold_sec(TASK_SOFT_BUDGET_SEC)
+        latency_tracker = StepLatencyTracker()
+        context_budget = ContextBudget()
+        progress_tracker = ProgressTracker(cooldown_steps=3)
         last_gui_simple_exec = False
         self._last_stale_answer_warned_for_mut = 0
         self._last_soft_out_rejects = 0
@@ -3131,12 +2637,14 @@ class VNPTBuilderAgent(BaseAgent):
 
         try:
             for step_idx in range(1, MAX_STEPS + 1):
-                elapsed = time.monotonic() - t0
+                step_t0 = time.monotonic()
+                elapsed = step_t0 - t0
                 if elapsed > TASK_SOFT_BUDGET_SEC:
                     traj.add_step(source="system", message="Đạt ngưỡng thời gian mềm (540s), dừng an toàn.")
                     break
 
                 rem_sec_now = TASK_SOFT_BUDGET_SEC - elapsed
+                finalize_reserve_sec = latency_tracker.finalize_threshold_sec(TASK_SOFT_BUDGET_SEC)
                 finalize_mode = elapsed >= finalize_reserve_sec or step_idx >= FINALIZE_STEP_AT
                 if not token_warn_sent and (total_in + total_out) >= 450_000:
                     token_warn_sent = True
@@ -3182,72 +2690,34 @@ class VNPTBuilderAgent(BaseAgent):
                         "content": f"Lưu ý: còn {MAX_STEPS - step_idx} bước. Hãy ưu tiên ghi kết quả vào `/app/output/`, kiểm tra ngắn gọn và gọi `finish`.",
                     })
 
-                if _estimate_chars(messages) > MAX_HISTORY_CHARS or len(messages) > 40:
-                    _compact_messages(
-                        messages,
-                        aggressive=False,
-                        pinned_indices=pinned_indices,
-                        immutable_indices=immutable_indices,
-                        noise_indices=noise_indices,
-                        keep_images=1,
-                        protect_last_image_msgs=last_turn_image_msgs,
-                    )
-                    if _estimate_chars(messages) > MAX_HISTORY_CHARS:
-                        _compact_messages(
-                            messages,
-                            aggressive=True,
-                            pinned_indices=pinned_indices,
-                            immutable_indices=immutable_indices,
-                            noise_indices=noise_indices,
-                            keep_images=1,
-                            protect_last_image_msgs=last_turn_image_msgs,
-                        )
-                else:
-                    # Keep prefix append-only while under budget, only pruning stale old image payloads.
-                    img_keep = max(1, last_turn_image_msgs)
-                    img_idxs = [
-                        i for i, m in enumerate(messages)
-                        if m.get("role") == "user"
-                        and isinstance(m.get("content"), list)
-                        and any(pt.get("type") == "image_url" for pt in m["content"])
-                    ]
-                    if len(img_idxs) > img_keep:
-                        for i in img_idxs[:-img_keep]:
-                            messages[i]["content"] = [
-                                {"type": "text", "text": "[ảnh cũ đã rút gọn để tiết kiệm ngữ cảnh]"}
-                                if pt.get("type") == "image_url"
-                                else pt
-                                for pt in messages[i]["content"]
-                            ]
-
-                gui_nav_fast = bool(
-                    not GUI_PREFER_PRO
-                    and last_tool_name in ("gui_desktop", "x11_gui")
-                    and (last_gui_nav_only or last_gui_simple_exec)
-                    and step_idx > 2
-                    and (plan_pinned or step_idx > 4)
-                    and gui_stuck_count == 0
-                    and unchanged_img_count == 0
-                    and micro_diff_streak < 2
-                    and not finalize_mode
-                    and not force_medium_next
-                    and not escalate_next
-                    and (
-                        not visual_detail_task
-                        or (last_gui_diff_pct is not None and last_gui_diff_pct < 8.0)
-                    )
+                compact_with_budget(
+                    messages,
+                    context_budget,
+                    immutable_indices=immutable_indices,
+                    pinned_indices=pinned_indices,
+                    noise_indices=noise_indices,
+                    keep_images=1,
+                    protect_last_image_msgs=last_turn_image_msgs,
                 )
-                active_model, use_pro_effort, force_tool = _select_route_v3(
+
+                active_model, use_pro_effort, force_tool = select_turn_model(
                     models,
                     route_mode=route_mode,
-                    step_idx=step_idx,
-                    instruction=instruction,
                     escalate_next=escalate_next or pro_cooldown > 0,
                     consecutive_errors=consecutive_errors,
                     saw_image_next=saw_image_next,
+                    visual_detail_needed=bool(
+                        visual_detail_task
+                        and (last_gui_diff_pct is None or last_gui_diff_pct >= 8.0)
+                    ),
+                    unproductive_loop=bool(
+                        gui_in_error_or_loop
+                        or gui_stuck_count > 0
+                        or micro_diff_streak >= 2
+                    ),
                     last_tool_name=last_tool_name,
                     last_tool_args=last_tool_args,
-                    gui_nav_fast=gui_nav_fast,
+                    finalize_mode=finalize_mode,
                 )
                 last_gui_nav_only = False
                 last_gui_simple_exec = False
@@ -3413,6 +2883,7 @@ class VNPTBuilderAgent(BaseAgent):
                 ct = int(getattr(usage, "completion_tokens", 0) or 0)
                 total_in += pt
                 total_out += ct
+                context_budget.update_usage(pt, _estimate_chars(messages))
                 resp_id = getattr(resp, "id", None)
 
                 assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
@@ -4905,7 +4376,7 @@ class VNPTBuilderAgent(BaseAgent):
                         )
                         self._last_rt_tokens = (0, 0)
                         self._last_rt_note = ""
-                        _last_mut_step = max(action_log.last_step("write"), _extract_last_mutation_step(ws_index, 0))
+                        _last_mut_step = action_log.last_step("write")
                         accepted, tool_text, bounced_pro, finish_audit_bounces = await self._check_finish(
                             environment,
                             initial_hashes,
@@ -4928,6 +4399,7 @@ class VNPTBuilderAgent(BaseAgent):
                             last_mutation_step=_last_mut_step,
                             last_answer_write_step=action_log.last_step("output"),
                             stale_answer_warned_for_mut=action_log.warned_stale_write_step,
+                            t_step=latency_tracker.estimate_sec(),
                         )
                         action_log.soft_output_rejects = int(
                             getattr(self, "_last_soft_out_rejects", action_log.soft_output_rejects)
@@ -5023,15 +4495,29 @@ class VNPTBuilderAgent(BaseAgent):
                     _obs_kind, _obs_target, _obs_batched = "write", "cli_batch", True
                 elif any(fn in ("finish", "pin_fact") for fn in _step_fns) and len(_step_fns) == 1:
                     _obs_kind, _obs_target = "meta", "side_tool" if (has_gui_api or has_x11) else "meta"
-                _nudge = stall_detector.observe(
+                _step_progressed = bool(
+                    action_log.last_step("write") == step_idx
+                    or action_log.last_step("output") == step_idx
+                    or (any(fn == "pin_fact" for fn in _step_fns) and consecutive_errors == 0)
+                    or (consecutive_errors == 0 and any(fn in ("extract_vision", "write_file", "edit_file") for fn in _step_fns))
+                )
+                _act_sig = ""
+                if _gui_tcs:
+                    _act_sig = _coarse_gui_action_sig(_gui_tcs[0].get("arguments") or {})
+                elif _step_fns:
+                    _act_sig = ",".join(_step_fns[:3])
+                _nudge = progress_tracker.observe(
                     step_idx,
                     _obs_kind,
                     target=_obs_target,
                     state_hash=_obs_hash,
-                    batched=_obs_batched,
+                    ok=(consecutive_errors == 0),
+                    progressed=_step_progressed,
+                    action_sig=_act_sig,
                 )
                 if _nudge:
                     last_pacing_nudge = _nudge
+                latency_tracker.record(time.monotonic() - step_t0)
 
                 if pending_images:
                     img_parts: list[dict[str, Any]] = []
