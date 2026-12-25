@@ -9,14 +9,14 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Gộp `actions=[...]` (bỏ `screenshot` cuối): mở bản ghi bằng URL (`ctrl+l→url→enter`) "
-        "hoặc `Ctrl+F` thay cuộn dò từng hàng; click→ctrl+a→type→Lưu. Ghép `pin_fact`/`answer.json` song song; "
-        "bảng/PDF dài dùng `scroll_stitch` (cấm Save File). Đúng mã+phòng ban, lý do in hoa (KHONG), đủ 000 đồng, đọc lại app trước answer.json."
+        "[SKILL gui_api] Gộp `actions=[...]` (bỏ `screenshot` cuối); nhảy nhanh bằng URL (`ctrl+l→url`) "
+        "hoặc `Ctrl+F` thay cuộn dò từng hàng. Ghép `pin_fact`/ghi file song song; "
+        "trang/PDF dài dùng `scroll_stitch`. Theo đúng mã, định dạng và đơn vị trong đề bài; đọc lại app trước khi ghi output."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Gộp `actions=[{'action':...}]` (bỏ `screenshot` cuối): ưu tiên URL (`ctrl+l→url`) "
-        "hoặc `Ctrl+F` thay cuộn dò từng hàng; click→ctrl+a→type→Lưu. PDF/bảng dài dùng `scroll_stitch` "
-        "(cấm Save File; Esc nếu mở nhầm). Đúng mã+phòng ban, lý do in hoa (KHONG), đủ 000 đồng, đọc lại app trước answer.json. Cấm pkill Xvfb/xóa .X*-lock."
+        "[SKILL x11_gui] Gộp `actions=[{'action':...}]` (bỏ `screenshot` cuối); ưu tiên URL (`ctrl+l→url`) "
+        "hoặc `Ctrl+F` thay cuộn dò từng hàng. Trang/PDF dài dùng `scroll_stitch` (Esc nếu mở nhầm Save). "
+        "Theo đúng mã, định dạng và đơn vị trong đề bài; đọc lại app trước khi ghi output. Cấm pkill Xvfb/xóa .X*-lock."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "
@@ -118,17 +118,11 @@ def match_runtime_skill_hint(
     if not is_gui or diff_pct is None or diff_pct >= 2.0:
         return ""
     if micro_diff_streak >= 2:
-        if has_gui_api:
-            return (
-                f"[GỢI Ý MỞ LINK — diff={diff_pct:.1f}% liên tiếp {micro_diff_streak} lần]: "
-                "Click gần tâm chữ thập rỗng ĐỎ chưa chuyển trang (chỉ đổi rất nhỏ). "
-                "Với thẻ `<a>`/link chữ, thử `actions=[{'type':'key','keys':['ctrl','f']},{'type':'type','text':'MÃ_PHIẾU'},"
-                "{'type':'key','keys':['esc']},{'type':'key','keys':['enter']},{'type':'wait','seconds':0.4}]`; "
-                "nếu là hàng `<tr onclick>`/`<div>` không nhận `Enter`, chỉnh `(x, y)` theo lưới vàng viền ngoài."
-            )
+        mode = "gui_desktop" if has_gui_api else "x11_gui"
         return (
-            f"[GỢI Ý X11 — diff={diff_pct:.1f}% liên tiếp {micro_diff_streak} lần]: "
-            "Thao tác quanh tâm chữ thập ĐỎ chưa đổi màn hình thật. Kiểm tra lại tọa độ trên lưới vàng 100px hoặc dùng `Ctrl+F`/`Tab`/`Enter`."
+            f"[GỢI Ý {mode} — diff={diff_pct:.1f}% liên tiếp {micro_diff_streak} lần]: "
+            "Thao tác quanh tâm chữ thập ĐỎ chưa đổi màn hình thật. "
+            "Thử `Ctrl+F`/nhảy URL, dùng `Tab`/`Enter`, hoặc căn lại tọa độ trên lưới vàng 100px."
         )
     return (
         f"(Lưu ý: màn hình chỉ đổi {diff_pct:.1f}% — kiểm tra xem đã chuyển trang thật chưa và xem tâm chữ thập ĐỎ trên lưới tọa độ.)"

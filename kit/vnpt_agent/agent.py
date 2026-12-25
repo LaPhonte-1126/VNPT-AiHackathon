@@ -69,7 +69,14 @@ from .helper import (
     TASK_SOFT_BUDGET_SEC,
     TRANSCRIPT_PATH,
     VNPT_KIT_PY,
+    ActionLog,
+    OutputReport,
+    StallDetector,
     WorkspaceIndex,
+    budget_zone,
+    finalize_threshold_sec,
+    format_budget_line as _rt_format_budget_line,
+    parse_output_report,
     _attach_index_block,
     _build_windowed_messages,
     _cap_timeout,
@@ -487,27 +494,10 @@ def _resolve_answer_json_verify_gate(
     return None, gui_verify_blocked_epoch, ""
 
 
-_SOFT_OUTPUT_ISSUE_RE = re.compile(r"JSON rỗng hoặc mọi danh sách đều rỗng|có \d+ dòng trống ở cuối CSV")
-
-
 def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
-    """Split `_validate_outputs` ISSUES into (hard_issues, soft_issues)."""
-    if "ISSUES:" not in (out_check or ""):
-        return [], []
-    tail = out_check.split("ISSUES:", 1)[1].strip()
-    if not tail:
-        return [], []
-    hard: list[str] = []
-    soft: list[str] = []
-    for raw in tail.split(" | "):
-        item = raw.strip()
-        if not item:
-            continue
-        if _SOFT_OUTPUT_ISSUE_RE.search(item):
-            soft.append(item)
-        else:
-            hard.append(item)
-    return hard, soft
+    """Delegate to structured `parse_output_report` (reads `REPORT_JSON=`, with legacy fallback)."""
+    rep = parse_output_report(out_check)
+    return rep.hard, rep.soft
 
 
 def _warn_suspicious_money_scale(payload_text: str, context_text: str) -> str:
@@ -563,26 +553,12 @@ def _format_budget_line(
     elapsed: float,
     *,
     is_gui: bool = True,
-    target_steps: int = 28,
+    target_steps: int = MAX_STEPS,
     soft_budget: float = TASK_SOFT_BUDGET_SEC,
 ) -> str:
-    """Compact 3-zone pacing indicator for all 4 task surfaces placed at the end of dynamic context."""
-    rem = max(0, int(soft_budget - elapsed))
-    if is_gui:
-        if elapsed >= GUI_RED_BUDGET_SEC:
-            zone = "ĐỎ: dừng mở mục mới — lưu form đang mở, CHỈ ghi mục ĐÃ thực sự bấm Lưu/Duyệt/Từ chối trên DB thật vào answer.json (TUYỆT ĐỐI KHÔNG suy diễn mục chưa bấm từ kế hoạch), rồi gọi finish ngay!"
-        elif elapsed >= GUI_AMBER_BUDGET_SEC:
-            zone = "VÀNG: chốt nhanh mục còn lại theo batch, bỏ đọc lại PDF/view_image phụ."
-        else:
-            zone = "XANH: ưu tiên gộp actions=[...] & gọi song song pin_fact/answer.json."
-    else:
-        if elapsed >= GUI_RED_BUDGET_SEC:
-            zone = "ĐỎ: ghi ngay kết quả ĐÃ xác minh thật (không bịa mục chưa kiểm chứng) vào /app/output/ rồi gọi finish ngay!"
-        elif elapsed >= GUI_AMBER_BUDGET_SEC:
-            zone = "VÀNG: ngừng đọc/dò thêm nguồn phụ, ưu tiên xuất /app/output/answer.json (hoặc file đích) đúng định dạng và kiểm chứng nhanh."
-        else:
-            zone = "XANH: lập kế hoạch, gộp lệnh vào exec_python/run_parallel, ghi dần kết quả thật."
-    return f"[NHỊP: S{step_idx}/{target_steps} | {int(elapsed)}s/{int(soft_budget)}s | còn {rem}s] {zone}"
+    """Delegate to universal proportional `helper.runtime.format_budget_line`."""
+    _ = is_gui
+    return _rt_format_budget_line(step_idx, elapsed, soft_budget=soft_budget, max_steps=target_steps)
 
 
 def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
@@ -1550,7 +1526,7 @@ class VNPTBuilderAgent(BaseAgent):
             "ERR_TOKS = ('#REF!', '#DIV/0!', '#VALUE!', '#NAME?', '#N/A', '#NUM!', '#SPILL!', '#CALC!', '#NULL!')\n"
             f"expected = json.loads({exp_json!r})\n"
             "if not os.path.isdir(root): print('NO_OUTPUT_DIR'); raise SystemExit(0)\n"
-            "issues, files, found_set = [], [], set()\n"
+            "issues, soft_issues, files, found_set = [], [], [], set()\n"
             "for dp, _, fns in os.walk(root):\n"
             "  for fn in sorted(fns):\n"
             "    p = os.path.join(dp, fn)\n"
@@ -1561,7 +1537,7 @@ class VNPTBuilderAgent(BaseAgent):
             "      try:\n"
             "        _obj = json.load(open(p, encoding='utf-8'))\n"
             "        if _obj in ([], {}) or (isinstance(_obj, dict) and _obj and all(isinstance(v, (list, dict)) and not v for v in _obj.values())):\n"
-            "          issues.append(f'{p}: JSON rỗng hoặc mọi danh sách đều rỗng (kiểm tra lại phân trang API total/page/offset và quy chế nguồn trước khi chốt)')\n"
+            "          soft_issues.append(f'{p}: JSON rỗng hoặc mọi danh sách đều rỗng (kiểm tra lại phân trang API total/page/offset và quy chế nguồn trước khi chốt)')\n"
             "      except Exception as e: issues.append(f'{p}: JSON lỗi ({e})')\n"
             "    elif p.endswith('.csv'):\n"
             "      try:\n"
@@ -1572,7 +1548,7 @@ class VNPTBuilderAgent(BaseAgent):
             "          if not any(c.strip() for c in r): blank_tail += 1\n"
             "          else: break\n"
             "        if blank_tail:\n"
-            "          issues.append(f'{p}: có {blank_tail} dòng trống ở cuối CSV')\n"
+            "          soft_issues.append(f'{p}: có {blank_tail} dòng trống ở cuối CSV')\n"
             "      except Exception as e: issues.append(f'{p}: CSV lỗi ({e})')\n"
             "    elif p.endswith('.xlsx'):\n"
             "      try:\n"
@@ -1636,8 +1612,10 @@ class VNPTBuilderAgent(BaseAgent):
             "missing_exp = [ep for ep in expected if ep not in found_set]\n"
             "if missing_exp:\n"
             "  issues.append('Thiếu tệp đầu ra yêu cầu: ' + ', '.join(missing_exp[:6]))\n"
+            "all_issues = issues + soft_issues\n"
             "print('FILES:', ', '.join(files) if files else '(rỗng)')\n"
-            "if issues: print('ISSUES:', ' | '.join(issues))\n"
+            "if all_issues: print('ISSUES:', ' | '.join(all_issues))\n"
+            "print('REPORT_JSON=' + json.dumps({'hard': issues, 'soft': soft_issues}, ensure_ascii=False))\n"
         )
         rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=20)
         return out.strip() if rc == 0 else f"check_err: {err or out}"
@@ -2945,12 +2923,7 @@ class VNPTBuilderAgent(BaseAgent):
                 " Schema `gui_desktop`: gọi đơn lẻ dùng tham số cấp trên `\"action\"`, trong mảng `actions` bắt buộc dùng `\"type\"`."
                 if has_gui_api else ""
             )
-            gui_state_hint = (
-                "### Lập kế hoạch & ghi nhớ trạng thái GUI:\n"
-                "Trước khi duyệt/từ chối/chỉnh sửa hàng loạt, ghim quy chế vào `key='policy'` (không đọc lại PDF đã ghim) rồi gọi `pin_fact(key='plan', ...)` liệt kê từng mục `[ ]`/`[x]` và cập nhật sau mỗi mục (lưu số liệu màn hình vào `key='gui_state'`). "
-                "Theo dõi `[MÀN HÌNH: S#->S#]` và `diff%` — KHÔNG bấm lặp tọa độ/phím báo `(KHÔNG đổi)`, `(đổi nhỏ)` hay `(LẶP S#)`."
-                + schema_note + "\n"
-            )
+            gui_state_hint = f"### Ghi chú GUI:{schema_note}\n" if schema_note else ""
 
         skill_keys = select_skills(
             dossier={**dossier, "images": probe_imgs},
@@ -3028,47 +3001,22 @@ class VNPTBuilderAgent(BaseAgent):
         plan_pinned = False
         pdf_screen_sids: set[str] = set()
         last_pdf_remind_step = -10
-        inst_low = (instruction or "").lower()
-        is_batch_gui_task = bool(
-            (has_gui_api or has_x11)
-            and any(
-                k in inst_low
-                for k in (
-                    "duyệt", "phê duyệt", "hàng loạt", "tất cả", "danh sách", "phiếu",
-                    "nhiều", "cập nhật", "đối chiếu", "d2.", "bảng lương", "chấm công",
-                )
-            )
-        )
-        finalize_reserve_sec = GUI_FINALIZE_RESERVE_SEC if is_batch_gui_task else FINALIZE_RESERVE_SEC
+        action_log = ActionLog()
+        stall_detector = StallDetector(cooldown_steps=2)
+        finalize_reserve_sec = finalize_threshold_sec(TASK_SOFT_BUDGET_SEC)
         last_gui_simple_exec = False
-        gui_mutated_since_verify = False
-        gui_verify_epoch = 0
-        gui_verify_blocked_epoch = -1
-        gui_verify_blocked_once = False
-        gui_action_mutates = 0
-        gui_submit_like_count = 0
-        last_gui_mutation_step = 0
-        last_answer_write_step = 0
-        stale_answer_warned_for_mut = 0
         self._last_stale_answer_warned_for_mut = 0
-        unproductive_hint_sent = False
-        soft_out_rejects = 0
         self._last_soft_out_rejects = 0
         last_type_step = -10
         last_type_submitted = False
         gui_in_error_or_loop = False
         reload_warned_for_type = -10
         prev_gui_had_clear_or_find = False
-        solo_non_gui_streak = 0
-        single_gui_click_streak = 0
-        only_scroll_streak = 0
         finish_plan_warned = False
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
-        consec_single_scroll = 0
-        single_bash_streak = 0
-        single_gui_streak = 0
         plan_nudge_sent = False
+        last_pacing_nudge = ""
         last_gui_nav_only = False
         gui_stuck_count = 0
         unchanged_img_count = 0
@@ -3277,7 +3225,7 @@ class VNPTBuilderAgent(BaseAgent):
                     and last_tool_name in ("gui_desktop", "x11_gui")
                     and (last_gui_nav_only or last_gui_simple_exec)
                     and step_idx > 2
-                    and (not is_batch_gui_task or plan_pinned)
+                    and (plan_pinned or step_idx > 4)
                     and gui_stuck_count == 0
                     and unchanged_img_count == 0
                     and micro_diff_streak < 2
@@ -3352,17 +3300,9 @@ class VNPTBuilderAgent(BaseAgent):
                         "`pin_fact(key='plan', fact='1) [ ] ... 2) [ ] ...')` liệt kê rõ mục tiêu + cách làm nhanh nhất "
                         "(gom `actions=[...]` trên GUI / 1 script `exec_python` trên CLI/API) kèm thao tác tiếp theo."
                     )
-                if single_bash_streak >= 4 and (single_bash_streak - 4) % 3 == 0 and not finalize_mode:
-                    transient_parts.append(
-                        f"[TRÁNH DÒ LẺ]: Đã gọi lẻ `run_bash` {single_bash_streak} bước liên tiếp. "
-                        "Hãy gộp toàn bộ bước dò/xử lý còn lại vào 1 script `exec_python` hoặc `run_parallel`."
-                    )
-                if single_gui_streak >= 5 and (single_gui_streak - 5) % 4 == 0 and not finalize_mode:
-                    transient_parts.append(
-                        f"[TRÁNH CLICK ĐƠN LẺ]: Đã bấm GUI đơn lẻ {single_gui_streak} bước liên tiếp. "
-                        "Hãy cập nhật `key='plan'` (`[x]`/`[ ]`), gom chuỗi chắc chắn vào `actions=[...]`, "
-                        "hoặc dùng phím tắt (`Ctrl+F` tìm mã rồi `Enter`/`Tab`, `PageDown`/`Home`) thay vì mò tọa độ."
-                    )
+                if last_pacing_nudge and not finalize_mode:
+                    transient_parts.append(last_pacing_nudge)
+                    last_pacing_nudge = ""
                 view_messages = _build_windowed_messages(
                     messages,
                     immutable_indices=immutable_indices,
@@ -3385,23 +3325,11 @@ class VNPTBuilderAgent(BaseAgent):
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
                     budget_ln = _format_budget_line(step_idx, elapsed, is_gui=is_gui_surface, soft_budget=TASK_SOFT_BUDGET_SEC)
-                    pacing_ln = ""
-                    if is_gui_surface:
-                        if solo_non_gui_streak >= 2:
-                            pacing_ln = "\n(Nhịp: đã gọi tool phụ lẻ 2 lượt liên tiếp — hãy ghép `pin_fact`/`answer.json`/`read_file` song song với `gui_desktop`/`x11_gui`.)"
-                            solo_non_gui_streak = 0
-                        elif single_gui_click_streak >= 2:
-                            pacing_ln = "\n(Nhịp: đã bấm GUI lẻ 2 lượt liên tiếp — hãy gộp chuỗi chắc chắn vào `actions=[...]` để giảm bước.)"
-                            single_gui_click_streak = 0
-                        elif only_scroll_streak >= 2:
-                            pacing_ln = "\n(Nhịp: đã cuộn lẻ 2 lượt liên tiếp — dùng `scroll_stitch` (1 lượt ghép nhiều khung, đọc rõ chữ) hoặc `Ctrl+F` để tìm nhanh!)"
-                            only_scroll_streak = 0
-                    tail_txt = budget_ln + pacing_ln
                     last_u = dict(send_messages[-1])
                     if isinstance(last_u.get("content"), list):
-                        last_u["content"] = [*last_u["content"], {"type": "text", "text": tail_txt}]
+                        last_u["content"] = [*last_u["content"], {"type": "text", "text": budget_ln}]
                     else:
-                        last_u["content"] = f"{last_u.get('content') or ''}\n\n{tail_txt}".strip()
+                        last_u["content"] = f"{last_u.get('content') or ''}\n\n{budget_ln}".strip()
                     send_messages = [*send_messages[:-1], last_u]
                 orig_model = active_model
                 fallback_from: str | None = None
@@ -3706,21 +3634,19 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text += "\n[Gợi ý: nếu tệp chứa quy tắc/số liệu cần dùng lại, gọi pin_fact(key, fact) để không bị nén mất.]"
 
                     elif fn_name == "exec_python":
-                        _py_blk_msg, _py_blk_ep, _py_pass_note = _resolve_answer_json_verify_gate(
-                            is_gui_task=(has_gui_api or has_x11),
-                            gui_mutated_since_verify=gui_mutated_since_verify,
-                            gui_verify_epoch=gui_verify_epoch,
-                            gui_verify_blocked_epoch=gui_verify_blocked_epoch,
-                            elapsed=time.monotonic() - t0,
-                            gui_submit_like_count=gui_submit_like_count,
-                            fn_name=fn_name,
-                            args=args,
+                        _is_out_py = _is_answer_json_write_call(fn_name, args)
+                        _py_blk_msg, _py_pass_note = (
+                            action_log.check_output_gate(
+                                elapsed=time.monotonic() - t0,
+                                soft_budget=TASK_SOFT_BUDGET_SEC,
+                                require_live_readback=(has_gui_api or has_x11),
+                            )
+                            if _is_out_py
+                            else (None, "")
                         )
                         if _py_blk_msg:
-                            gui_verify_blocked_epoch = _py_blk_ep
-                            gui_verify_blocked_once = True
                             tool_text = _py_blk_msg
-                            ws_index.record_action(step_idx, "exec_python answer.json soft-blocked pending GUI verify")
+                            ws_index.record_action(step_idx, "exec_python output soft-blocked pending readback")
                             consecutive_errors = 0
                         else:
                             rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
@@ -3759,10 +3685,12 @@ class VNPTBuilderAgent(BaseAgent):
                             if ok_py:
                                 consecutive_errors = 0
                                 recent_err_outs.clear()
-                                if _is_answer_json_write_call(fn_name, args):
+                                if len(ws_index.mutations) > prev_muts:
+                                    action_log.record(step_idx, fn_name, "write", target="api")
+                                if _is_out_py:
                                     progress_epoch += 1
                                     last_progress_step = step_idx
-                                    last_answer_write_step = step_idx
+                                    action_log.record(step_idx, fn_name, "output", target="answer.json")
                                 if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
                                     pin_this = True
                             else:
@@ -3796,21 +3724,19 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "run_bash":
                         cmd_counter += 1
                         cmd = str(args.get("command", ""))
-                        _bash_blk_msg, _bash_blk_ep, _bash_pass_note = _resolve_answer_json_verify_gate(
-                            is_gui_task=(has_gui_api or has_x11),
-                            gui_mutated_since_verify=gui_mutated_since_verify,
-                            gui_verify_epoch=gui_verify_epoch,
-                            gui_verify_blocked_epoch=gui_verify_blocked_epoch,
-                            elapsed=time.monotonic() - t0,
-                            gui_submit_like_count=gui_submit_like_count,
-                            fn_name=fn_name,
-                            args=args,
+                        _is_out_bash = _is_answer_json_write_call(fn_name, args)
+                        _bash_blk_msg, _bash_pass_note = (
+                            action_log.check_output_gate(
+                                elapsed=time.monotonic() - t0,
+                                soft_budget=TASK_SOFT_BUDGET_SEC,
+                                require_live_readback=(has_gui_api or has_x11),
+                            )
+                            if _is_out_bash
+                            else (None, "")
                         )
                         if _bash_blk_msg:
-                            gui_verify_blocked_epoch = _bash_blk_ep
-                            gui_verify_blocked_once = True
                             tool_text = _bash_blk_msg
-                            ws_index.record_action(step_idx, "run_bash answer.json soft-blocked pending GUI verify")
+                            ws_index.record_action(step_idx, "run_bash output soft-blocked pending readback")
                             consecutive_errors = 0
                             traj_obs.append({"content": tool_text})
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
@@ -3945,8 +3871,12 @@ class VNPTBuilderAgent(BaseAgent):
                                             ok_cmd_steps.pop(next(iter(ok_cmd_steps)))
                                 consecutive_errors = 0
                                 recent_err_outs.clear()
+                                if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and not soft_api_err:
+                                    action_log.record(step_idx, fn_name, "write", target="api")
+                                elif HTTP_READ_RE.search(cmd):
+                                    action_log.record(step_idx, fn_name, "read", target="api")
                                 if _is_answer_json_write_call(fn_name, args):
-                                    last_answer_write_step = step_idx
+                                    action_log.record(step_idx, fn_name, "output", target="answer.json")
                             if _bash_pass_note:
                                 tool_text += _bash_pass_note
                             if rc != 0 or soft_api_err or cmd_l.lstrip().startswith(NOISE_CMD_PREFIXES):
@@ -3957,21 +3887,19 @@ class VNPTBuilderAgent(BaseAgent):
                     elif fn_name == "write_file":
                         p = str(args.get("path", ""))
                         content = str(args.get("content", ""))
-                        _wf_blk_msg, _wf_blk_ep, _wf_pass_note = _resolve_answer_json_verify_gate(
-                            is_gui_task=(has_gui_api or has_x11),
-                            gui_mutated_since_verify=gui_mutated_since_verify,
-                            gui_verify_epoch=gui_verify_epoch,
-                            gui_verify_blocked_epoch=gui_verify_blocked_epoch,
-                            elapsed=time.monotonic() - t0,
-                            gui_submit_like_count=gui_submit_like_count,
-                            fn_name=fn_name,
-                            args=args,
+                        _is_out_wf = _is_answer_json_write_call(fn_name, args)
+                        _wf_blk_msg, _wf_pass_note = (
+                            action_log.check_output_gate(
+                                elapsed=time.monotonic() - t0,
+                                soft_budget=TASK_SOFT_BUDGET_SEC,
+                                require_live_readback=(has_gui_api or has_x11),
+                            )
+                            if _is_out_wf
+                            else (None, "")
                         )
                         if _wf_blk_msg:
-                            gui_verify_blocked_epoch = _wf_blk_ep
-                            gui_verify_blocked_once = True
                             tool_text = _wf_blk_msg
-                            ws_index.record_action(step_idx, "write_file answer.json soft-blocked pending GUI verify")
+                            ws_index.record_action(step_idx, "write_file output soft-blocked pending readback")
                             consecutive_errors = 0
                         elif await self._is_protected_in_container(environment, p):
                             tool_text = f"CHẶN GHI TỆP GỐC (g.gate): `{p}` nằm trong thư mục dữ liệu gốc được bảo vệ."
@@ -3983,10 +3911,10 @@ class VNPTBuilderAgent(BaseAgent):
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
                                 ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
-                                if _is_answer_json_write_call(fn_name, args):
+                                if _is_out_wf:
                                     progress_epoch += 1
                                     last_progress_step = step_idx
-                                    last_answer_write_step = step_idx
+                                    action_log.record(step_idx, fn_name, "output", target=p)
                                 _bname = os.path.basename(p)
                                 recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = _check_py_syntax(p, content)
@@ -3995,8 +3923,6 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors += 1
                                 else:
                                     tool_text = f"WROTE {p} {nbytes}B"
-                                    if p.lower().endswith("answer.json"):
-                                        tool_text += _warn_suspicious_money_scale(content, instruction + " " + " ".join(pinned_facts))
                                     if _wf_pass_note:
                                         tool_text += _wf_pass_note
                                     consecutive_errors = 0
@@ -4037,21 +3963,19 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "edit_file":
                         p = str(args.get("path", ""))
-                        _ef_blk_msg, _ef_blk_ep, _ef_pass_note = _resolve_answer_json_verify_gate(
-                            is_gui_task=(has_gui_api or has_x11),
-                            gui_mutated_since_verify=gui_mutated_since_verify,
-                            gui_verify_epoch=gui_verify_epoch,
-                            gui_verify_blocked_epoch=gui_verify_blocked_epoch,
-                            elapsed=time.monotonic() - t0,
-                            gui_submit_like_count=gui_submit_like_count,
-                            fn_name=fn_name,
-                            args=args,
+                        _is_out_ef = _is_answer_json_write_call(fn_name, args)
+                        _ef_blk_msg, _ef_pass_note = (
+                            action_log.check_output_gate(
+                                elapsed=time.monotonic() - t0,
+                                soft_budget=TASK_SOFT_BUDGET_SEC,
+                                require_live_readback=(has_gui_api or has_x11),
+                            )
+                            if _is_out_ef
+                            else (None, "")
                         )
                         if _ef_blk_msg:
-                            gui_verify_blocked_epoch = _ef_blk_ep
-                            gui_verify_blocked_once = True
                             tool_text = _ef_blk_msg
-                            ws_index.record_action(step_idx, "edit_file answer.json soft-blocked pending GUI verify")
+                            ws_index.record_action(step_idx, "edit_file output soft-blocked pending readback")
                             consecutive_errors = 0
                         elif await self._is_protected_in_container(environment, p):
                             tool_text = f"CHẶN SỬA TỆP GỐC (g.gate): `{p}` nằm trong thư mục dữ liệu gốc được bảo vệ."
@@ -4068,10 +3992,10 @@ class VNPTBuilderAgent(BaseAgent):
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
                                 ws_index.record_action(step_idx, f"edit_file {p} -> OK")
-                                if _is_answer_json_write_call(fn_name, args):
+                                if _is_out_ef:
                                     progress_epoch += 1
                                     last_progress_step = step_idx
-                                    last_answer_write_step = step_idx
+                                    action_log.record(step_idx, fn_name, "output", target=p)
                                 _bname = os.path.basename(p)
                                 recent_sigs[:] = [s for s in recent_sigs if p not in s and (len(_bname) < 4 or _bname not in s)]
                                 syn_err = None
@@ -4193,7 +4117,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 last_type_step=last_type_step,
                                 reload_warned_for_type=reload_warned_for_type,
                                 last_type_submitted=last_type_submitted,
-                                gui_mutated_since_verify=gui_mutated_since_verify,
+                                gui_mutated_since_verify=action_log.has_unverified_write,
                                 in_error_or_loop=gui_in_error_or_loop,
                             ):
                                 reload_warned_for_type = last_type_step
@@ -4207,10 +4131,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                                 continue
                             is_action_g = bool(raw_actions_g) or str(args.get("type") or args.get("action") or "screenshot").strip().lower() != "screenshot"
-                            is_single_scroll_g = (
-                                not raw_actions_g and str(args.get("type") or args.get("action") or "") == "scroll"
-                            )
-                            consec_single_scroll = consec_single_scroll + 1 if is_single_scroll_g else 0
                             same_state_hits_g = 0
                             pingpong_hits_g = 0
                             if cur_gui_xy is not None:
@@ -4375,29 +4295,27 @@ class VNPTBuilderAgent(BaseAgent):
                                 tool_text += f"\n[MÀN HÌNH: {state_pair_g} ({status_g}{diff_note_g})]"
                                 if is_noop_g:
                                     tool_text += " — KHÔNG lặp lại thao tác/tọa độ này."
-                                    if "unproductive_loop" in status_g and not unproductive_hint_sent:
-                                        unproductive_hint_sent = True
-                                        tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã phiếu/dòng -> trạng thái/tọa độ]')` để nhớ vị trí đã duyệt thay vì click vòng tròn qua lại giữa các hàng.)"
+                                    if "unproductive_loop" in status_g and "gui_state" not in ws_index.pin_keys:
+                                        tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã/dòng -> trạng thái]')` thay vì quay vòng giữa các hàng.)"
                                 cur_sid_g = screen_id_map.get(img_sig, "")
                                 if "unproductive_loop" in status_g or "không lưu được" in (tool_text or "").lower():
                                     gui_in_error_or_loop = True
                                 elif change_kind_g in ("local_ui", "structural", "scroll_moved"):
                                     gui_in_error_or_loop = False
                                 if _is_gui_mutating_seq(seq_g_eff):
-                                    if not gui_mutated_since_verify:
-                                        gui_verify_epoch += 1
-                                        gui_verify_blocked_epoch = -1
-                                        gui_verify_blocked_once = False
-                                    gui_mutated_since_verify = True
-                                    if not is_noop_g:
-                                        gui_action_mutates += 1
-                                        if _gui_seq_is_submit_like(seq_g_eff, prev_had_type=(step_idx - last_type_step <= 2)) or change_kind_g == "local_ui":
-                                            gui_submit_like_count += 1
-                                            last_gui_mutation_step = max(last_gui_mutation_step, step_idx)
-                                elif (not is_action_g or _gui_seq_has_reload(seq_g_eff)) and gui_mutated_since_verify:
-                                    gui_mutated_since_verify = False
-                                    gui_verify_blocked_epoch = -1
-                                    gui_verify_blocked_once = False
+                                    action_log.record(
+                                        step_idx,
+                                        fn_name,
+                                        "write",
+                                        target="gui_desktop",
+                                        ok=not is_noop_g,
+                                        state_hash=img_sig,
+                                        batched=len(seq_g_eff) >= 2,
+                                    )
+                                elif not is_action_g or _gui_seq_has_reload(seq_g_eff):
+                                    action_log.record(step_idx, fn_name, "read", target="gui_desktop", state_hash=img_sig)
+                                else:
+                                    action_log.record(step_idx, fn_name, "nav", target="gui_desktop", state_hash=img_sig, batched=len(seq_g_eff) >= 2)
                                 if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g_eff):
                                     last_type_step = step_idx
                                     last_type_submitted = _gui_seq_is_submit_like(seq_g_eff, prev_had_type=False)
@@ -4476,8 +4394,6 @@ class VNPTBuilderAgent(BaseAgent):
                                     unchanged_img_count = 0
                                     gui_stuck_count = 0
                                     micro_diff_streak = 0
-                                if consec_single_scroll >= 2:
-                                    tool_text += "\nGỢI Ý: Đã cuộn đơn lẻ nhiều bước — hãy gộp `actions=[...]` hoặc dùng phím `PageDown`/`End`/`Ctrl+F` để nhanh hơn."
                                 recent_gui_img_sigs.append(img_sig)
                                 if len(recent_gui_img_sigs) > 4:
                                     recent_gui_img_sigs.pop(0)
@@ -4578,7 +4494,7 @@ class VNPTBuilderAgent(BaseAgent):
                             last_type_step=last_type_step,
                             reload_warned_for_type=reload_warned_for_type,
                             last_type_submitted=last_type_submitted,
-                            gui_mutated_since_verify=gui_mutated_since_verify,
+                            gui_mutated_since_verify=action_log.has_unverified_write,
                             in_error_or_loop=gui_in_error_or_loop,
                         ):
                             reload_warned_for_type = last_type_step
@@ -4733,28 +4649,26 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text += f"\n[MÀN HÌNH: {state_pair_x} ({status_x}{diff_note_x})]"
                             if is_noop_x:
                                 tool_text += " — KHÔNG lặp lại thao tác/tọa độ/phím này."
-                                if "unproductive_loop" in status_x and not unproductive_hint_sent:
-                                    unproductive_hint_sent = True
-                                    tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã phiếu/dòng -> trạng thái/tọa độ]')` để nhớ vị trí đã duyệt thay vì click vòng tròn qua lại giữa các hàng.)"
+                                if "unproductive_loop" in status_x and "gui_state" not in ws_index.pin_keys:
+                                    tool_text += "\n(Gợi ý thoát lặp: gọi `pin_fact(key='gui_state', fact='Đã kiểm tra: [mã/dòng -> trạng thái]')` thay vì quay vòng giữa các hàng.)"
                             if "unproductive_loop" in status_x or "không lưu được" in (tool_text or "").lower():
                                 gui_in_error_or_loop = True
                             elif change_kind_x in ("local_ui", "structural", "scroll_moved"):
                                 gui_in_error_or_loop = False
                             if _is_gui_mutating_seq(seq_x_eff):
-                                if not gui_mutated_since_verify:
-                                    gui_verify_epoch += 1
-                                    gui_verify_blocked_epoch = -1
-                                    gui_verify_blocked_once = False
-                                gui_mutated_since_verify = True
-                                if not is_noop_x:
-                                    gui_action_mutates += 1
-                                    if _gui_seq_is_submit_like(seq_x_eff, prev_had_type=(step_idx - last_type_step <= 2)) or change_kind_x == "local_ui":
-                                        gui_submit_like_count += 1
-                                        last_gui_mutation_step = max(last_gui_mutation_step, step_idx)
-                            elif (not is_action or _gui_seq_has_reload(seq_x_eff)) and gui_mutated_since_verify:
-                                gui_mutated_since_verify = False
-                                gui_verify_blocked_epoch = -1
-                                gui_verify_blocked_once = False
+                                action_log.record(
+                                    step_idx,
+                                    fn_name,
+                                    "write",
+                                    target="x11_gui",
+                                    ok=not is_noop_x,
+                                    state_hash=img_sig,
+                                    batched=len(seq_x_eff) >= 2,
+                                )
+                            elif not is_action or _gui_seq_has_reload(seq_x_eff):
+                                action_log.record(step_idx, fn_name, "read", target="x11_gui", state_hash=img_sig)
+                            else:
+                                action_log.record(step_idx, fn_name, "nav", target="x11_gui", state_hash=img_sig, batched=len(seq_x_eff) >= 2)
                             if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x_eff):
                                 last_type_step = step_idx
                                 last_type_submitted = _gui_seq_is_submit_like(seq_x_eff, prev_had_type=False)
@@ -4970,16 +4884,15 @@ class VNPTBuilderAgent(BaseAgent):
                             if pi < len(messages)
                         )
                         if (
-                            is_batch_gui_task
-                            and not finish_plan_warned
-                            and (time.monotonic() - t0) < 470.0
+                            not finish_plan_warned
+                            and (time.monotonic() - t0) < TASK_SOFT_BUDGET_SEC * 0.87
                             and "plan" in pinned_key_to_idx
                             and "[ ]" in str(messages[pinned_key_to_idx["plan"]].get("content") or "")
                         ):
                             finish_plan_warned = True
                             tool_text = (
                                 "NHẮC TRƯỚC KHI `finish`: Trong `key='plan'` vẫn còn mục `[ ]` chưa hoàn thành. "
-                                "Hãy kiểm tra lại danh sách thật trên app xem đã xử lý xong hết chưa, cập nhật `[x]` và `answer.json`, rồi gọi `finish` lại."
+                                "Hãy kiểm tra lại trạng thái thật xem đã xử lý xong hết chưa, cập nhật `[x]` và output, rồi gọi `finish` lại."
                             )
                             ws_index.record_action(step_idx, "finish soft-warned unfinished [ ] in plan")
                             consecutive_errors = 0
@@ -4992,6 +4905,7 @@ class VNPTBuilderAgent(BaseAgent):
                         )
                         self._last_rt_tokens = (0, 0)
                         self._last_rt_note = ""
+                        _last_mut_step = max(action_log.last_step("write"), _extract_last_mutation_step(ws_index, 0))
                         accepted, tool_text, bounced_pro, finish_audit_bounces = await self._check_finish(
                             environment,
                             initial_hashes,
@@ -5008,16 +4922,18 @@ class VNPTBuilderAgent(BaseAgent):
                             instruction=instruction,
                             surface_type=surf_lbl,
                             pinned_facts=pinned_txt,
-                            has_mutations=bool(ws_index.mutations),
+                            has_mutations=bool(ws_index.mutations or action_log.write_count > 0),
                             task_tokens=total_in + total_out,
-                            soft_out_rejects=soft_out_rejects,
-                            last_mutation_step=_extract_last_mutation_step(ws_index, last_gui_mutation_step),
-                            last_answer_write_step=last_answer_write_step,
-                            stale_answer_warned_for_mut=stale_answer_warned_for_mut,
+                            soft_out_rejects=action_log.soft_output_rejects,
+                            last_mutation_step=_last_mut_step,
+                            last_answer_write_step=action_log.last_step("output"),
+                            stale_answer_warned_for_mut=action_log.warned_stale_write_step,
                         )
-                        soft_out_rejects = int(getattr(self, "_last_soft_out_rejects", soft_out_rejects))
-                        stale_answer_warned_for_mut = int(
-                            getattr(self, "_last_stale_answer_warned_for_mut", stale_answer_warned_for_mut)
+                        action_log.soft_output_rejects = int(
+                            getattr(self, "_last_soft_out_rejects", action_log.soft_output_rejects)
+                        )
+                        action_log.warned_stale_write_step = int(
+                            getattr(self, "_last_stale_answer_warned_for_mut", action_log.warned_stale_write_step)
                         )
                         rt_pt, rt_ct = self._last_rt_tokens
                         total_in += rt_pt
@@ -5072,53 +4988,50 @@ class VNPTBuilderAgent(BaseAgent):
                     completion_tokens=ct,
                 )
 
-                # Update anti-greedy streak counters from executed tool calls
+                # Single universal pacing/stall observer across all 4 surfaces
                 _step_fns = [tc.get("function_name", "") for tc in traj_tcs]
-                if len(_step_fns) == 1 and _step_fns[0] == "run_bash":
-                    single_bash_streak += 1
-                elif any(fn in ("exec_python", "run_parallel", "start_job") for fn in _step_fns):
-                    single_bash_streak = 0
-                if any(
-                    fn == "pin_fact" and str((tc.get("arguments") or {}).get("key", "")).strip().lower() == "plan"
-                    for fn, tc in zip(_step_fns, traj_tcs)
-                ):
-                    single_bash_streak = 0
-                    single_gui_streak = 0
                 _gui_tcs = [tc for fn, tc in zip(_step_fns, traj_tcs) if fn in ("gui_desktop", "x11_gui")]
+                _obs_kind = "meta"
+                _obs_target = "side_tool"
+                _obs_batched = len(_step_fns) >= 2
+                _obs_hash = last_gui_img_sig or ""
                 if _gui_tcs:
-                    solo_non_gui_streak = 0
                     _g_args = _gui_tcs[0].get("arguments") or {}
                     _g_raw_acts = _parse_actions_arg(_g_args.get("actions"))
                     _g_acts = _strip_redundant_screenshots(
                         _g_raw_acts,
                         bool(_g_args.get("take_screenshot", True)),
                     ) if _g_raw_acts else None
-                    _g_act_name = str(
-                        (_g_acts[0].get("action") or _g_acts[0].get("type"))
-                        if _g_acts and len(_g_acts) == 1
-                        else (_g_args.get("action") or _g_args.get("type") or "")
-                    ).strip().lower()
-                    if len(_gui_tcs) == 1 and not (_g_acts and len(_g_acts) >= 2) and _g_act_name not in ("screenshot", "key"):
-                        single_gui_streak += 1
-                    else:
-                        single_gui_streak = 0
-                    if len(_gui_tcs) == 1 and len(_step_fns) == 1 and not (_g_acts and len(_g_acts) >= 2) and _g_act_name == "click":
-                        single_gui_click_streak += 1
-                    else:
-                        single_gui_click_streak = 0
+                    _obs_batched = _obs_batched or bool(_g_acts and len(_g_acts) >= 2)
                     if all(_is_only_scroll_gui_call(tc.get("arguments") or {}) for tc in _gui_tcs):
-                        only_scroll_streak += 1
+                        _obs_kind, _obs_target = "nav", "gui_scroll"
                     else:
-                        only_scroll_streak = 0
-                else:
-                    single_gui_click_streak = 0
-                    only_scroll_streak = 0
-                    if len(_step_fns) == 1 and _step_fns[0] in ("pin_fact", "view_image", "exec_python", "read_file", "write_file", "edit_file"):
-                        solo_non_gui_streak += 1
-                    else:
-                        solo_non_gui_streak = 0
-                    if any(fn in ("exec_python", "run_bash", "finish") for fn in _step_fns):
-                        single_gui_streak = 0
+                        _g_act_name = str(
+                            (_g_acts[0].get("action") or _g_acts[0].get("type"))
+                            if _g_acts and len(_g_acts) == 1
+                            else (_g_args.get("action") or _g_args.get("type") or "")
+                        ).strip().lower()
+                        if _g_act_name == "click":
+                            _obs_kind, _obs_target = "write", "gui_click"
+                        elif _g_act_name in ("screenshot", "key"):
+                            _obs_kind, _obs_target = "read", "gui_nav"
+                        else:
+                            _obs_kind, _obs_target = "write", f"gui_{_g_act_name or 'act'}"
+                elif len(_step_fns) == 1 and _step_fns[0] == "run_bash":
+                    _obs_kind, _obs_target = "read", "cli_bash"
+                elif any(fn in ("exec_python", "run_parallel", "start_job") for fn in _step_fns):
+                    _obs_kind, _obs_target, _obs_batched = "write", "cli_batch", True
+                elif any(fn in ("finish", "pin_fact") for fn in _step_fns) and len(_step_fns) == 1:
+                    _obs_kind, _obs_target = "meta", "side_tool" if (has_gui_api or has_x11) else "meta"
+                _nudge = stall_detector.observe(
+                    step_idx,
+                    _obs_kind,
+                    target=_obs_target,
+                    state_hash=_obs_hash,
+                    batched=_obs_batched,
+                )
+                if _nudge:
+                    last_pacing_nudge = _nudge
 
                 if pending_images:
                     img_parts: list[dict[str, Any]] = []

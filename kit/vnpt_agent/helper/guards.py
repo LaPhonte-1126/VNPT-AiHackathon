@@ -1,6 +1,7 @@
 """Safety guards, error/timeout hints, routing, checkpoints, and transcript formatting."""
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import re
 from typing import Any
 
 from .compaction import _is_soft_api_error
+from .container_kit import VNPT_KIT_PY
 from .config import (
     COMPLEX_KEYWORDS_V3,
     HTML_ERROR_RE,
@@ -40,6 +42,43 @@ _MOD_HINT_MAP: dict[str, str] = {
 _MOD_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
 
 
+_VNPT_KIT_API_CACHE: str | None = None
+
+
+def _vnpt_kit_api_summary() -> str:
+    """Derive public function and HttpSession method names directly from VNPT_KIT_PY."""
+    global _VNPT_KIT_API_CACHE
+    if _VNPT_KIT_API_CACHE is not None:
+        return _VNPT_KIT_API_CACHE
+    funcs: list[str] = []
+    hs_methods: list[str] = []
+    try:
+        tree = ast.parse(VNPT_KIT_PY)
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and not node.name.startswith("_"):
+                funcs.append(node.name)
+            elif isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name) and not tgt.id.startswith("_") and not tgt.id.isupper():
+                        funcs.append(tgt.id)
+            elif isinstance(node, ast.ClassDef) and node.name == "HttpSession":
+                for sub in node.body:
+                    if isinstance(sub, ast.FunctionDef) and not sub.name.startswith("_"):
+                        hs_methods.append(sub.name)
+    except SyntaxError:
+        pass
+    seen: set[str] = set()
+    uniq_funcs = [f for f in funcs if not (f in seen or seen.add(f))]
+    hs_seen: set[str] = set()
+    uniq_hs = [m for m in hs_methods if not (m in hs_seen or hs_seen.add(m))]
+    part = ", ".join(f"`{f}`" for f in uniq_funcs)
+    if uniq_hs:
+        hs_part = "/".join(f"`{m}`" for m in uniq_hs)
+        part += f", `HttpSession` ({hs_part})"
+    _VNPT_KIT_API_CACHE = part or "`HttpSession`, `read_table`, `read_pdf`"
+    return _VNPT_KIT_API_CACHE
+
+
 def _error_hint(combined: str) -> str:
     """Return a concise 1-line recovery hint for known missing-package/tool failures."""
     m = _MOD_NOT_FOUND_RE.search(combined or "")
@@ -56,7 +95,7 @@ def _error_hint(combined: str) -> str:
     if "extract_vision" in cl and any(k in cl for k in ("importerror", "modulenotfounderror", "cannot import")):
         return "\nGỢI Ý `extract_vision`: `extract_vision` là **tool gọi trực tiếp của agent** (không phải module Python trong container) — hãy gọi tool `extract_vision(paths=[...])` trực tiếp thay vì import."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
-        return "\nGỢI Ý `vnpt_kit`: hàm có sẵn gồm `read_file`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx`, `recalc_xlsx`, `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `write_csv`, `search_files`, `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `detect_vn_encoding`, `auto_decode_vn`, `tcvn3_to_unicode`, `vni_to_unicode`, `http_forms`, `extract_tables`, `HttpSession` (`get`/`head`/`post_form`/`get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`/`get_all_pages`), `http_get`, `get_json`, `post_json`, `post_form`."
+        return f"\nGỢI Ý `vnpt_kit`: hàm có sẵn (tự sinh từ mã nguồn) gồm {_vnpt_kit_api_summary()}."
     return ""
 
 

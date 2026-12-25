@@ -360,16 +360,16 @@ Nguyên tắc cốt lõi:
     ]
     ops: list[str] = []
     if has_parallel:
-        ops.append("- Song song/nền: `run_parallel` (2–4 lệnh ngắn độc lập), `start_job` (tác vụ nặng dưới nền, tự báo khi xong; `check_jobs`/`kill_job`).")
-    ops.append("- Web/API: bám `api_map`, đọc form bằng `http_forms()`, dùng `get_all_pages` và đối chiếu `len(items) == total`; không gửi lại thao tác ghi đã thành công; nếu `POST/PUT/PATCH/DELETE` timeout thì `GET` kiểm tra trước.")
+        ops.append("- Song song/nền: `run_parallel` (2–4 lệnh độc lập), `start_job`/`check_jobs`/`kill_job` (việc nặng chạy nền).")
+    ops.append("- Web/API: bám `api_map`, `http_forms()`, `get_all_pages` (so `len(items) == total`); timeout khi ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
-        ops.append("- GUI: ảnh có lưới 100px viền ngoài + chữ thập rỗng ĐỎ tại click gần nhất; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%` (`<2%` thường chưa chuyển trang). Ghim quy chế vào `key='policy'`, lập mục tiêu vào `key='plan'` ở bước 1–2, lưu số liệu màn hình vào `key='gui_state'`; không bấm lặp báo `(KHÔNG đổi)`/`(LẶP S#)`.")
+        ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác báo `(KHÔNG đổi)`/`(LẶP S#)`.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong mảng `actions` dùng `\"type\"`; mở link `<a>` hoặc khi click trượt (`diff<2%`) thử `Ctrl+F → mã → Esc → Enter`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:
-        ops.append("- `x11_gui`: dùng `actions=[{\"action\":...}]`; cấm `pkill Xvfb` hoặc xóa `/tmp/.X99-lock`.")
+        ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
-    parts.append("8. **Read-back trước `finish`:** kiểm tra lại API/UI thật sau khi ghi, `len == total`, định dạng/công thức `.xlsx` đã tính sẵn (không `None`), không dư dòng trống, Unicode NFC. Luôn gọi công cụ ở mỗi lượt.")
+    parts.append("8. **Read-back trước `finish`:** đọc lại trạng thái thật (API/UI) sau khi ghi, kiểm tra định dạng/công thức `.xlsx` (không `None`), Unicode NFC, đủ mục theo đề bài. Luôn gọi công cụ mỗi lượt.")
     return "\n".join(parts)
 
 
