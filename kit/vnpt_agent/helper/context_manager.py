@@ -156,7 +156,7 @@ def compact_with_budget(
             for part in messages[idx]["content"]
         ]
 
-    if pressure < 0.95 and len(messages) <= 44:
+    if pressure < 0.90 and len(messages) <= 44:
         return pressure
 
     aggressive = pressure >= 1.25
@@ -164,6 +164,23 @@ def compact_with_budget(
     cutoff = max(2, len(messages) - keep_recent)
     arg_cap = 220 if aggressive else 360
     tc_lookup = _index_tool_calls(messages)
+
+    # Shrink bulky code/file payloads in recent assistant turns too (except the latest assistant turn)
+    # so repeated exec_python/write_file rewrites (8-11 KB each) cannot push prompts past the 12K knee.
+    recent_arg_end = max(cutoff, len(messages) - 2)
+    recent_arg_cap = 320 if pressure >= 1.10 else 520
+    for idx in range(cutoff, recent_arg_end):
+        if idx in immutable:
+            continue
+        msg = messages[idx]
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function")
+            if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+                continue
+            if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 900:
+                fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=recent_arg_cap)
 
     for idx in range(2, cutoff):
         if idx in immutable:

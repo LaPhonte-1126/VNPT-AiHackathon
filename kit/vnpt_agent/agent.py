@@ -2479,7 +2479,11 @@ class VNPTBuilderAgent(BaseAgent):
         reocr_counts: dict[tuple[str, int, int], int] = {}
         view_image_counts: dict[str, int] = {}
         read_file_cache: dict[tuple[Any, ...], tuple[int, str, bool]] = {}
+        read_file_msg_refs: dict[tuple[Any, ...], dict[str, Any]] = {}
         read_file_counts: dict[str, int] = {}
+        py_rewrite_no_mut_streak = 0
+        last_py_save_as = ""
+        last_non_gui_out_sig = ""
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
         total_in = 0
@@ -2864,7 +2868,13 @@ class VNPTBuilderAgent(BaseAgent):
                         for (tid, _), rtuple in zip(read_jobs, res_list):
                             prefetched_reads[tid] = rtuple
 
+                _turn_had_py = False
+                _turn_py_big_len = 0
+                _turn_py_save_as = ""
+                _turn_mut_delta = 0
+                _turn_out_digest = ""
                 for tc in raw_tcs:
+                    rf_cache_key_to_bind: tuple[Any, ...] | None = None
                     fn_name = tc.function.name
                     raw_args = tc.function.arguments or "{}"
                     try:
@@ -2997,13 +3007,30 @@ class VNPTBuilderAgent(BaseAgent):
                         )
                         if is_static_rf and rf_key in read_file_cache:
                             prev_step_rf, prev_txt_rf, prev_ok_rf = read_file_cache[rf_key]
-                            short_prev = _head_tail(prev_txt_rf, 3200, head_ratio=0.6) if len(prev_txt_rf) > 3200 else prev_txt_rf
-                            tool_text = f"[ĐÃ ĐỌC `{rp}` Ở BƯỚC {prev_step_rf} — KHÔNG ĐỌC LẶP; dùng lại trích yếu đầu/cuối dưới đây hoặc xử lý bằng `exec_python`]\n{short_prev}"
+                            prev_msg_rf = read_file_msg_refs.get(rf_key)
+                            prev_content_rf = str(prev_msg_rf.get("content") or "") if prev_msg_rf is not None else ""
+                            still_visible_rf = bool(
+                                prev_msg_rf is not None
+                                and not prev_content_rf.startswith("[biên lai:")
+                                and "[đã bỏ" not in prev_content_rf
+                                and len(prev_content_rf) >= min(len(prev_txt_rf) - 40, int(len(prev_txt_rf) * 0.85))
+                            )
+                            if not still_visible_rf and len(prev_txt_rf) <= 6000:
+                                tool_text = (
+                                    f"[ĐÃ KHÔI PHỤC `{rp}` (bản đọc bước {prev_step_rf} đã bị nén khỏi ngữ cảnh — "
+                                    "dùng `exec_python` nếu cần xử lý lặp)]\n"
+                                    f"{prev_txt_rf}"
+                                )
+                                rf_cache_key_to_bind = rf_key
+                            else:
+                                short_prev = _head_tail(prev_txt_rf, 3200, head_ratio=0.6) if len(prev_txt_rf) > 3200 else prev_txt_rf
+                                tool_text = f"[ĐÃ ĐỌC `{rp}` Ở BƯỚC {prev_step_rf} — KHÔNG ĐỌC LẶP; dùng lại trích yếu đầu/cuối dưới đây hoặc xử lý bằng `exec_python`]\n{short_prev}"
                             imgs, ok, sp, sc = [], prev_ok_rf, 0, 0
                         elif tc.id in prefetched_reads:
                             tool_text, imgs, ok, sp, sc = prefetched_reads[tc.id]
                             if is_static_rf and ok:
                                 read_file_cache[rf_key] = (step_idx, tool_text, ok)
+                                rf_cache_key_to_bind = rf_key
                         else:
                             rem_rf = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             tool_text, imgs, ok, sp, sc = await self._unified_read_file(
@@ -3012,6 +3039,7 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                             if is_static_rf and ok:
                                 read_file_cache[rf_key] = (step_idx, tool_text, ok)
+                                rf_cache_key_to_bind = rf_key
                         total_in += sp
                         total_out += sc
                         ws_index.record_action(step_idx, f"read_file {os.path.basename(rp) or rp} => {'OK' if ok else 'ERR'}: {_result_gist(tool_text, 40)}")
@@ -3057,6 +3085,8 @@ class VNPTBuilderAgent(BaseAgent):
                         else:
                             rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             prev_muts = len(ws_index.mutations)
+                            _py_code_len = len(str(args.get("code") or ""))
+                            _py_save = str(args.get("save_as") or "/tmp/solve.py").strip() or "/tmp/solve.py"
                             tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
                                 environment,
                                 args,
@@ -3073,6 +3103,12 @@ class VNPTBuilderAgent(BaseAgent):
                             if _py_pass_note:
                                 tool_text += _py_pass_note
                             noise_this = noise_py
+                            _turn_had_py = True
+                            _turn_py_big_len = max(_turn_py_big_len, _py_code_len)
+                            _turn_py_save_as = _py_save
+                            _mut_inc = max(0, len(ws_index.mutations) - prev_muts)
+                            _turn_mut_delta += _mut_inc
+                            _turn_out_digest = hashlib.sha1((tool_text or "")[:1200].encode("utf-8", "ignore")).hexdigest()[:12]
                             if has_gui_api and not api_map and any(
                                 k in tool_text for k in (
                                     "No address associated with hostname",
@@ -3094,8 +3130,9 @@ class VNPTBuilderAgent(BaseAgent):
                                 if len(ws_index.mutations) > prev_muts:
                                     action_log.record(step_idx, fn_name, "write", target="api")
                                 if _is_out_py:
-                                    progress_tracker.mark_progress()
-                                    last_progress_step = step_idx
+                                    if _mut_inc > 0 or _turn_out_digest != last_non_gui_out_sig:
+                                        progress_tracker.mark_progress()
+                                        last_progress_step = step_idx
                                     action_log.record(step_idx, fn_name, "output", target="answer.json")
                                 if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
                                     pin_this = True
@@ -4435,6 +4472,8 @@ class VNPTBuilderAgent(BaseAgent):
                     traj_obs.append({"content": _truncate(tool_text, 1200)})
                     transcript_buf.append(_format_transcript_entry(step_idx, fn_name, args, tool_text))
                     messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                    if rf_cache_key_to_bind is not None:
+                        read_file_msg_refs[rf_cache_key_to_bind] = messages[-1]
                     msg_idx = len(messages) - 1
                     if immutable_this:
                         immutable_indices.add(msg_idx)
@@ -4493,9 +4532,15 @@ class VNPTBuilderAgent(BaseAgent):
                     _obs_kind, _obs_target, _obs_batched = "write", "cli_batch", True
                 elif any(fn in ("finish", "pin_fact") for fn in _step_fns) and len(_step_fns) == 1:
                     _obs_kind, _obs_target = "meta", "side_tool" if (has_gui_api or has_x11) else "meta"
+                if not _gui_tcs:
+                    _raw_obs = f"{len(ws_index.mutations)}|{len(traj_obs)}|" + "|".join(
+                        str((o or {}).get("content", ""))[:400] for o in traj_obs[:2]
+                    )
+                    _obs_hash = hashlib.sha1(_raw_obs.encode("utf-8", "ignore")).hexdigest()[:12]
+                _out_changed = bool(_turn_out_digest and _turn_out_digest != last_non_gui_out_sig)
                 _step_progressed = bool(
                     (action_log.last_step("write") == step_idx and not _gui_tcs)
-                    or action_log.last_step("output") == step_idx
+                    or (action_log.last_step("output") == step_idx and (_turn_mut_delta > 0 or not _turn_had_py or _out_changed))
                     or (any(fn == "pin_fact" for fn in _step_fns) and consecutive_errors == 0)
                     or (consecutive_errors == 0 and any(fn in ("extract_vision", "write_file", "edit_file") for fn in _step_fns))
                 )
@@ -4515,6 +4560,28 @@ class VNPTBuilderAgent(BaseAgent):
                 )
                 if _nudge:
                     last_pacing_nudge = _nudge
+                    if not _gui_tcs:
+                        escalate_next = True
+                        pro_cooldown = max(pro_cooldown, 2)
+                        force_medium_next = True
+                if _turn_mut_delta > 0:
+                    py_rewrite_no_mut_streak = 0
+                elif _turn_had_py and _turn_py_big_len >= 2500 and (not last_py_save_as or _turn_py_save_as == last_py_save_as):
+                    py_rewrite_no_mut_streak += 1
+                    if py_rewrite_no_mut_streak >= 2:
+                        last_pacing_nudge = (
+                            f"(Đã viết lại script `exec_python` lớn ({_turn_py_big_len} ký tự) tại `{_turn_py_save_as}` "
+                            f"{py_rewrite_no_mut_streak} lượt mà chưa ghi thêm dữ liệu HTTP/DB mới — dùng `edit_file('{_turn_py_save_as}', ...)` "
+                            "để sửa đúng chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
+                        )
+                    if py_rewrite_no_mut_streak >= 3:
+                        escalate_next = True
+                        pro_cooldown = max(pro_cooldown, 2)
+                        force_medium_next = True
+                if _turn_had_py and _turn_py_save_as:
+                    last_py_save_as = _turn_py_save_as
+                if _turn_out_digest:
+                    last_non_gui_out_sig = _turn_out_digest
                 latency_tracker.record(time.monotonic() - step_t0)
 
                 if pending_images:

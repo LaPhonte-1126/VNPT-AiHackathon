@@ -170,7 +170,10 @@ def format_audit_for_verifier(audit: dict[str, Any], out_check: str) -> tuple[st
         ev_lines.append(
             f"CODE_OVERLAP_REF (chỉ tham khảo mẫu mã, có thể gồm SKU sản phẩm): mut_only={cross.get('mut_only', [])}, out_only={cross.get('out_only', [])}"
         )
-    ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
+    if writes_total == 0:
+        ev_lines.append("WRITES_LOG: total=0 (chưa có lệnh POST/PUT/PATCH/DELETE nào ghi lên web/API — nếu đề yêu cầu duyệt/từ chối/cập nhật/gửi thư thì ĐÂY LÀ BLOCKER!)")
+    else:
+        ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
     if writes_tail:
         ev_lines.append("WRITES_TAIL:\n" + "\n".join(str(x)[:200] for x in writes_tail[-8:]))
     return preview, "\n".join(ev_lines)
