@@ -1320,6 +1320,39 @@ class HttpSession:
         """Return CookieJar entries as a plain dict."""
         return {c.name: c.value for c in self.cj}
 
+    @cookies.setter
+    def cookies(self, value: Any) -> None:
+        """Accept dict, CookieJar, or raw header string without AttributeError."""
+        self.cj.clear()
+        if isinstance(value, http.cookiejar.CookieJar):
+            for c in value:
+                self.cj.set_cookie(c)
+            self.default_cookie = None
+        elif isinstance(value, dict):
+            domain = urllib.parse.urlsplit(self.base_url).hostname or "" if self.base_url else ""
+            pairs = []
+            for k, v in value.items():
+                ks = str(k).strip()
+                if not ks:
+                    continue
+                vs = str(v)
+                pairs.append(f"{ks}={vs}")
+                self.cj.set_cookie(
+                    http.cookiejar.Cookie(
+                        version=0, name=ks, value=vs, port=None, port_specified=False,
+                        domain=domain, domain_specified=bool(domain), domain_initial_dot=False,
+                        path="/", path_specified=True, secure=False, expires=None, discard=True,
+                        comment=None, comment_url=None, rest={}, rfc2109=False,
+                    )
+                )
+            self.default_cookie = "; ".join(pairs) or None
+        elif isinstance(value, str):
+            self.default_cookie = self._clean_cookie(value)
+        elif value is None:
+            self.default_cookie = None
+        else:
+            raise TypeError(f"HttpSession.cookies expects dict, CookieJar, str, or None (got {type(value).__name__})")
+
     @staticmethod
     def _normalize_base_url(url: str | None) -> str:
         raw = str(url or "").strip()
@@ -1846,6 +1879,9 @@ def post_json(url: str, payload: Any, headers: dict[str, str] | None = None, tim
 def post_form(url: str, data: dict[str, Any], referer: str | None = None, timeout: int = 20) -> tuple[int, str]:
     """Shortcut using /app/.session cookie file to POST form data."""
     return HttpSession.from_session_file("/app/.session").post_form(url, data, referer=referer, timeout=timeout)
+
+
+http_post_form = post_form
 
 
 def get_all_pages(

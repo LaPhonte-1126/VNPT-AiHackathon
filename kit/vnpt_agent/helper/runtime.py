@@ -105,6 +105,7 @@ class ActionLog:
         elapsed: float,
         soft_budget: float = TASK_SOFT_BUDGET_SEC,
         require_live_readback: bool = False,
+        has_gui_activity: bool = False,
     ) -> tuple[str | None, str]:
         """Unified one-shot gate before writing final output across all write tools.
 
@@ -112,7 +113,7 @@ class ActionLog:
         """
         red_zone = elapsed >= soft_budget * 0.88
         need_warn = self._unverified_write or (
-            require_live_readback and red_zone and self._write_count == 0
+            require_live_readback and red_zone and self._write_count == 0 and not has_gui_activity
         )
         if not need_warn:
             return None, ""

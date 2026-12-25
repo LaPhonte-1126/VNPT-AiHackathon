@@ -3383,6 +3383,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 elapsed=time.monotonic() - t0,
                                 soft_budget=TASK_SOFT_BUDGET_SEC,
                                 require_live_readback=(has_gui_api or has_x11),
+                                has_gui_activity=(gui_write_count > 0 or gui_state_change_clicks >= 2),
                             )
                             if _is_out_py
                             else (None, "")
@@ -3473,6 +3474,10 @@ class VNPTBuilderAgent(BaseAgent):
                                     pin_this = True
                             else:
                                 consecutive_errors += 1
+                                if task_surface_type == "biz_only":
+                                    escalate_next = True
+                                    pro_cooldown = max(pro_cooldown, 4)
+                                    force_medium_next = True
 
                     elif fn_name == "extract_vision":
                         rem_vis = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
@@ -3508,6 +3513,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 elapsed=time.monotonic() - t0,
                                 soft_budget=TASK_SOFT_BUDGET_SEC,
                                 require_live_readback=(has_gui_api or has_x11),
+                                has_gui_activity=(gui_write_count > 0 or gui_state_change_clicks >= 2),
                             )
                             if _is_out_bash
                             else (None, "")
@@ -3690,6 +3696,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 elapsed=time.monotonic() - t0,
                                 soft_budget=TASK_SOFT_BUDGET_SEC,
                                 require_live_readback=(has_gui_api or has_x11),
+                                has_gui_activity=(gui_write_count > 0 or gui_state_change_clicks >= 2),
                             )
                             if _is_out_wf
                             else (None, "")
@@ -3768,6 +3775,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 elapsed=time.monotonic() - t0,
                                 soft_budget=TASK_SOFT_BUDGET_SEC,
                                 require_live_readback=(has_gui_api or has_x11),
+                                has_gui_activity=(gui_write_count > 0 or gui_state_change_clicks >= 2),
                             )
                             if _is_out_ef
                             else (None, "")
