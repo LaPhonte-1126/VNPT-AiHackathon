@@ -1309,10 +1309,26 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
 class HttpSession:
     """Stateful HTTP client keeping CookieJar across login/CSRF/POST/PUT/PATCH/DELETE steps."""
 
-    def __init__(self, cookie: str | None = None) -> None:
+    def __init__(self, cookie: str | None = None, base_url: str = "") -> None:
         self.cj = http.cookiejar.CookieJar()
         self.default_cookie = self._clean_cookie(cookie)
+        self.base_url: str = self._normalize_base_url(base_url)
         self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.cj))
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        """Return CookieJar entries as a plain dict."""
+        return {c.name: c.value for c in self.cj}
+
+    @staticmethod
+    def _normalize_base_url(url: str | None) -> str:
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}"
+        return ""
 
     @staticmethod
     def _clean_cookie(cookie: str | None) -> str | None:
@@ -1323,12 +1339,51 @@ class HttpSession:
 
     @classmethod
     def from_session_file(cls, path: str = "/app/.session") -> "HttpSession":
-        """Create a session pre-loaded with the cookie string from `/app/.session`."""
+        """Create a session pre-loaded with cookie (and optional base_url) from `/app/.session`."""
         ck = ""
+        base_url = ""
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8", errors="replace") as f:
-                ck = f.read().strip()
-        return cls(cookie=ck or None)
+                raw = f.read().strip()
+            if raw.startswith("{"):
+                try:
+                    data = json.loads(raw)
+                    if isinstance(data, dict):
+                        ck = str(data.get("cookie") or data.get("cookies") or "").strip()
+                        base_url = str(data.get("base_url") or data.get("origin") or data.get("url") or "").strip()
+                except ValueError:
+                    ck = raw
+            else:
+                ck_parts: list[str] = []
+                for ln in raw.splitlines():
+                    s = ln.strip()
+                    if not s:
+                        continue
+                    m_url = re.match(r"^(?:base_url|url|origin)\s*[:=]\s*(https?://\S+)$", s, flags=re.I)
+                    if m_url and not base_url:
+                        base_url = m_url.group(1)
+                    elif re.match(r"^https?://\S+$", s, flags=re.I) and not base_url:
+                        base_url = s
+                    else:
+                        ck_parts.append(s)
+                ck = "; ".join(ck_parts)
+        return cls(cookie=ck or None, base_url=base_url)
+
+    def _resolve_url(self, url: str) -> str:
+        raw = str(url or "").strip()
+        parsed = urllib.parse.urlsplit(raw)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            if not self.base_url:
+                self.base_url = f"{parsed.scheme}://{parsed.netloc}"
+            return raw
+        if parsed.scheme:
+            return raw
+        if not self.base_url:
+            raise ValueError(
+                f"HttpSession received relative URL {url!r} with empty base_url. "
+                "Pass an absolute http(s):// URL once first or initialize HttpSession(base_url=...)."
+            )
+        return urllib.parse.urljoin(self.base_url.rstrip("/") + "/", raw)
 
     @staticmethod
     def _build_url(url: str, params: dict[str, Any] | None = None) -> str:
@@ -1421,7 +1476,8 @@ class HttpSession:
         parse_json: bool = False,
     ) -> tuple[int, Any]:
         m = method.upper()
-        full_url = self._build_url(url, params)
+        resolved_url = self._resolve_url(url)
+        full_url = self._build_url(resolved_url, params)
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:

@@ -112,6 +112,7 @@ from .gui_driver import (
     _X11_KEY_ALIASES,
     _coord_int,
     _count_gui_row_band_hits,
+    _update_single_gui_streak,
     _extract_key_tokens,
     _extract_last_click_xy,
     _gui_action_kind,

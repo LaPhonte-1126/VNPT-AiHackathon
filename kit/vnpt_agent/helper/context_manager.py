@@ -98,6 +98,8 @@ class ContextBudget:
         self.last_raw_chars: int = 0
         self.chars_per_token: float = float(chars_per_token)
         self.frozen_cutoff: int = 0
+        self.last_rollup_count: int = 0
+        self.last_compacted_chars: int = 0
 
     def record_turn(self, sent_chars: int, prompt_tokens: int, raw_chars: int | None = None) -> None:
         """Record actual API usage and payload sizes in their own bases."""
@@ -359,8 +361,23 @@ def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
     return n - 2
 
 
-def _shrink_code_arg_stub(raw_args: str, cap: int = 280) -> str:
-    """Collapse bulky exec_python/write_file/edit_file JSON args to a <= cap stub keeping save_as/path + first line."""
+def _is_small_ocr_read(tname: str, rargs: str, content: str, *, max_chars: int = 2000) -> bool:
+    """True for compact read_file observations of `/tmp/work/ocr/*` files."""
+    if tname != "read_file" or len(content) > max_chars:
+        return False
+    if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
+        return False
+    try:
+        parsed = json.loads(rargs) if rargs else {}
+    except (ValueError, TypeError):
+        return "/tmp/work/ocr/" in rargs
+    if not isinstance(parsed, dict):
+        return False
+    return "/tmp/work/ocr/" in str(parsed.get("path") or "")
+
+
+def _shrink_code_arg_stub(raw_args: str, cap: int = 200) -> str:
+    """Collapse bulky exec_python/write_file/edit_file JSON args to a <= cap stub keeping path/save_as + truncated char count."""
     if len(raw_args) <= cap:
         return raw_args
     try:
@@ -373,16 +390,27 @@ def _shrink_code_arg_stub(raw_args: str, cap: int = 280) -> str:
     for key in ("save_as", "path"):
         val = parsed.get(key)
         if isinstance(val, str) and val:
-            stub[key] = val[:90]
+            stub[key] = val[-48:] if len(val) > 48 else val
+    code_key = ""
+    code_first = ""
+    code_suffix = ""
     for key in ("code", "content", "new_str", "new_text", "old_str"):
         val = parsed.get(key)
         if isinstance(val, str) and val:
-            first_ln = next((ln.strip() for ln in val.splitlines() if ln.strip()), "")
-            stub[key] = f"{first_ln[:90]} ...[rút gọn {len(val)} ký tự]"
+            code_key = key
+            code_first = next((ln.strip() for ln in val.splitlines() if ln.strip()), "")[:90]
+            code_suffix = f" ...[rút gọn {len(val)} ký tự]"
+            stub[key] = f"{code_first}{code_suffix}"
             break
     if not stub:
-        return _shrink_tool_call_args(raw_args, cap=max(120, cap - 60))[:cap]
+        return _shrink_tool_call_args(raw_args, cap=max(100, cap - 40))[:cap]
     out = json.dumps(stub, ensure_ascii=False)
+    # Trim preview text first so the truncated char-count suffix (and basename) survive inside `cap`.
+    while len(out) > cap and code_key and code_first:
+        drop = max(1, len(out) - cap)
+        code_first = code_first[:-drop] if drop < len(code_first) else ""
+        stub[code_key] = f"{code_first}{code_suffix}" if code_first else code_suffix.lstrip()
+        out = json.dumps(stub, ensure_ascii=False)
     while len(out) > cap:
         k_max = max(
             (k for k, v in stub.items() if isinstance(v, str) and len(v) > 8),
@@ -392,7 +420,7 @@ def _shrink_code_arg_stub(raw_args: str, cap: int = 280) -> str:
         if not k_max:
             return _head_tail(raw_args, cap, head_ratio=0.55)
         drop = max(1, len(out) - cap)
-        stub[k_max] = stub[k_max][:-drop]
+        stub[k_max] = stub[k_max][drop:] if k_max in ("save_as", "path") else stub[k_max][:-drop]
         out = json.dumps(stub, ensure_ascii=False)
     return out
 
@@ -434,6 +462,9 @@ def compact_with_budget(
     immutable = immutable_indices or set()
     pinned = pinned_indices or set()
     noise = noise_indices or set()
+    budget.last_rollup_count = 0
+    budget.last_compacted_chars = 0
+    compacted_chars = 0
     pressure = budget.pressure(messages)
 
     # Always drop stale images beyond `effective_keep` to protect the latency/token knee.
@@ -447,14 +478,55 @@ def compact_with_budget(
     ]
     stale_image_idxs = set(image_positions[:-effective_keep]) if effective_keep > 0 else set(image_positions)
     for idx in stale_image_idxs:
+        old_c = _estimate_chars([messages[idx]])
         messages[idx]["content"] = [
             {"type": "text", "text": "[ảnh cũ đã rút gọn]"}
             if part.get("type") == "image_url"
             else part
             for part in messages[idx]["content"]
         ]
+        compacted_chars += max(0, old_c - _estimate_chars([messages[idx]]))
+
+    tc_lookup = _index_tool_calls(messages)
+    resp_lookup = _index_tool_responses(messages)
+    asst_turns = [
+        i for i in range(len(messages))
+        if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")
+    ]
+    prev_asst_idx = asst_turns[-2] if len(asst_turns) >= 2 else -1
+
+    # Unconditionally shrink bulky (>1,200c) code/file args to <=200c stubs even below pressure 0.78:
+    #   - >=2 turns old: always shrink (unless immutable)
+    #   - 1 turn old (prev_asst_idx): shrink if succeeded (non-empty, not failed); keep failed script readable.
+    #   - latest turn (asst_turns[-1]): always keep readable.
+    for idx in asst_turns[:-1]:
+        if idx in immutable:
+            continue
+        is_prev_turn = idx == prev_asst_idx
+        for tc in messages[idx].get("tool_calls") or []:
+            fn = tc.get("function")
+            if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+                continue
+            if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 1200:
+                if is_prev_turn:
+                    resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
+                    if not resp_txt or _is_failed_tool_response(resp_txt):
+                        continue
+                old_arg = fn["arguments"]
+                new_arg = _shrink_code_arg_stub(old_arg, cap=200)
+                if len(new_arg) < len(old_arg):
+                    fn["arguments"] = new_arg
+                    compacted_chars += len(old_arg) - len(new_arg)
 
     if pressure < 0.78 and len(messages) <= 44:
+        if pressure >= 0.75:
+            before_chars = _estimate_chars(messages)
+            budget.last_rollup_count = _rollup_old_receipts(
+                messages, end_idx=max(2, len(messages) - 4), immutable_indices=immutable, tc_lookup=tc_lookup
+            )
+            if budget.last_rollup_count > 0:
+                compacted_chars += max(0, before_chars - _estimate_chars(messages))
+        budget.last_compacted_chars = compacted_chars
         return pressure
 
     aggressive = pressure >= 1.25
@@ -472,17 +544,10 @@ def compact_with_budget(
             budget.frozen_cutoff = epoch_cutoff
         cutoff = max(2, min(raw_cutoff, budget.frozen_cutoff or epoch_cutoff))
     arg_cap = 220 if aggressive else 360
-    tc_lookup = _index_tool_calls(messages)
-    resp_lookup = _index_tool_responses(messages)
 
     # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
     # while keeping the latest turn and the immediately preceding failed script readable.
     recent_end = max(cutoff, _latest_turn_start(messages))
-    asst_turns = [
-        i for i in range(len(messages))
-        if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")
-    ]
-    prev_asst_idx = asst_turns[-2] if len(asst_turns) >= 2 else -1
     for idx in range(cutoff, recent_end):
         if idx in immutable:
             continue
@@ -499,11 +564,35 @@ def compact_with_budget(
                         resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
                         if _is_failed_tool_response(resp_txt):
                             continue
-                    fn["arguments"] = _shrink_code_arg_stub(fn["arguments"], cap=280)
+                    old_arg = fn["arguments"]
+                    new_arg = _shrink_code_arg_stub(old_arg, cap=200)
+                    if len(new_arg) < len(old_arg):
+                        fn["arguments"] = new_arg
+                        compacted_chars += len(old_arg) - len(new_arg)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
             if len(content) > recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
-                msg["content"] = _compact_recent_tool_output(content)
+                new_content = _compact_recent_tool_output(content)
+                compacted_chars += max(0, len(content) - len(new_content))
+                msg["content"] = new_content
+
+    # Protect the newest compact `/tmp/work/ocr/*` read_file outputs (<=2,000c each, <=6,000c total)
+    # from early receipt eviction so small OCR reads don't trigger cascading re-read loops.
+    protected_ocr_indices: set[int] = set()
+    _ocr_budget_used = 0
+    for idx in range(cutoff - 1, 1, -1):
+        if idx in immutable or idx in pinned or idx in noise:
+            continue
+        msg = messages[idx]
+        if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+            continue
+        content = msg["content"]
+        tid = str(msg.get("tool_call_id") or "")
+        tname, rargs = tc_lookup.get(tid, ("", ""))
+        if _is_small_ocr_read(tname, rargs, content, max_chars=2000):
+            if _ocr_budget_used + len(content) <= 6000:
+                protected_ocr_indices.add(idx)
+                _ocr_budget_used += len(content)
 
     for idx in range(2, cutoff):
         if idx in immutable:
@@ -514,21 +603,31 @@ def compact_with_budget(
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function")
                 if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
+                    old_arg = fn["arguments"]
                     if fn.get("name") == "pin_fact":
-                        fn["arguments"] = '{"fact": "(đã ghim)"}'
-                    elif fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 600:
-                        fn["arguments"] = _shrink_code_arg_stub(fn["arguments"], cap=280)
+                        new_arg = '{"fact": "(đã ghim)"}'
+                    elif fn.get("name") in ("exec_python", "write_file", "edit_file") and len(old_arg) > 600:
+                        new_arg = _shrink_code_arg_stub(old_arg, cap=200)
                     else:
-                        fn["arguments"] = _shrink_tool_call_args(fn["arguments"], cap=arg_cap)
+                        new_arg = _shrink_tool_call_args(old_arg, cap=arg_cap)
+                    if new_arg != old_arg:
+                        compacted_chars += max(0, len(old_arg) - len(new_arg))
+                        fn["arguments"] = new_arg
             content = msg.get("content")
             if isinstance(content, str) and len(content) > 280:
-                msg["content"] = _head_tail(content, 280, head_ratio=0.45)
+                new_content = _head_tail(content, 280, head_ratio=0.45)
+                compacted_chars += max(0, len(content) - len(new_content))
+                msg["content"] = new_content
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
             if idx in pinned:
                 cap = 1400 if aggressive else 2400
                 if len(content) > cap:
-                    msg["content"] = _compact_tool_output(content, cap, "pinned")
+                    new_content = _compact_tool_output(content, cap, "pinned")
+                    compacted_chars += max(0, len(content) - len(new_content))
+                    msg["content"] = new_content
+                continue
+            if idx in protected_ocr_indices:
                 continue
             # Normal and noise old tool outputs collapse to clean typed receipts.
             if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
@@ -536,7 +635,15 @@ def compact_with_budget(
             if len(content) > (180 if idx in noise else 320):
                 tid = str(msg.get("tool_call_id") or "")
                 tname, rargs = tc_lookup.get(tid, ("", ""))
-                msg["content"] = format_typed_receipt(tname, rargs, content)
-    if pressure >= 1.05:
-        _rollup_old_receipts(messages, end_idx=cutoff, immutable_indices=immutable, tc_lookup=tc_lookup)
+                new_content = format_typed_receipt(tname, rargs, content)
+                compacted_chars += max(0, len(content) - len(new_content))
+                msg["content"] = new_content
+    if pressure >= 0.75:
+        before_chars = _estimate_chars(messages)
+        budget.last_rollup_count = _rollup_old_receipts(
+            messages, end_idx=cutoff, immutable_indices=immutable, tc_lookup=tc_lookup
+        )
+        if budget.last_rollup_count > 0:
+            compacted_chars += max(0, before_chars - _estimate_chars(messages))
+    budget.last_compacted_chars = compacted_chars
     return pressure

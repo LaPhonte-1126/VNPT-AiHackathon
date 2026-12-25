@@ -69,6 +69,7 @@ from .helper import (
     StepLatencyTracker,
     _coord_int,
     _count_gui_row_band_hits,
+    _update_single_gui_streak,
     _extract_key_tokens,
     _extract_last_click_xy,
     _gui_action_kind,
@@ -2106,8 +2107,8 @@ class VNPTBuilderAgent(BaseAgent):
                             is_5xx = isinstance(exc, InternalServerError) or (
                                 isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
                             )
-                            if (is_rl or is_5xx) and att_v < 2 and rem_try > 15.0:
-                                await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, 2)] + random.uniform(0.2, 0.9))
+                            if (is_rl or is_5xx) and att_v < 2 and rem_try >= 45.0:
+                                await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
                                 continue
                             break
                 return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False
@@ -2649,7 +2650,7 @@ class VNPTBuilderAgent(BaseAgent):
         reload_warned_for_type = -10
         prev_gui_had_clear_or_find = False
         recent_gui_img_sigs: list[str] = []
-        recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
+        recent_gui_states: list[tuple[str, str, tuple[int, int] | None, float | None, bool]] = []
         plan_nudge_sent = False
         blocked_gui_keys: set[str] = set()
         blocked_gui_combos: set[frozenset[str]] = set()
@@ -2845,6 +2846,12 @@ class VNPTBuilderAgent(BaseAgent):
                     keep_images=1,
                     protect_last_image_msgs=last_turn_image_msgs,
                 )
+                _step_extra: dict[str, Any] = {}
+                if context_budget.last_compacted_chars > 0 or context_budget.last_rollup_count > 0:
+                    _step_extra["ctx_compact"] = {
+                        "chars": context_budget.last_compacted_chars,
+                        "rollup": context_budget.last_rollup_count,
+                    }
 
                 active_model, use_pro_effort, force_tool = select_turn_model(
                     models,
@@ -3972,7 +3979,8 @@ class VNPTBuilderAgent(BaseAgent):
                             same_state_hits_g = 0
                             pingpong_hits_g = 0
                             if cur_gui_xy is not None:
-                                for st_img, _, st_xy in recent_gui_states[-10:]:
+                                for _st_entry in recent_gui_states[-10:]:
+                                    st_img, _, st_xy = _st_entry[0], _st_entry[1], _st_entry[2]
                                     if (
                                         st_xy is not None
                                         and abs(cur_gui_xy[0] - st_xy[0]) <= 15
@@ -4175,28 +4183,27 @@ class VNPTBuilderAgent(BaseAgent):
                                         tool_text += "\n(Mẹo cuộn: dùng `action='scroll_stitch'` với `max_scrolls=3` để ghép nhiều khung thành 1 ảnh.)"
                                 else:
                                     scroll_streak = 0
-                                if is_action_g and not is_noop_g and not finalize_mode:
-                                    if not gui_has_mutation:
+                                if is_action_g and not finalize_mode:
+                                    if not is_noop_g and not gui_has_mutation:
                                         gui_explore_steps += 1
-                                    if n_eff_g <= 1:
-                                        single_gui_action_streak += 1
-                                        if len(seq_g) > len(seq_g_eff):
-                                            tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
-                                    else:
-                                        single_gui_action_streak = 0
-                                    if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
+                                    if n_eff_g <= 1 and len(seq_g) > len(seq_g_eff):
+                                        tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
+                                    single_gui_action_streak, _batch_nudge_g = _update_single_gui_streak(
+                                        single_gui_action_streak,
+                                        n_eff_g,
+                                        step_idx,
+                                        is_action=True,
+                                        finalize_mode=False,
+                                    )
+                                    if not is_noop_g and gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
                                         gui_explore_nudged = True
                                         _pol_tip = " Trước hết đọc & ghim `key='policy'` nếu chưa có." if not policy_pinned else ""
                                         last_pacing_nudge = (
                                             f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào.{_pol_tip} "
                                             "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
                                         )
-                                    elif single_gui_action_streak >= 2 and step_idx > 5:
-                                        last_pacing_nudge = (
-                                            f"[CHIẾN LƯỢC CHUỖI]: Đã {single_gui_action_streak} lượt liên tiếp chỉ có `1` thao tác GUI thật/lượt "
-                                            "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
-                                        )
-                                        single_gui_action_streak = 0
+                                    elif _batch_nudge_g:
+                                        last_pacing_nudge = _batch_nudge_g
                                 if is_action_g and _batch_has_blind_select_submit(seq_g_eff):
                                     tool_text += "\n[XÁC MINH CHỌN]: Batch vừa bấm liên tiếp các điểm gần nhau theo chiều dọc (dạng chọn dropdown/menu rồi bấm nút ngay). Đối chiếu trên ảnh giá trị đang hiện trong ô chọn/cột mã đã lưu trước khi chuyển mục (sai thì sửa lại ngay)."
                                 if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g_eff):
@@ -4270,7 +4277,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 recent_gui_img_sigs.append(img_sig)
                                 if len(recent_gui_img_sigs) > 4:
                                     recent_gui_img_sigs.pop(0)
-                                recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_gui_xy))
+                                recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_gui_xy, diff_pct_g, bool(is_noop_g)))
                                 if len(recent_gui_states) > 12:
                                     recent_gui_states.pop(0)
                                 if cur_thumb_g is not None:
@@ -4330,7 +4337,8 @@ class VNPTBuilderAgent(BaseAgent):
                         same_state_hits_x = 0
                         pingpong_hits_x = 0
                         if cur_xy is not None:
-                            for st_img, _, st_xy in recent_gui_states[-10:]:
+                            for _st_entry in recent_gui_states[-10:]:
+                                st_img, _, st_xy = _st_entry[0], _st_entry[1], _st_entry[2]
                                 if (
                                     st_xy is not None
                                     and abs(cur_xy[0] - st_xy[0]) <= 15
@@ -4604,28 +4612,27 @@ class VNPTBuilderAgent(BaseAgent):
                                     tool_text += "\n(Mẹo cuộn: dùng `action='scroll_stitch'` với `max_scrolls=3` để ghép nhiều khung thành 1 ảnh.)"
                             else:
                                 scroll_streak = 0
-                            if is_action and not is_noop_x and not finalize_mode:
-                                if not gui_has_mutation:
+                            if is_action and not finalize_mode:
+                                if not is_noop_x and not gui_has_mutation:
                                     gui_explore_steps += 1
-                                if n_eff_x <= 1:
-                                    single_gui_action_streak += 1
-                                    if len(seq_x) > len(seq_x_eff):
-                                        tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
-                                else:
-                                    single_gui_action_streak = 0
-                                if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
+                                if n_eff_x <= 1 and len(seq_x) > len(seq_x_eff):
+                                    tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
+                                single_gui_action_streak, _batch_nudge_x = _update_single_gui_streak(
+                                    single_gui_action_streak,
+                                    n_eff_x,
+                                    step_idx,
+                                    is_action=True,
+                                    finalize_mode=False,
+                                )
+                                if not is_noop_x and gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
                                     gui_explore_nudged = True
                                     _pol_tip = " Trước hết đọc & ghim `key='policy'` nếu chưa có." if not policy_pinned else ""
                                     last_pacing_nudge = (
                                         f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào.{_pol_tip} "
                                         "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
                                     )
-                                elif single_gui_action_streak >= 2 and step_idx > 5:
-                                    last_pacing_nudge = (
-                                        f"[CHIẾN LƯỢC CHUỖI]: Đã {single_gui_action_streak} lượt liên tiếp chỉ có `1` thao tác GUI thật/lượt "
-                                        "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
-                                    )
-                                    single_gui_action_streak = 0
+                                elif _batch_nudge_x:
+                                    last_pacing_nudge = _batch_nudge_x
                             if is_action and _batch_has_blind_select_submit(seq_x_eff):
                                 tool_text += "\n[XÁC MINH CHỌN]: Batch vừa bấm liên tiếp các điểm gần nhau theo chiều dọc (dạng chọn dropdown/menu rồi bấm nút ngay). Đối chiếu trên ảnh giá trị đang hiện trong ô chọn/cột mã đã lưu trước khi chuyển mục (sai thì sửa lại ngay)."
                             if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x_eff):
@@ -4693,7 +4700,7 @@ class VNPTBuilderAgent(BaseAgent):
                             recent_gui_img_sigs.append(img_sig)
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)
-                            recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_xy))
+                            recent_gui_states.append((last_gui_img_sig or img_sig, call_sig[:40], cur_xy, diff_pct_x, bool(is_noop_x)))
                             if len(recent_gui_states) > 12:
                                 recent_gui_states.pop(0)
                             if cur_xy is not None:
@@ -4956,6 +4963,7 @@ class VNPTBuilderAgent(BaseAgent):
                     observations=traj_obs,
                     prompt_tokens=pt,
                     completion_tokens=ct,
+                    extra=(_step_extra or None),
                 )
 
                 # Single universal pacing/stall observer across all 4 surfaces
@@ -5020,7 +5028,7 @@ class VNPTBuilderAgent(BaseAgent):
                     action_sig=_act_sig,
                 )
                 if _nudge:
-                    last_pacing_nudge = _nudge
+                    last_pacing_nudge = f"{last_pacing_nudge}\n\n{_nudge}" if last_pacing_nudge else _nudge
                     if not _gui_tcs:
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 2)

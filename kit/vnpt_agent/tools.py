@@ -347,7 +347,8 @@ def build_system_prompt(
     if has_web_api:
         kit_lines.append(
             "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
-            "`HttpSession.from_session_file('/app/.session')` (`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
+            "`HttpSession.from_session_file('/app/.session')` (`.cookies`, URL tương đối tự nối theo URL tuyệt đối đầu tiên; "
+            "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
             "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`post_form`/`get_json`/`post_json`."
         )
     parts = [

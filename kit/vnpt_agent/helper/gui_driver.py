@@ -451,26 +451,60 @@ def _extract_last_click_xy(args: dict[str, Any]) -> tuple[int, int] | None:
 
 def _count_gui_row_band_hits(
     cur_xy: tuple[int, int] | None,
-    recent_gui_states: list[tuple[str, str, tuple[int, int] | None]],
+    recent_gui_states: list[tuple[Any, ...]],
     *,
     window: int = 6,
     y_tol: int = 10,
     x_tol: int = 260,
+    max_low_diff_pct: float = 1.0,
 ) -> int:
-    """Detect horizontal click sliding along the same table row (evading +-15px 2D guard)."""
+    """Detect unproductive horizontal click sliding along the same row (low diff / noop).
+
+    Never counts clicks that visibly changed the screen (`diff_pct >= max_low_diff_pct` and not noop),
+    so legitimate horizontal tab or toolbar navigation is never blocked.
+    """
     if cur_xy is None:
         return 0
     hits = 0
     xs: set[int] = {cur_xy[0]}
-    for _, _, st_xy in recent_gui_states[-window:]:
+    for entry in recent_gui_states[-window:]:
+        st_xy = entry[2] if len(entry) >= 3 else None
+        st_diff = entry[3] if len(entry) >= 4 else None
+        st_noop = bool(entry[4]) if len(entry) >= 5 else False
         if (
             st_xy is not None
             and abs(cur_xy[1] - st_xy[1]) <= y_tol
             and abs(cur_xy[0] - st_xy[0]) <= x_tol
         ):
+            if st_diff is not None and st_diff >= max_low_diff_pct and not st_noop:
+                continue
             hits += 1
             xs.add(st_xy[0])
     return hits if len(xs) >= 2 else 0
+
+
+def _update_single_gui_streak(
+    streak: int,
+    n_eff: int,
+    step_idx: int,
+    *,
+    is_action: bool,
+    finalize_mode: bool,
+) -> tuple[int, str]:
+    """Advance/reset single-action GUI streak (even on low-diff/noop clicks) and emit batch nudge."""
+    if not is_action or finalize_mode:
+        return streak, ""
+    if n_eff <= 1:
+        streak += 1
+    else:
+        return 0, ""
+    if streak >= 2 and step_idx > 4:
+        nudge = (
+            f"[CHIẾN LƯỢC CHUỖI]: Đã {streak} lượt liên tiếp chỉ có `1` thao tác GUI thật/lượt "
+            "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
+        )
+        return 0, nudge
+    return streak, ""
 
 
 def _resolve_gui_trace_dir(logs_dir: pathlib.Path | None) -> pathlib.Path | None:
