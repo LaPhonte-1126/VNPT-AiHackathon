@@ -125,6 +125,7 @@ from .gui_driver import (
     _should_soft_block_reload,
     _strip_redundant_screenshots,
     _count_effective_gui_actions,
+    _batch_has_blind_select_submit,
 )
 from .runtime import (
     ActionLog,

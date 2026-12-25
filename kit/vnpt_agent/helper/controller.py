@@ -24,25 +24,34 @@ class StepLatencyTracker:
         self._ewma: float | None = None
         self._samples: list[float] = []
         self._model_samples: dict[str, list[float]] = {}
+        self._model_timeouts: dict[str, int] = {}
 
-    def record_model(self, model_name: str, duration_sec: float) -> None:
+    def record_model(self, model_name: str, duration_sec: float, *, timed_out: bool = False) -> None:
         key = "pro" if "pro" in (model_name or "").lower() else "swift"
         val = max(0.5, min(90.0, float(duration_sec)))
         buf = self._model_samples.setdefault(key, [])
         buf.append(val)
         if len(buf) > self._max_samples:
             del buf[: len(buf) - self._max_samples]
+        if timed_out:
+            self._model_timeouts[key] = min(3, self._model_timeouts.get(key, 0) + 1)
+        elif self._model_timeouts.get(key, 0) > 0:
+            self._model_timeouts[key] -= 1
 
     def llm_cap_for(self, model_name: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
-        """Dynamic per-call timeout derived from measured per-model latency, bounded by budget."""
+        """Dynamic per-call timeout derived from measured per-model latency and recent timeouts."""
         key = "pro" if "pro" in (model_name or "").lower() else "swift"
         buf = self._model_samples.get(key) or []
+        base = 45.0 if key == "pro" else 35.0
         if len(buf) >= 2:
             ordered = sorted(buf)
             p75 = ordered[min(len(ordered) - 1, int(0.75 * (len(ordered) - 1)))]
-            est = max(12.0, min(75.0, max(35.0 if key == "swift" else 45.0, 2.8 * p75)))
+            est = max(12.0, min(75.0, max(base, 2.8 * p75)))
         else:
-            est = 45.0 if key == "pro" else 35.0
+            est = base
+        to_n = self._model_timeouts.get(key, 0)
+        if to_n > 0:
+            est = min(75.0, est + 10.0 * min(2, to_n))
         rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
         return round(min(est, rem_safe), 1)
 

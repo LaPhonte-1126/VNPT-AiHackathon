@@ -9,14 +9,14 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Lập `Hàng đợi` (mã/dòng) + `Chuỗi mẫu` trong `key='plan'` trước khi bấm. "
-        "Dò đúng 1 mục đầu chốt luồng/DB, rồi lặp `N-1` mục bằng `actions=[...]` (>=2 thao tác thật, BỎ `wait`/`screenshot` cuối — harness tự chụp; nhảy URL `ctrl+l`/`Ctrl+F`). "
-        "Quy chế/PDF chỉ đọc 1 lượt rồi ghim `key='policy'`, cấm quay lại. Ghi tăng dần kết quả đã xác minh."
+        "[SKILL gui_api] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Dò 1 mục đầu chốt luồng/DB, lặp `N-1` mục bằng `actions=[...]` "
+        "(>=2 thao tác thật, `URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
+        "Ghim `policy` 1 lần, cấm quay lại. Read-back mã/trạng thái thật."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Lập `Hàng đợi` (mã/dòng) + `Chuỗi mẫu` trong `key='plan'` trước khi bấm. "
-        "Dò đúng 1 mục đầu chốt luồng, rồi lặp `N-1` mục bằng `actions=[{'action':...}]` (>=2 thao tác thật, BỎ `wait`/`screenshot` cuối — harness tự chụp; dùng `Ctrl+F`/URL thay cuộn dò). "
-        "Quy chế/PDF ghim `key='policy'` 1 lần, cấm quay lại. Cấm pkill Xvfb/xóa .X*-lock."
+        "[SKILL x11_gui] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Dò 1 mục đầu, lặp `N-1` mục bằng `actions=[{'action':...}]` "
+        "(>=2 thao tác thật, `URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
+        "Ghim `policy` 1 lần, cấm quay lại. Read-back mã/trạng thái thật. Cấm pkill Xvfb."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "

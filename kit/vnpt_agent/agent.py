@@ -87,6 +87,7 @@ from .helper import (
     _should_soft_block_reload,
     _strip_redundant_screenshots,
     _count_effective_gui_actions,
+    _batch_has_blind_select_submit,
     build_full_output_audit_py,
     compact_with_budget,
     format_audit_for_verifier,
@@ -2741,6 +2742,7 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                     latency_tracker.record_model(orig_model, time.monotonic() - _llm_t0)
                 except asyncio.TimeoutError:
+                    latency_tracker.record_model(orig_model, llm_cap, timed_out=True)
                     resp = None
                     elapsed_after = time.monotonic() - t0
                     rem_after = TASK_SOFT_BUDGET_SEC - elapsed_after
@@ -3761,8 +3763,9 @@ class VNPTBuilderAgent(BaseAgent):
                                         single_gui_action_streak = 0
                                     if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
                                         gui_explore_nudged = True
+                                        _pol_tip = " Trước hết đọc & ghim `key='policy'` nếu chưa có." if not policy_pinned else ""
                                         last_pacing_nudge = (
-                                            f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào. "
+                                            f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào.{_pol_tip} "
                                             "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
                                         )
                                     elif single_gui_action_streak >= 4:
@@ -3771,6 +3774,8 @@ class VNPTBuilderAgent(BaseAgent):
                                             "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
                                         )
                                         single_gui_action_streak = 0
+                                if is_action_g and _batch_has_blind_select_submit(seq_g_eff):
+                                    tool_text += "\n[XÁC MINH CHỌN]: Batch vừa bấm liên tiếp các điểm gần nhau theo chiều dọc (dạng chọn dropdown/menu rồi bấm nút ngay). Đối chiếu trên ảnh giá trị đang hiện trong ô chọn/cột mã đã lưu trước khi chuyển mục (sai thì sửa lại ngay)."
                                 if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g_eff):
                                     last_type_step = step_idx
                                     last_type_submitted = _gui_seq_is_submit_like(seq_g_eff, prev_had_type=False)
@@ -4130,8 +4135,9 @@ class VNPTBuilderAgent(BaseAgent):
                                     single_gui_action_streak = 0
                                 if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
                                     gui_explore_nudged = True
+                                    _pol_tip = " Trước hết đọc & ghim `key='policy'` nếu chưa có." if not policy_pinned else ""
                                     last_pacing_nudge = (
-                                        f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào. "
+                                        f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào.{_pol_tip} "
                                         "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
                                     )
                                 elif single_gui_action_streak >= 4:
@@ -4140,6 +4146,8 @@ class VNPTBuilderAgent(BaseAgent):
                                         "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
                                     )
                                     single_gui_action_streak = 0
+                            if is_action and _batch_has_blind_select_submit(seq_x_eff):
+                                tool_text += "\n[XÁC MINH CHỌN]: Batch vừa bấm liên tiếp các điểm gần nhau theo chiều dọc (dạng chọn dropdown/menu rồi bấm nút ngay). Đối chiếu trên ảnh giá trị đang hiện trong ô chọn/cột mã đã lưu trước khi chuyển mục (sai thì sửa lại ngay)."
                             if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x_eff):
                                 last_type_step = step_idx
                                 last_type_submitted = _gui_seq_is_submit_like(seq_x_eff, prev_had_type=False)

@@ -243,6 +243,33 @@ def _count_effective_gui_actions(seq: list[dict[str, Any]]) -> int:
     )
 
 
+def _batch_has_blind_select_submit(seq: list[dict[str, Any]]) -> bool:
+    """True when a batch clicks >=2 nearby points in the same vertical column (dropdown/select + submit risk)."""
+    if len(seq) < 2:
+        return False
+    prev_xy: tuple[int, int] | None = None
+    for a in seq:
+        if not isinstance(a, dict):
+            prev_xy = None
+            continue
+        act = str(a.get("type") or a.get("action") or "").strip().lower()
+        if act in ("wait", "screenshot"):
+            continue
+        if act == "click" and "x" in a and "y" in a:
+            try:
+                cur_xy = (int(a["x"]), int(a["y"]))
+            except (TypeError, ValueError):
+                prev_xy = None
+                continue
+            if prev_xy is not None:
+                if abs(cur_xy[0] - prev_xy[0]) <= 45 and abs(cur_xy[1] - prev_xy[1]) <= 180:
+                    return True
+            prev_xy = cur_xy
+        else:
+            prev_xy = None
+    return False
+
+
 def _is_only_scroll_gui_call(args: dict[str, Any]) -> bool:
     """True when a GUI call executes only scroll (+ optional wait/screenshot) and not scroll_stitch."""
     seq = _parse_actions_arg(args.get("actions")) or [args]

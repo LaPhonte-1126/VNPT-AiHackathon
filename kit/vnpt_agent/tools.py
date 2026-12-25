@@ -373,7 +373,7 @@ Nguyên tắc cốt lõi:
     if has_x11:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
-    parts.append("8. **Read-back trước `finish`:** đọc lại trạng thái thật (API/UI) sau khi ghi, kiểm tra định dạng/công thức `.xlsx` (không `None`), Unicode NFC, đủ mục theo đề bài. Luôn gọi công cụ mỗi lượt.")
+    parts.append("8. **Read-back trước `finish`:** đọc lại trạng thái thật (API/UI — kiểm đúng cột trạng thái/mã lý do đã lưu, KHÔNG báo theo dự định), kiểm tra định dạng/công thức `.xlsx` (không `None`), Unicode NFC, đủ mục theo đề bài. Luôn gọi công cụ mỗi lượt.")
     return "\n".join(parts)
 
 
