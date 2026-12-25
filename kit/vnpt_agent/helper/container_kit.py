@@ -1,10 +1,7 @@
 """Reusable in-container toolkit and resource-aware helpers for VNPT harness."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
-import re
-from typing import Any
 
 # Uploaded once per container to /tmp/vnpt_kit.py (0 LLM tokens).
 # Pure Python stdlib (openpyxl optional) so it runs in every d1..d6 container.

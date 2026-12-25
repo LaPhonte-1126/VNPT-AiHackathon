@@ -1,43 +1,13 @@
-"""Dual-engine PNG coordinate grid, zoom-crop, click crosshair, dHash, and ROI diff.
-
-Uses Pillow (PIL) for fast decoding/rendering/compositing (~15-35ms on 1280x720) when available,
-and falls back automatically to pure-Python stdlib (pass `use_pil=False` to force fallback).
-"""
+"""Pillow-backed PNG coordinate grid, zoom-crop, click crosshair, dHash, and ROI diff."""
 from __future__ import annotations
 
 import base64
 import io
-import struct
-import zlib
 from typing import Any
 
-try:
-    from PIL import Image, ImageChops, ImageDraw, ImageFont
-
-    _HAS_PIL = True
-except Exception:
-    Image = None  # type: ignore[assignment]
-    ImageChops = None  # type: ignore[assignment]
-    ImageDraw = None  # type: ignore[assignment]
-    ImageFont = None  # type: ignore[assignment]
-    _HAS_PIL = False
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
-
-# Compact 3x5 bitmap font for coordinate ruler labels (digits + 'x').
-_FONT_3X5: dict[str, tuple[str, ...]] = {
-    "0": ("111", "101", "101", "101", "111"),
-    "1": ("010", "110", "010", "010", "111"),
-    "2": ("111", "001", "111", "100", "111"),
-    "3": ("111", "001", "111", "001", "111"),
-    "4": ("101", "101", "111", "001", "001"),
-    "5": ("111", "100", "111", "001", "111"),
-    "6": ("111", "100", "111", "101", "111"),
-    "7": ("111", "001", "001", "010", "010"),
-    "8": ("111", "101", "111", "101", "111"),
-    "9": ("111", "101", "111", "001", "111"),
-    "x": ("101", "101", "010", "101", "101"),
-}
 
 THUMB_W = 64
 THUMB_H = 36
@@ -47,197 +17,27 @@ TILE_ROWS = 9
 HISTORY_MAX = 5
 
 
-def _should_use_pil(use_pil: bool | None) -> bool:
-    if use_pil is None:
-        return _HAS_PIL
-    return bool(use_pil and _HAS_PIL)
-
-
-def _paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa = abs(p - a)
-    pb = abs(p - b)
-    pc = abs(p - c)
-    if pa <= pb and pa <= pc:
-        return a
-    if pb <= pc:
-        return b
-    return c
-
-
-def _unfilter_scanlines(raw_data: bytes, w: int, h: int, bpp: int) -> bytearray | None:
-    stride = w * bpp
-    expected = h * (stride + 1)
-    if len(raw_data) < expected:
-        return None
-    out = bytearray(h * stride)
-    prev_row = bytearray(stride)
-    pos = 0
-    for y in range(h):
-        ftype = raw_data[pos]
-        pos += 1
-        row = bytearray(raw_data[pos : pos + stride])
-        pos += stride
-        if ftype == 1:  # Sub
-            for i in range(bpp, stride):
-                row[i] = (row[i] + row[i - bpp]) & 0xFF
-        elif ftype == 2:  # Up
-            for i in range(stride):
-                row[i] = (row[i] + prev_row[i]) & 0xFF
-        elif ftype == 3:  # Average
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
-        elif ftype == 4:  # Paeth
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                up = prev_row[i]
-                up_left = prev_row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + _paeth(left, up, up_left)) & 0xFF
-        elif ftype != 0:
-            return None
-        dst = y * stride
-        out[dst : dst + stride] = row
-        prev_row = row
-    return out
-
-
-def _decode_png_rgb(raw_bytes: bytes, *, use_pil: bool | None = None) -> tuple[int, int, bytearray] | None:
-    """Decode non-interlaced 8-bit PNG (or any PNG when Pillow is active) to tightly packed RGB bytearray."""
+def _decode_png_rgb(raw_bytes: bytes) -> tuple[int, int, bytearray] | None:
+    """Decode PNG bytes to tightly packed RGB bytearray via Pillow."""
     if not raw_bytes.startswith(_PNG_SIG):
         return None
-    if _should_use_pil(use_pil):
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as im:
-                if im.mode != "RGB":
-                    im = im.convert("RGB")
-                w, h = im.size
-                if w <= 0 or h <= 0 or w * h > 4_000_000:
-                    return None
-                return w, h, bytearray(im.tobytes())
-        except Exception:
-            return None
-
-    pos = 8
-    n = len(raw_bytes)
-    w = h = bit_depth = color_type = interlace = 0
-    idat_parts: list[bytes] = []
-    palette: bytes = b""
-    while pos + 8 <= n:
-        length, ctype = struct.unpack(">I4s", raw_bytes[pos : pos + 8])
-        pos += 8
-        if pos + length + 4 > n:
-            return None
-        chunk = raw_bytes[pos : pos + length]
-        pos += length + 4  # skip CRC
-        if ctype == b"IHDR":
-            if length != 13:
-                return None
-            w, h, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk)
-            if bit_depth != 8 or comp != 0 or flt != 0 or interlace != 0:
-                return None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            if im.mode != "RGB":
+                im = im.convert("RGB")
+            w, h = im.size
             if w <= 0 or h <= 0 or w * h > 4_000_000:
                 return None
-        elif ctype == b"PLTE":
-            palette = chunk
-        elif ctype == b"IDAT":
-            idat_parts.append(chunk)
-        elif ctype == b"IEND":
-            break
-    if not w or not h or not idat_parts:
+            return w, h, bytearray(im.tobytes())
+    except Exception:
         return None
-    try:
-        inflated = zlib.decompress(b"".join(idat_parts))
-    except zlib.error:
-        return None
-
-    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-    bpp = bpp_map.get(color_type)
-    if bpp is None:
-        return None
-    raw_px = _unfilter_scanlines(inflated, w, h, bpp)
-    if raw_px is None:
-        return None
-
-    if color_type == 2:
-        return w, h, raw_px
-    rgb = bytearray(w * h * 3)
-    if color_type == 6:  # RGBA -> RGB
-        rgb[0::3] = raw_px[0::4]
-        rgb[1::3] = raw_px[1::4]
-        rgb[2::3] = raw_px[2::4]
-        return w, h, rgb
-    if color_type == 0:  # Gray
-        rgb[0::3] = raw_px
-        rgb[1::3] = raw_px
-        rgb[2::3] = raw_px
-        return w, h, rgb
-    if color_type == 4:  # Gray + Alpha
-        g = raw_px[0::2]
-        rgb[0::3] = g
-        rgb[1::3] = g
-        rgb[2::3] = g
-        return w, h, rgb
-    if color_type == 3 and palette:  # Indexed palette
-        pal_count = len(palette) // 3
-        j = 0
-        for idx in raw_px:
-            pi = (idx if idx < pal_count else 0) * 3
-            rgb[j] = palette[pi]
-            rgb[j + 1] = palette[pi + 1]
-            rgb[j + 2] = palette[pi + 2]
-            j += 3
-        return w, h, rgb
-    return None
 
 
 def _encode_png_rgb(w: int, h: int, rgb: bytearray | bytes, *, level: int = 1) -> bytes:
-    stride = w * 3
-    raw = bytearray(h * (stride + 1))
-    mv = memoryview(rgb)
-    for y in range(h):
-        dst = y * (stride + 1)
-        raw[dst] = 0
-        src = y * stride
-        raw[dst + 1 : dst + 1 + stride] = mv[src : src + stride]
-    compressed = zlib.compress(raw, level=level)
-
-    def _chunk(ctype: bytes, data: bytes) -> bytes:
-        crc = zlib.crc32(ctype)
-        crc = zlib.crc32(data, crc) & 0xFFFFFFFF
-        return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    return _PNG_SIG + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", compressed) + _chunk(b"IEND", b"")
-
-
-def _compute_thumb(w: int, h: int, rgb: bytearray | bytes, tw: int = THUMB_W, th: int = THUMB_H) -> bytes:
-    """Sample an average-pooled tw x th RGB thumbnail for fast frame-diff computation."""
-    out = bytearray(tw * th * 3)
-    stride = w * 3
-    j = 0
-    for ty in range(th):
-        y0 = (ty * h) // th
-        y1 = max(y0 + 1, ((ty + 1) * h) // th)
-        ys = (y0, (y0 + y1) // 2, y1 - 1) if (y1 - y0) >= 3 else (y0,)
-        for tx in range(tw):
-            x0 = (tx * w) // tw
-            x1 = max(x0 + 1, ((tx + 1) * w) // tw)
-            xs = (x0, (x0 + x1) // 2, x1 - 1) if (x1 - x0) >= 3 else (x0,)
-            sr = sg = sb = cnt = 0
-            for y in ys:
-                roff = y * stride
-                for x in xs:
-                    p = roff + x * 3
-                    sr += rgb[p]
-                    sg += rgb[p + 1]
-                    sb += rgb[p + 2]
-                    cnt += 1
-            out[j] = sr // cnt
-            out[j + 1] = sg // cnt
-            out[j + 2] = sb // cnt
-            j += 3
-    return bytes(out)
+    """Encode RGB buffer to PNG bytes via Pillow."""
+    buf = io.BytesIO()
+    Image.frombytes("RGB", (w, h), bytes(rgb)).save(buf, format="PNG", compress_level=level)
+    return buf.getvalue()
 
 
 def _compute_thumb_pil(im: Any, tw: int = THUMB_W, th: int = THUMB_H) -> bytes:
@@ -245,6 +45,11 @@ def _compute_thumb_pil(im: Any, tw: int = THUMB_W, th: int = THUMB_H) -> bytes:
     if thumb_im.mode != "RGB":
         thumb_im = thumb_im.convert("RGB")
     return thumb_im.tobytes()
+
+
+def _compute_thumb(w: int, h: int, rgb: bytearray | bytes, tw: int = THUMB_W, th: int = THUMB_H) -> bytes:
+    """Resize RGB buffer to a tw x th thumbnail via Pillow."""
+    return _compute_thumb_pil(Image.frombytes("RGB", (w, h), bytes(rgb)), tw=tw, th=th)
 
 
 def compute_dhash64(thumb: bytes | None, tw: int = THUMB_W, th: int = THUMB_H) -> int | None:
@@ -298,57 +103,6 @@ def compute_frame_diff_pct(prev_thumb: bytes | None, cur_thumb: bytes | None, *,
     return round(100.0 * changed / cells, 2)
 
 
-def _blend_px(rgb: bytearray, stride: int, w: int, h: int, x: int, y: int, r: int, g: int, b: int, alpha_num: int, alpha_den: int = 10) -> None:
-    if 0 <= x < w and 0 <= y < h:
-        p = y * stride + x * 3
-        inv = alpha_den - alpha_num
-        rgb[p] = (rgb[p] * inv + r * alpha_num) // alpha_den
-        rgb[p + 1] = (rgb[p + 1] * inv + g * alpha_num) // alpha_den
-        rgb[p + 2] = (rgb[p + 2] * inv + b * alpha_num) // alpha_den
-
-
-def _draw_rect_dark(rgb: bytearray, stride: int, w: int, h: int, x0: int, y0: int, x1: int, y1: int) -> None:
-    x0 = max(0, x0)
-    y0 = max(0, y0)
-    x1 = min(w, x1)
-    y1 = min(h, y1)
-    for y in range(y0, y1):
-        roff = y * stride
-        for x in range(x0, x1):
-            p = roff + x * 3
-            rgb[p] = rgb[p] // 3
-            rgb[p + 1] = rgb[p + 1] // 3
-            rgb[p + 2] = rgb[p + 2] // 3
-
-
-def _draw_label(rgb: bytearray, stride: int, w: int, h: int, x: int, y: int, text: str, scale: int = 1) -> None:
-    """Compact stdlib bitmap label (scale=1 by default to avoid covering edge text/taskbar icons)."""
-    tw = len(text) * 4 * scale + 1
-    th = 5 * scale + 2
-    _draw_rect_dark(rgb, stride, w, h, x - 1, y - 1, x + tw, y + th)
-    cx = x
-    for ch in text:
-        glyph = _FONT_3X5.get(ch)
-        if not glyph:
-            cx += 4 * scale
-            continue
-        for gy, row in enumerate(glyph):
-            for gx, bit in enumerate(row):
-                if bit == "1":
-                    for sy in range(scale):
-                        py = y + gy * scale + sy
-                        if 0 <= py < h:
-                            roff = py * stride
-                            for sx in range(scale):
-                                px = cx + gx * scale + sx
-                                if 0 <= px < w:
-                                    p = roff + px * 3
-                                    rgb[p] = 255
-                                    rgb[p + 1] = 235
-                                    rgb[p + 2] = 0
-        cx += 4 * scale
-
-
 def _extract_roi_bytes(
     w: int,
     h: int,
@@ -382,7 +136,6 @@ def compute_roi_stats(
     cur_roi: tuple[int, int, int, int, bytes] | bytes | None,
     *,
     threshold: int = 12,
-    use_pil: bool | None = None,
 ) -> tuple[float | None, float | None]:
     """Return (diff_pct 0..100, mean_l1 0..255) for an ROI pair."""
     if not prev_roi or not cur_roi:
@@ -401,38 +154,15 @@ def compute_roi_stats(
     n = len(b_prev)
     if n == 0 or n != len(b_cur) or n % 3 != 0:
         return None, None
-
-    if _should_use_pil(use_pil) and rw > 0 and rh > 0 and rw * rh * 3 == n:
-        try:
-            im1 = Image.frombytes("RGB", (rw, rh), bytes(b_prev))
-            im2 = Image.frombytes("RGB", (rw, rh), bytes(b_cur))
-            diff = ImageChops.difference(im1, im2).convert("L")
-            hist = diff.histogram()
-            total_px = rw * rh
-            sum_l1 = sum(val * cnt for val, cnt in enumerate(hist))
-            changed = sum(hist[threshold:])
-            return round(100.0 * changed / total_px, 2), round(sum_l1 / float(total_px), 3)
-        except Exception:
-            pass
-
-    total_px = n // 3
-    byte_step = 3 if total_px <= 6400 else 6
-    thresh3 = threshold * 3
-    changed = 0
-    sampled = 0
-    sum_l1 = 0
-    for i in range(0, n, byte_step):
-        dr = abs(b_prev[i] - b_cur[i])
-        dg = abs(b_prev[i + 1] - b_cur[i + 1])
-        db = abs(b_prev[i + 2] - b_cur[i + 2])
-        s = dr + dg + db
-        sum_l1 += s
-        if s >= thresh3:
-            changed += 1
-        sampled += 1
-    if not sampled:
-        return None, None
-    return round(100.0 * changed / sampled, 2), round(sum_l1 / (sampled * 3.0), 3)
+    if rw <= 0 or rh <= 0 or rw * rh * 3 != n:
+        rw, rh = n // 3, 1
+    im1 = Image.frombytes("RGB", (rw, rh), bytes(b_prev))
+    im2 = Image.frombytes("RGB", (rw, rh), bytes(b_cur))
+    hist = ImageChops.difference(im1, im2).convert("L").histogram()
+    total_px = rw * rh
+    sum_l1 = sum(val * cnt for val, cnt in enumerate(hist))
+    changed = sum(hist[threshold:])
+    return round(100.0 * changed / total_px, 2), round(sum_l1 / float(total_px), 3)
 
 
 def compute_roi_diff_pct(
@@ -440,10 +170,9 @@ def compute_roi_diff_pct(
     cur_roi: tuple[int, int, int, int, bytes] | bytes | None,
     *,
     threshold: int = 12,
-    use_pil: bool | None = None,
 ) -> float | None:
     """Return percentage (0..100) of ROI pixels whose mean RGB delta exceeds threshold."""
-    pct, _ = compute_roi_stats(prev_roi, cur_roi, threshold=threshold, use_pil=use_pil)
+    pct, _ = compute_roi_stats(prev_roi, cur_roi, threshold=threshold)
     return pct
 
 
@@ -683,33 +412,13 @@ def extract_click_roi(
     click_xy: tuple[int, int],
     *,
     radius: int = ROI_RADIUS,
-    use_pil: bool | None = None,
 ) -> tuple[int, int, int, int, bytes] | None:
     """Decode PNG and crop a local square ROI around `click_xy`."""
-    decoded = _decode_png_rgb(raw_bytes, use_pil=use_pil)
+    decoded = _decode_png_rgb(raw_bytes)
     if decoded is None:
         return None
     w, h, rgb = decoded
     return _extract_roi_bytes(w, h, rgb, click_xy, radius=radius)
-
-
-def compute_roi_changed(
-    prev_raw_png: bytes | None,
-    cur_raw_png: bytes | None,
-    click_xy: tuple[int, int] | None,
-    *,
-    radius: int = ROI_RADIUS,
-    threshold: int = 12,
-    min_pct: float = 0.15,
-    use_pil: bool | None = None,
-) -> bool:
-    """Return True if the local ROI around `click_xy` changed meaningfully between two PNG frames."""
-    if not prev_raw_png or not cur_raw_png or click_xy is None:
-        return False
-    prev_roi = extract_click_roi(prev_raw_png, click_xy, radius=radius, use_pil=use_pil)
-    cur_roi = extract_click_roi(cur_raw_png, click_xy, radius=radius, use_pil=use_pil)
-    diff = compute_roi_diff_pct(prev_roi, cur_roi, threshold=threshold, use_pil=use_pil)
-    return diff is not None and diff >= min_pct
 
 
 def crop_png_region(
@@ -718,73 +427,30 @@ def crop_png_region(
     y: int,
     w: int,
     h: int,
-    *,
-    use_pil: bool | None = None,
 ) -> tuple[bytes, tuple[int, int, int, int], bool]:
     """Crop a 1:1 native-resolution region `(x, y, w, h)` from PNG bytes with safe bounds clamping.
 
     Returns `(cropped_png_bytes, (x0, y0, x1, y1), ok)`.
     """
-    if not png_bytes or not png_bytes.startswith(_PNG_SIG):
+    if not png_bytes or not png_bytes.startswith(_PNG_SIG) or int(w) <= 0 or int(h) <= 0:
         return png_bytes, (0, 0, 0, 0), False
-    if int(w) <= 0 or int(h) <= 0:
+    try:
+        with Image.open(io.BytesIO(png_bytes)) as im:
+            iw, ih = im.size
+            if iw <= 0 or ih <= 0:
+                return png_bytes, (0, 0, 0, 0), False
+            x0 = max(0, min(iw - 1, int(x)))
+            y0 = max(0, min(ih - 1, int(y)))
+            x1 = max(x0 + 1, min(iw, int(x) + int(w)))
+            y1 = max(y0 + 1, min(ih, int(y) + int(h)))
+            buf = io.BytesIO()
+            im.crop((x0, y0, x1, y1)).save(buf, format="PNG", compress_level=1)
+            return buf.getvalue(), (x0, y0, x1, y1), True
+    except Exception:
         return png_bytes, (0, 0, 0, 0), False
 
-    if _should_use_pil(use_pil):
-        try:
-            with Image.open(io.BytesIO(png_bytes)) as im:
-                iw, ih = im.size
-                if iw <= 0 or ih <= 0:
-                    return png_bytes, (0, 0, 0, 0), False
-                x0 = max(0, min(iw - 1, int(x)))
-                y0 = max(0, min(ih - 1, int(y)))
-                x1 = max(x0 + 1, min(iw, int(x) + int(w)))
-                y1 = max(y0 + 1, min(ih, int(y) + int(h)))
-                cropped = im.crop((x0, y0, x1, y1))
-                buf = io.BytesIO()
-                cropped.save(buf, format="PNG", compress_level=1)
-                return buf.getvalue(), (x0, y0, x1, y1), True
-        except Exception:
-            pass
 
-    decoded = _decode_png_rgb(png_bytes, use_pil=False)
-    if decoded is None:
-        return png_bytes, (0, 0, 0, 0), False
-    iw, ih, rgb = decoded
-    x0 = max(0, min(iw - 1, int(x)))
-    y0 = max(0, min(ih - 1, int(y)))
-    x1 = max(x0 + 1, min(iw, int(x) + int(w)))
-    y1 = max(y0 + 1, min(ih, int(y) + int(h)))
-    cw = x1 - x0
-    ch = y1 - y0
-    stride = iw * 3
-    row_len = cw * 3
-    out_rgb = bytearray(ch * row_len)
-    mv = memoryview(rgb)
-    dst = 0
-    for row_y in range(y0, y1):
-        src = row_y * stride + x0 * 3
-        out_rgb[dst : dst + row_len] = mv[src : src + row_len]
-        dst += row_len
-    return _encode_png_rgb(cw, ch, out_rgb, level=1), (x0, y0, x1, y1), True
-
-
-def _draw_crosshair(rgb: bytearray, stride: int, w: int, h: int, cx: int, cy: int) -> None:
-    # Hollow square ring (radius 10px) + 4 outer ticks (8..22px); center 0..7px stays untouched.
-    for d in range(8, 23):
-        _blend_px(rgb, stride, w, h, cx + d, cy, 255, 25, 25, 9, 10)
-        _blend_px(rgb, stride, w, h, cx - d, cy, 255, 25, 25, 9, 10)
-        _blend_px(rgb, stride, w, h, cx, cy + d, 255, 25, 25, 9, 10)
-        _blend_px(rgb, stride, w, h, cx, cy - d, 255, 25, 25, 9, 10)
-    for dx in range(-10, 11):
-        _blend_px(rgb, stride, w, h, cx + dx, cy - 10, 255, 25, 25, 9, 10)
-        _blend_px(rgb, stride, w, h, cx + dx, cy + 10, 255, 25, 25, 9, 10)
-    for dy in range(-9, 10):
-        _blend_px(rgb, stride, w, h, cx - 10, cy + dy, 255, 25, 25, 9, 10)
-        _blend_px(rgb, stride, w, h, cx + 10, cy + dy, 255, 25, 25, 9, 10)
-
-
-def _overlay_pil(
+def overlay_png_grid(
     raw_bytes: bytes,
     *,
     click_xy: tuple[int, int] | None = None,
@@ -794,18 +460,16 @@ def _overlay_pil(
     roi_diff_out: list[float] | None = None,
     roi_stats_out: list[tuple[float, float]] | None = None,
     roi_radius: int = ROI_RADIUS,
-) -> tuple[bytes, int, int, bytes | None, bool] | None:
+) -> tuple[bytes, int, int, bytes | None, bool]:
+    """Overlay a subtle 100px coordinate grid, compact border-only yellow labels, and hollow red click crosshair."""
     try:
         with Image.open(io.BytesIO(raw_bytes)) as src:
-            if src.mode != "RGB":
-                im = src.convert("RGB")
-            else:
-                im = src.copy()
+            im = src.convert("RGB") if src.mode != "RGB" else src.copy()
     except Exception:
-        return None
+        return raw_bytes, 0, 0, None, False
     w, h = im.size
     if w <= 0 or h <= 0 or w * h > 4_000_000:
-        return None
+        return raw_bytes, 0, 0, None, False
 
     thumb = _compute_thumb_pil(im)
     need_rgb_bytes = (
@@ -819,7 +483,7 @@ def _overlay_pil(
             if pw == w and ph == h:
                 prev_roi = _extract_roi_bytes(w, h, prgb, click_xy, radius=roi_radius)
                 cur_roi = _extract_roi_bytes(w, h, rgb_bytes, click_xy, radius=roi_radius)
-                rd, rl1 = compute_roi_stats(prev_roi, cur_roi, use_pil=True)
+                rd, rl1 = compute_roi_stats(prev_roi, cur_roi)
                 if rd is not None and roi_diff_out is not None:
                     roi_diff_out.append(rd)
                 if rd is not None and rl1 is not None and roi_stats_out is not None:
@@ -827,11 +491,9 @@ def _overlay_pil(
         if frame_out is not None:
             frame_out.append((w, h, rgb_bytes))
 
-    # Draw semi-transparent cyan grid + compact border labels + hollow red crosshair directly on RGB image
-    # (avoids allocating a full-frame 1280x720 RGBA overlay + alpha_composite copy).
     draw = ImageDraw.Draw(im, "RGBA")
     font = ImageFont.load_default()
-    grid_color = (0, 140, 255, 56)  # ~22% alpha
+    grid_color = (0, 140, 255, 56)
     label_bg = (0, 0, 0, 155)
     label_fg = (255, 235, 0, 255)
     tick_color = (255, 220, 0, 178)
@@ -881,100 +543,6 @@ def _overlay_pil(
     return buf.getvalue(), w, h, thumb, True
 
 
-def overlay_png_grid(
-    raw_bytes: bytes,
-    *,
-    click_xy: tuple[int, int] | None = None,
-    step: int = 100,
-    prev_frame: tuple[int, int, bytes] | None = None,
-    frame_out: list[tuple[int, int, bytes]] | None = None,
-    roi_diff_out: list[float] | None = None,
-    roi_stats_out: list[tuple[float, float]] | None = None,
-    roi_radius: int = ROI_RADIUS,
-    use_pil: bool | None = None,
-) -> tuple[bytes, int, int, bytes | None, bool]:
-    """Overlay a subtle 100px coordinate grid, compact border-only yellow labels, and hollow red click crosshair.
-
-    Returns (out_png_bytes, width, height, thumb_bytes, overlaid_ok).
-    Optional `prev_frame`/`frame_out`/`roi_diff_out`/`roi_stats_out` reuse the single decoded RGB buffer.
-    """
-    if _should_use_pil(use_pil):
-        pil_res = _overlay_pil(
-            raw_bytes,
-            click_xy=click_xy,
-            step=step,
-            prev_frame=prev_frame,
-            frame_out=frame_out,
-            roi_diff_out=roi_diff_out,
-            roi_stats_out=roi_stats_out,
-            roi_radius=roi_radius,
-        )
-        if pil_res is not None:
-            return pil_res
-
-    decoded = _decode_png_rgb(raw_bytes, use_pil=False)
-    if decoded is None:
-        return raw_bytes, 0, 0, None, False
-    w, h, rgb = decoded
-    thumb = _compute_thumb(w, h, rgb)
-    if (roi_diff_out is not None or roi_stats_out is not None) and prev_frame is not None and click_xy is not None:
-        pw, ph, prgb = prev_frame
-        if pw == w and ph == h:
-            prev_roi = _extract_roi_bytes(w, h, prgb, click_xy, radius=roi_radius)
-            cur_roi = _extract_roi_bytes(w, h, rgb, click_xy, radius=roi_radius)
-            rd, rl1 = compute_roi_stats(prev_roi, cur_roi, use_pil=False)
-            if rd is not None and roi_diff_out is not None:
-                roi_diff_out.append(rd)
-            if rd is not None and rl1 is not None and roi_stats_out is not None:
-                roi_stats_out.append((rd, rl1))
-    if frame_out is not None:
-        frame_out.append((w, h, bytes(rgb)))
-    stride = w * 3
-
-    for x in range(step, w, step):
-        for y in range(h):
-            p = y * stride + x * 3
-            rgb[p] = (rgb[p] * 78) // 100
-            rgb[p + 1] = (rgb[p + 1] * 78 + 140 * 22) // 100
-            rgb[p + 2] = (rgb[p + 2] * 78 + 255 * 22) // 100
-        _draw_label(rgb, stride, w, h, x + 2, 1, str(x), scale=1)
-        if h >= 300:
-            _draw_label(rgb, stride, w, h, x + 2, h - 8, str(x), scale=1)
-
-    for y in range(step, h, step):
-        roff = y * stride
-        for x in range(w):
-            p = roff + x * 3
-            rgb[p] = (rgb[p] * 78) // 100
-            rgb[p + 1] = (rgb[p + 1] * 78 + 140 * 22) // 100
-            rgb[p + 2] = (rgb[p + 2] * 78 + 255 * 22) // 100
-        _draw_label(rgb, stride, w, h, 1, y + 2, str(y), scale=1)
-        if w >= 400:
-            lbl = str(y)
-            _draw_label(rgb, stride, w, h, w - (len(lbl) * 4 + 2), y + 2, lbl, scale=1)
-
-    half = step // 2
-    if half >= 25:
-        for x in range(half, w, step):
-            for y in range(0, min(8, h)):
-                _blend_px(rgb, stride, w, h, x, y, 255, 220, 0, 7, 10)
-            for y in range(max(0, h - 8), h):
-                _blend_px(rgb, stride, w, h, x, y, 255, 220, 0, 7, 10)
-        for y in range(half, h, step):
-            for x in range(0, min(8, w)):
-                _blend_px(rgb, stride, w, h, x, y, 255, 220, 0, 7, 10)
-            for x in range(max(0, w - 8), w):
-                _blend_px(rgb, stride, w, h, x, y, 255, 220, 0, 7, 10)
-
-    if click_xy is not None:
-        cx, cy = int(click_xy[0]), int(click_xy[1])
-        if 0 <= cx < w and 0 <= cy < h:
-            _draw_crosshair(rgb, stride, w, h, cx, cy)
-
-    out_bytes = _encode_png_rgb(w, h, rgb, level=1)
-    return out_bytes, w, h, thumb, True
-
-
 def overlay_data_url_grid(
     data_url: str,
     *,
@@ -985,7 +553,6 @@ def overlay_data_url_grid(
     roi_diff_out: list[float] | None = None,
     roi_stats_out: list[tuple[float, float]] | None = None,
     roi_radius: int = ROI_RADIUS,
-    use_pil: bool | None = None,
 ) -> tuple[str, int, int, bytes | None, bool]:
     """Apply `overlay_png_grid` to a `data:image/png;base64,...` URL."""
     prefix = "data:image/png;base64,"
@@ -1004,7 +571,6 @@ def overlay_data_url_grid(
         roi_diff_out=roi_diff_out,
         roi_stats_out=roi_stats_out,
         roi_radius=roi_radius,
-        use_pil=use_pil,
     )
     if not ok:
         return data_url, w, h, thumb, False
@@ -1016,66 +582,38 @@ def stitch_scroll_frames(
     frames: list[bytes],
     *,
     max_height: int = 2160,
-    use_pil: bool | None = None,
 ) -> tuple[bytes, int, int, bool]:
-    """Stitch 1..4 scroll screenshots into one readable image (no grid overlay).
-
-    - 1 frame: returns the frame as-is.
-    - 2 frames: vertical stack scaled to fit `max_height`.
-    - 3-4 frames: balanced 2x2 grid with crisp P1..P4 corner labels for VLM legibility.
-    Falls back to returning the last frame when Pillow is unavailable.
-    """
-    valid = [f for f in frames if f and f.startswith(_PNG_SIG)]
+    """Stitch 1..4 scroll screenshots into one readable image (no grid overlay)."""
+    valid = [f for f in frames if f and f.startswith(_PNG_SIG)][:4]
     if not valid:
         return b"", 0, 0, False
-    valid = valid[:4]
     if len(valid) == 1:
-        if _should_use_pil(use_pil):
-            try:
-                with Image.open(io.BytesIO(valid[0])) as im0:
-                    return valid[0], im0.size[0], im0.size[1], True
-            except Exception:
-                pass
-        return valid[0], 0, 0, True
-
-    if not _should_use_pil(use_pil):
-        return valid[-1], 0, 0, False
-
+        try:
+            with Image.open(io.BytesIO(valid[0])) as im0:
+                return valid[0], im0.size[0], im0.size[1], True
+        except Exception:
+            return valid[0], 0, 0, True
     try:
-        imgs: list[Any] = []
+        imgs = []
         for raw in valid:
             with Image.open(io.BytesIO(raw)) as im:
                 imgs.append(im.convert("RGB"))
         w0, h0 = imgs[0].size
-        n = len(imgs)
-        if n == 2:
-            cols, rows = 1, 2
-            canvas_w = w0
-            canvas_h = h0 * 2
-        else:
-            cols, rows = 2, 2
-            canvas_w = w0 * 2
-            canvas_h = h0 * 2
-
-        scale = 1.0
-        if canvas_h > max_height:
-            scale = min(scale, max_height / float(canvas_h))
+        cols, rows = (1, 2) if len(imgs) == 2 else (2, 2)
+        canvas_h = h0 * rows
+        scale = min(1.0, max_height / float(canvas_h)) if canvas_h > max_height else 1.0
         tw = max(1, int(w0 * scale))
         th = max(1, int(h0 * scale))
-        out_w = tw * cols
-        out_h = th * rows
+        out_w, out_h = tw * cols, th * rows
         canvas = Image.new("RGB", (out_w, out_h), (24, 24, 24))
         draw = ImageDraw.Draw(canvas)
         font = ImageFont.load_default()
         for idx, im in enumerate(imgs):
-            r = idx // cols
-            c = idx % cols
             tile = im if im.size == (tw, th) else im.resize((tw, th), Image.BILINEAR)
-            ox, oy = c * tw, r * th
+            ox, oy = (idx % cols) * tw, (idx // cols) * th
             canvas.paste(tile, (ox, oy))
-            lbl = f"P{idx + 1}"
             draw.rectangle([ox + 2, oy + 2, ox + 26, oy + 16], fill=(0, 0, 0))
-            draw.text((ox + 6, oy + 3), lbl, fill=(255, 235, 0), font=font)
+            draw.text((ox + 6, oy + 3), f"P{idx + 1}", fill=(255, 235, 0), font=font)
         buf = io.BytesIO()
         canvas.save(buf, format="PNG", compress_level=1)
         return buf.getvalue(), out_w, out_h, True
@@ -1089,20 +627,14 @@ def check_batch_surprise(
     prev_xy: tuple[int, int] | None = None,
     *,
     expect_nav: bool = False,
-    use_pil: bool | None = None,
 ) -> tuple[bool, str]:
-    """Detect surprise state during multi-step GUI batch execution (Abort-on-Surprise).
-
-    Returns `(should_abort, reason)`:
-      - `no_change`: screen stayed frozen (`mean_l1 < 0.2` and `roi_changed_frac_full < 0.005`).
-      - `unexpected_modal`: large sudden center change (`diff >= 18%`) when not expecting page nav.
-    """
+    """Detect surprise state during multi-step GUI batch execution (Abort-on-Surprise)."""
     if not prev_png or not cur_png:
         return False, ""
     if prev_png == cur_png:
         return True, "no_change(identical)"
-    d1 = _decode_png_rgb(prev_png, use_pil=use_pil)
-    d2 = _decode_png_rgb(cur_png, use_pil=use_pil)
+    d1 = _decode_png_rgb(prev_png)
+    d2 = _decode_png_rgb(cur_png)
     if d1 is None or d2 is None:
         return False, ""
     w1, h1, rgb1 = d1
@@ -1117,7 +649,7 @@ def check_batch_surprise(
     if prev_xy is not None:
         r1 = _extract_roi_bytes(w1, h1, rgb1, prev_xy, radius=ROI_RADIUS)
         r2 = _extract_roi_bytes(w2, h2, rgb2, prev_xy, radius=ROI_RADIUS)
-        rd, _ = compute_roi_stats(r1, r2, use_pil=use_pil)
+        rd, _ = compute_roi_stats(r1, r2)
         roi_frac = (rd or 0.0) / 100.0
     if mean_l1 < 0.2 and roi_frac < 0.005:
         return True, f"no_change(l1={mean_l1:.2f},roi={roi_frac * 100:.2f}%)"

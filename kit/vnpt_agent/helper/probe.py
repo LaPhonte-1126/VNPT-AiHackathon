@@ -5,8 +5,6 @@ import ast
 import re
 from typing import Any
 
-from .config import TASK_SOFT_BUDGET_SEC
-
 ENV_PROBE_CMD = (
     "ls -la /app && ls -la /app/files 2>/dev/null || true; "
     "echo '___VNPT_ENV___'; "

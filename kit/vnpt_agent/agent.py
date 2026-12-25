@@ -64,15 +64,10 @@ from .helper import (
     VNPT_KIT_PY,
     ActionLog,
     ContextBudget,
-    OutputReport,
     ProgressTracker,
     StepLatencyTracker,
-    _GUI_KEY_ALIASES,
-    _NAV_KEYS,
-    _X11_KEY_ALIASES,
     _coord_int,
     _count_gui_row_band_hits,
-    _extract_key_tokens,
     _extract_last_click_xy,
     _gui_action_kind,
     _gui_seq_ends_with_clear_or_find,
@@ -81,7 +76,6 @@ from .helper import (
     _gui_seq_is_submit_like,
     _gui_type_needs_clear_hint,
     _is_gui_mutating_seq,
-    _is_gui_nav_action,
     _is_only_scroll_gui_call,
     _normalize_keys_arg,
     _normalize_x11_key,
@@ -91,7 +85,6 @@ from .helper import (
     _save_gui_trace,
     _should_soft_block_reload,
     _strip_redundant_screenshots,
-    budget_zone,
     build_full_output_audit_py,
     compact_with_budget,
     format_audit_for_verifier,
@@ -109,23 +102,16 @@ from .helper import (
     _checkpoint_prompt,
     _compact_messages,
     _copy_message_shallow,
-    _detect_image_mime,
     _error_hint,
     _estimate_chars,
     _extract_expected_outputs,
     _extract_pdf_paths,
-    _extract_probe_files,
-    _extract_probe_hosts,
-    _extract_probe_schema,
-    _extract_probe_surfaces,
     _format_env_probe,
     _format_transcript_entry,
     _head_tail,
     _is_protected_path,
-    _is_soft_api_error,
     _is_soft_html_or_api_error,
     _is_truncated_v4,
-    _mutation_fingerprint_v4,
     _pick_models,
     _result_gist,
     _safe_int,
@@ -160,7 +146,7 @@ from .helper import (
     should_run_red_team,
     stitch_scroll_frames,
 )
-from .tools import SYSTEM_PROMPT, TOOL_SCHEMAS, build_system_prompt
+from .tools import TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
 
 
@@ -213,11 +199,6 @@ def _format_budget_line(
     """Delegate to universal proportional `helper.runtime.format_budget_line`."""
     _ = is_gui
     return _rt_format_budget_line(step_idx, elapsed, soft_budget=soft_budget, max_steps=target_steps)
-
-
-def _format_gui_budget_line(step_idx: int, elapsed: float, *, target_steps: int = 28, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:
-    """Backward-compatible GUI alias for `_format_budget_line`."""
-    return _format_budget_line(step_idx, elapsed, is_gui=True, target_steps=target_steps, soft_budget=soft_budget)
 
 
 class VNPTBuilderAgent(BaseAgent):
@@ -342,6 +323,78 @@ class VNPTBuilderAgent(BaseAgent):
             return data_url, info
         return await self._read_image_data_url(env, read_path, max_dim=max_dim)
 
+    async def _run_scroll_stitch(
+        self,
+        runner: Any,
+        scroll_action: dict[str, Any],
+        *,
+        max_scrolls: int,
+        raw_hash_out: list[str] | None = None,
+        thumb_out: list[bytes] | None = None,
+        frame_out: list[tuple[int, int, bytes]] | None = None,
+        raw_bytes_out: list[bytes] | None = None,
+        stitch_bytes_out: list[bytes] | None = None,
+    ) -> tuple[str, str | None]:
+        """Shared scroll-and-stitch capture loop for both X11 and gui_desktop."""
+        frames_b: list[bytes] = []
+        prev_raw_st: bytes | None = None
+        last_hash_st: list[str] = []
+        last_thumb_st: list[bytes] = []
+        last_frame_st: list[tuple[int, int, bytes]] = []
+        for sc_i in range(max_scrolls + 1):
+            if sc_i > 0:
+                await runner({"actions": [scroll_action, {"action": "wait", "type": "wait", "seconds": 0.35}], "take_screenshot": False})
+            shot_raw_list: list[bytes] = []
+            shot_hash_list: list[str] = []
+            shot_thumb_list: list[bytes] = []
+            shot_frame_list: list[tuple[int, int, bytes]] = []
+            await runner(
+                {"action": "screenshot", "take_screenshot": True},
+                raw_hash_out=shot_hash_list,
+                thumb_out=shot_thumb_list,
+                frame_out=shot_frame_list,
+                raw_bytes_out=shot_raw_list,
+            )
+            cur_b = shot_raw_list[-1] if shot_raw_list else None
+            if not cur_b:
+                break
+            if prev_raw_st is not None:
+                ab, _ = check_batch_surprise(prev_raw_st, cur_b, expect_nav=True)
+                if ab:
+                    break
+            frames_b.append(cur_b)
+            prev_raw_st = cur_b
+            if shot_hash_list:
+                last_hash_st = [shot_hash_list[-1]]
+            if shot_thumb_list:
+                last_thumb_st = [shot_thumb_list[-1]]
+            if shot_frame_list:
+                last_frame_st = [shot_frame_list[-1]]
+        stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
+        if frames_b:
+            if raw_hash_out is not None:
+                raw_hash_out.append(last_hash_st[-1] if last_hash_st else hashlib.sha256(frames_b[-1]).hexdigest()[:16])
+            if thumb_out is not None:
+                if last_thumb_st:
+                    thumb_out.append(last_thumb_st[-1])
+                else:
+                    from .helper.png_grid import _compute_thumb, _decode_png_rgb
+                    _dec = _decode_png_rgb(frames_b[-1])
+                    if _dec is not None:
+                        _th = _compute_thumb(_dec[0], _dec[1], _dec[2])
+                        if _th is not None:
+                            thumb_out.append(_th)
+            if frame_out is not None and last_frame_st:
+                frame_out.append(last_frame_st[-1])
+            if raw_bytes_out is not None:
+                raw_bytes_out.append(frames_b[-1])
+        if sok and stitched_b:
+            if stitch_bytes_out is not None:
+                stitch_bytes_out.append(stitched_b)
+            st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
+            return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
+        return "scroll_stitch lỗi: không chụp được khung hình.", None
+
     async def _run_x11_gui(
         self,
         env: BaseEnvironment,
@@ -365,73 +418,23 @@ class VNPTBuilderAgent(BaseAgent):
         if len(seq) == 1 and str(seq[0].get("action") or seq[0].get("type") or "").strip().lower() == "scroll_stitch":
             max_scrolls = max(1, min(_coord_int(seq[0].get("max_scrolls"), 3), 4))
             dy_st = _coord_int(seq[0].get("dy"), -8) or -8
-            sx = _coord_int(seq[0].get("x"), 640)
-            sy = _coord_int(seq[0].get("y"), 360)
-            sc_clicks = max(1, min(abs(dy_st), 10))
-            frames_b: list[bytes] = []
-            prev_raw_st: bytes | None = None
-            last_hash_st: list[str] = []
-            last_thumb_st: list[bytes] = []
-            last_frame_st: list[tuple[int, int, bytes]] = []
-            for sc_i in range(max_scrolls + 1):
-                if sc_i > 0:
-                    await self._run_x11_gui(
-                        env,
-                        {"actions": [{"action": "scroll", "x": sx, "y": sy, "scroll_dir": "down" if dy_st < 0 else "up", "scroll_clicks": sc_clicks}, {"action": "wait", "seconds": 0.35}], "take_screenshot": False},
-                        display=display,
-                    )
-                shot_raw_list: list[bytes] = []
-                shot_hash_list: list[str] = []
-                shot_thumb_list: list[bytes] = []
-                shot_frame_list: list[tuple[int, int, bytes]] = []
-                await self._run_x11_gui(
-                    env,
-                    {"action": "screenshot", "take_screenshot": True},
-                    display=display,
-                    raw_hash_out=shot_hash_list,
-                    thumb_out=shot_thumb_list,
-                    frame_out=shot_frame_list,
-                    raw_bytes_out=shot_raw_list,
-                )
-                cur_b = shot_raw_list[-1] if shot_raw_list else None
-                if not cur_b:
-                    break
-                if prev_raw_st is not None:
-                    ab, _ = check_batch_surprise(prev_raw_st, cur_b, expect_nav=True)
-                    if ab:
-                        break
-                frames_b.append(cur_b)
-                prev_raw_st = cur_b
-                if shot_hash_list:
-                    last_hash_st = [shot_hash_list[-1]]
-                if shot_thumb_list:
-                    last_thumb_st = [shot_thumb_list[-1]]
-                if shot_frame_list:
-                    last_frame_st = [shot_frame_list[-1]]
-            stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
-            if frames_b:
-                if raw_hash_out is not None:
-                    raw_hash_out.append(last_hash_st[-1] if last_hash_st else hashlib.sha256(frames_b[-1]).hexdigest()[:16])
-                if thumb_out is not None:
-                    if last_thumb_st:
-                        thumb_out.append(last_thumb_st[-1])
-                    else:
-                        from .helper.png_grid import _compute_thumb, _decode_png_rgb
-                        _dec = _decode_png_rgb(frames_b[-1])
-                        if _dec is not None:
-                            _th = _compute_thumb(_dec[0], _dec[1], _dec[2])
-                            if _th is not None:
-                                thumb_out.append(_th)
-                if frame_out is not None and last_frame_st:
-                    frame_out.append(last_frame_st[-1])
-                if raw_bytes_out is not None:
-                    raw_bytes_out.append(frames_b[-1])
-            if sok and stitched_b:
-                if stitch_bytes_out is not None:
-                    stitch_bytes_out.append(stitched_b)
-                st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
-                return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
-            return "scroll_stitch lỗi: không chụp được khung hình.", None
+            scroll_act = {
+                "action": "scroll",
+                "x": _coord_int(seq[0].get("x"), 640),
+                "y": _coord_int(seq[0].get("y"), 360),
+                "scroll_dir": "down" if dy_st < 0 else "up",
+                "scroll_clicks": max(1, min(abs(dy_st), 10)),
+            }
+            return await self._run_scroll_stitch(
+                lambda a, **kw: self._run_x11_gui(env, a, display=display, **kw),
+                scroll_act,
+                max_scrolls=max_scrolls,
+                raw_hash_out=raw_hash_out,
+                thumb_out=thumb_out,
+                frame_out=frame_out,
+                raw_bytes_out=raw_bytes_out,
+                stitch_bytes_out=stitch_bytes_out,
+            )
 
         take_shot = bool(args.get("take_screenshot", True))
         seq = _strip_redundant_screenshots(seq, take_shot)
@@ -723,72 +726,23 @@ class VNPTBuilderAgent(BaseAgent):
         seq = _parse_actions_arg(args.get("actions")) or [args]
         if len(seq) == 1 and str(seq[0].get("type") or seq[0].get("action") or "").strip().lower() == "scroll_stitch":
             max_scrolls = max(1, min(_coord_int(seq[0].get("max_scrolls"), 3), 4))
-            dy_st = _coord_int(seq[0].get("dy"), -8) or -8
-            dy_st = max(-10, min(10, dy_st))
-            sx = _coord_int(seq[0].get("x"), 640)
-            sy = _coord_int(seq[0].get("y"), 360)
-            frames_b: list[bytes] = []
-            prev_raw_st: bytes | None = None
-            last_hash_st: list[str] = []
-            last_thumb_st: list[bytes] = []
-            last_frame_st: list[tuple[int, int, bytes]] = []
-            for sc_i in range(max_scrolls + 1):
-                if sc_i > 0:
-                    await self._run_gui_desktop(
-                        env,
-                        {"actions": [{"type": "scroll", "x": sx, "y": sy, "dy": dy_st}, {"type": "wait", "seconds": 0.35}], "take_screenshot": False},
-                    )
-                shot_raw_list: list[bytes] = []
-                shot_hash_list: list[str] = []
-                shot_thumb_list: list[bytes] = []
-                shot_frame_list: list[tuple[int, int, bytes]] = []
-                await self._run_gui_desktop(
-                    env,
-                    {"action": "screenshot", "take_screenshot": True},
-                    raw_hash_out=shot_hash_list,
-                    thumb_out=shot_thumb_list,
-                    frame_out=shot_frame_list,
-                    raw_bytes_out=shot_raw_list,
-                )
-                cur_b = shot_raw_list[-1] if shot_raw_list else None
-                if not cur_b:
-                    break
-                if prev_raw_st is not None:
-                    ab, _ = check_batch_surprise(prev_raw_st, cur_b, expect_nav=True)
-                    if ab:
-                        break
-                frames_b.append(cur_b)
-                prev_raw_st = cur_b
-                if shot_hash_list:
-                    last_hash_st = [shot_hash_list[-1]]
-                if shot_thumb_list:
-                    last_thumb_st = [shot_thumb_list[-1]]
-                if shot_frame_list:
-                    last_frame_st = [shot_frame_list[-1]]
-            stitched_b, sw, sh, sok = stitch_scroll_frames(frames_b)
-            if frames_b:
-                if raw_hash_out is not None:
-                    raw_hash_out.append(last_hash_st[-1] if last_hash_st else hashlib.sha256(frames_b[-1]).hexdigest()[:16])
-                if thumb_out is not None:
-                    if last_thumb_st:
-                        thumb_out.append(last_thumb_st[-1])
-                    else:
-                        from .helper.png_grid import _compute_thumb, _decode_png_rgb
-                        _dec = _decode_png_rgb(frames_b[-1])
-                        if _dec is not None:
-                            _th = _compute_thumb(_dec[0], _dec[1], _dec[2])
-                            if _th is not None:
-                                thumb_out.append(_th)
-                if frame_out is not None and last_frame_st:
-                    frame_out.append(last_frame_st[-1])
-                if raw_bytes_out is not None:
-                    raw_bytes_out.append(frames_b[-1])
-            if sok and stitched_b:
-                if stitch_bytes_out is not None:
-                    stitch_bytes_out.append(stitched_b)
-                st_url = "data:image/png;base64," + base64.b64encode(stitched_b).decode("ascii")
-                return f"scroll_stitch OK ({len(frames_b)} khung ghép -> {sw}x{sh}, không lưới để đọc rõ chữ).", st_url
-            return "scroll_stitch lỗi: không chụp được khung hình.", None
+            dy_st = max(-10, min(10, _coord_int(seq[0].get("dy"), -8) or -8))
+            scroll_act = {
+                "type": "scroll",
+                "x": _coord_int(seq[0].get("x"), 640),
+                "y": _coord_int(seq[0].get("y"), 360),
+                "dy": dy_st,
+            }
+            return await self._run_scroll_stitch(
+                lambda a, **kw: self._run_gui_desktop(env, a, **kw),
+                scroll_act,
+                max_scrolls=max_scrolls,
+                raw_hash_out=raw_hash_out,
+                thumb_out=thumb_out,
+                frame_out=frame_out,
+                raw_bytes_out=raw_bytes_out,
+                stitch_bytes_out=stitch_bytes_out,
+            )
 
         take_shot = bool(args.get("take_screenshot", True))
         seq = _strip_redundant_screenshots(seq, take_shot)
@@ -809,31 +763,40 @@ class VNPTBuilderAgent(BaseAgent):
                 if is_trigger and ("type" in nxt_types or "click" in nxt_types):
                     chk_indices.add(idx_p)
 
-        py = (
-            "import hashlib, json, os, time, urllib.error, urllib.request\n"
-            "if not os.path.exists('/app/.gui_token'):\n"
-            "  print('NO_GUI_TOKEN: Môi trường này không có dịch vụ gui.local:8000 (/app/.gui_token không tồn tại). Hãy dùng run_bash/HTTP API hoặc x11_gui nếu có DISPLAY=:99.')\n"
-            "  raise SystemExit(2)\n"
-            "tok = open('/app/.gui_token').read().strip()\n"
-            "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
-            f"items = {json.dumps(non_shot_payloads)!r}\n"
-            "for i, pl in enumerate(json.loads(items)):\n"
-            "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=json.dumps(pl).encode(), headers=hdr, method='POST')\n"
-            "  try:\n"
-            "    with urllib.request.urlopen(req, timeout=20) as r:\n"
-            "      print(f'ACT[{i}]:', r.read().decode('utf-8', 'replace')[:300])\n"
-            "  except urllib.error.HTTPError as he:\n"
-            "    print(f'ACT_HTTP_ERR[{i}]:', he.code, he.read().decode('utf-8', 'replace')[:400])\n"
-            "    raise SystemExit(1)\n"
-            "  time.sleep(0.08)\n"
-            f"if {need_shot!r}:\n"
-            "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
-            "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
-            "    raw_bytes = r2.read()\n"
-            "    open('/tmp/gui_shot.png', 'wb').write(raw_bytes)\n"
-            "    print('RAW_SHA=' + hashlib.sha256(raw_bytes).hexdigest())\n"
-            "  print('SHOT_OK')\n"
-        )
+        def _build_gui_py(items_list: list[dict[str, Any]], want_shot: bool) -> str:
+            return (
+                "import hashlib, json, os, time, urllib.error, urllib.request\n"
+                "if not os.path.exists('/app/.gui_token'):\n"
+                "  print('NO_GUI_TOKEN: Môi trường này không có dịch vụ gui.local:8000 (/app/.gui_token không tồn tại). Hãy dùng run_bash/HTTP API hoặc x11_gui nếu có DISPLAY=:99.')\n"
+                "  raise SystemExit(2)\n"
+                "tok = open('/app/.gui_token').read().strip()\n"
+                "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
+                f"items = {json.dumps(items_list)!r}\n"
+                "for i, pl in enumerate(json.loads(items)):\n"
+                "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=json.dumps(pl).encode(), headers=hdr, method='POST')\n"
+                "  try:\n"
+                "    with urllib.request.urlopen(req, timeout=20) as r:\n"
+                "      print(f'ACT[{i}]:', r.read().decode('utf-8', 'replace')[:300])\n"
+                "  except urllib.error.HTTPError as he:\n"
+                "    print(f'ACT_HTTP_ERR[{i}]:', he.code, he.read().decode('utf-8', 'replace')[:400])\n"
+                "    raise SystemExit(1)\n"
+                "  time.sleep(0.08)\n"
+                f"if {want_shot!r}:\n"
+                "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
+                "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
+                "    raw_bytes = r2.read()\n"
+                "    open('/tmp/gui_shot.png', 'wb').write(raw_bytes)\n"
+                "    print('RAW_SHA=' + hashlib.sha256(raw_bytes).hexdigest())\n"
+                "  print('SHOT_OK')\n"
+            )
+
+        def _capture_sha(text: str) -> None:
+            if raw_hash_out is not None:
+                for ln in text.splitlines():
+                    if ln.startswith("RAW_SHA="):
+                        raw_hash_out.append(ln.split("=", 1)[1].strip())
+                        break
+
         if chk_indices:
             prev_chk_png = None
             total_pl = len(non_shot_payloads)
@@ -844,27 +807,7 @@ class VNPTBuilderAgent(BaseAgent):
                     end_i += 1
                 sub_items = non_shot_payloads[start_i : end_i + 1]
                 sub_need_shot = (end_i == total_pl - 1 and need_shot) or (end_i in chk_indices)
-                sub_py = (
-                    "import hashlib, json, os, time, urllib.error, urllib.request\n"
-                    "if not os.path.exists('/app/.gui_token'):\n"
-                    "  print('NO_GUI_TOKEN'); raise SystemExit(2)\n"
-                    "tok = open('/app/.gui_token').read().strip()\n"
-                    "hdr = {'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json'}\n"
-                    f"items = {json.dumps(sub_items)!r}\n"
-                    "for i, pl in enumerate(json.loads(items)):\n"
-                    "  req = urllib.request.Request('http://gui.local:8000/v1/action', data=json.dumps(pl).encode(), headers=hdr, method='POST')\n"
-                    "  with urllib.request.urlopen(req, timeout=20) as r:\n"
-                    "    r.read()\n"
-                    "  time.sleep(0.08)\n"
-                    f"if {sub_need_shot!r}:\n"
-                    "  req2 = urllib.request.Request('http://gui.local:8000/v1/screenshot', headers={'Authorization': 'Bearer ' + tok})\n"
-                    "  with urllib.request.urlopen(req2, timeout=20) as r2:\n"
-                    "    rb = r2.read()\n"
-                    "    open('/tmp/gui_shot.png', 'wb').write(rb)\n"
-                    "    print('RAW_SHA=' + hashlib.sha256(rb).hexdigest())\n"
-                    "  print('SHOT_OK')\n"
-                )
-                rc_s, out_s, err_s = await self._exec(env, f"python3 -c {shlex.quote(sub_py)}", timeout_sec=min(45, 20 + 3 * len(sub_items)))
+                rc_s, out_s, err_s = await self._exec(env, f"python3 -c {shlex.quote(_build_gui_py(sub_items, sub_need_shot))}", timeout_sec=min(45, 20 + 3 * len(sub_items)))
                 if rc_s != 0:
                     return f"gui_desktop lỗi tại {start_i + 1}/{total_pl} (rc={rc_s}): {(out_s + err_s)[:1500]}", None
                 if end_i in chk_indices and "SHOT_OK" in out_s:
@@ -893,17 +836,11 @@ class VNPTBuilderAgent(BaseAgent):
                             aborted_msg = f"DỪNG ở {end_i + 1}/{total_pl}: bất thường sau `{trig_act}` ({ab_reason}) — dừng để tránh gõ mù."
                             if raw_bytes_out is not None and cur_png:
                                 raw_bytes_out.append(cur_png)
-                            if raw_hash_out is not None:
-                                for ln in out_s.splitlines():
-                                    if ln.startswith("RAW_SHA="):
-                                        raw_hash_out.append(ln.split("=", 1)[1].strip())
+                            _capture_sha(out_s)
                             return (aborted_msg + "\n" + cur_info).strip(), cur_url
                     prev_chk_png = cur_png
                 if end_i == total_pl - 1:
-                    if raw_hash_out is not None:
-                        for ln in out_s.splitlines():
-                            if ln.startswith("RAW_SHA="):
-                                raw_hash_out.append(ln.split("=", 1)[1].strip())
+                    _capture_sha(out_s)
                     if need_shot and "SHOT_OK" in out_s:
                         data_url, shot_info = await self._overlay_grid_and_read(
                             env, "/tmp/gui_shot.png", "/tmp/gui_shot_grid.png", click_xy=click_xy, max_dim=1280,
@@ -914,14 +851,10 @@ class VNPTBuilderAgent(BaseAgent):
                         return f"EXEC {total_pl}/{total_pl} ok\n{shot_info}", data_url
                     return f"EXEC {total_pl}/{total_pl} ok", None
                 start_i = end_i + 1
-        rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(py)}", timeout_sec=min(55, 30 + 3 * len(non_shot_payloads)))
+        rc, out, err = await self._exec(env, f"python3 -c {shlex.quote(_build_gui_py(non_shot_payloads, need_shot))}", timeout_sec=min(55, 30 + 3 * len(non_shot_payloads)))
         if rc != 0:
             return f"gui_desktop lỗi (rc={rc}): {(out + err)[:1500]}", None
-        if raw_hash_out is not None:
-            for ln in out.splitlines():
-                if ln.startswith("RAW_SHA="):
-                    raw_hash_out.append(ln.split("=", 1)[1].strip())
-                    break
+        _capture_sha(out)
         data_url = None
         if need_shot and "SHOT_OK" in out:
             data_url, shot_info = await self._overlay_grid_and_read(
@@ -2032,7 +1965,6 @@ class VNPTBuilderAgent(BaseAgent):
                     candidates.append(models["swift"])
                 last_err = ""
                 for cand_m in candidates:
-                    rem_left = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
                     kwargs: dict[str, Any] = {
                         "model": cand_m,
                         "messages": [
@@ -2490,7 +2422,6 @@ class VNPTBuilderAgent(BaseAgent):
         gui_loop_epochs: dict[tuple[str, str, str], int] = {}
         last_progress_step = 0
         policy_pinned = False
-        plan_pinned = False
         pdf_screen_sids: set[str] = set()
         last_pdf_remind_step = -10
         action_log = ActionLog()
@@ -2766,7 +2697,6 @@ class VNPTBuilderAgent(BaseAgent):
                     if _kept:
                         step_tools = _kept
 
-                rem_llm = max(12.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
@@ -3800,7 +3730,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 pending_images.append((f"gui_desktop_screenshot [b{step_idx}, {state_pair_g}]", data_url))
                                 saw_image_next = True
                                 consecutive_errors = 0
-                                img_changed_g = img_sig not in recent_gui_img_sigs
                                 if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1

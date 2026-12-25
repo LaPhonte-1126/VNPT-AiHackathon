@@ -1,18 +1,16 @@
 """Task-agnostic runtime primitives shared across all 4 benchmark surfaces.
 
 Replaces scattered boolean flags, overlapping streak counters, Vietnamese regex
-parsers, and task-keyword heuristics with 4 small typed mechanisms:
+parsers, and task-keyword heuristics with 3 small typed mechanisms:
 1. `ActionLog`: typed record of read / write / nav / output actions + epoch gate.
 2. `OutputReport`: structured output validation result (`hard` vs `soft`).
-3. `StallDetector`: single sliding-window pacing/loop detector across surfaces.
-4. `format_budget_line`: proportional time-budget indicator (no task keywords).
+3. `format_budget_line`: proportional time-budget indicator (no task keywords).
 """
 from __future__ import annotations
 
 import dataclasses
 import json
 import re
-from typing import Any
 
 from .config import TASK_SOFT_BUDGET_SEC
 
@@ -183,69 +181,6 @@ def parse_output_report(raw: str) -> OutputReport:
         else:
             hard_f.append(item)
     return OutputReport(raw=text, hard=hard_f, soft=soft_f)
-
-
-class StallDetector:
-    """Single sliding-window detector for repetitive unbatched actions and stalls."""
-
-    def __init__(self, *, cooldown_steps: int = 2) -> None:
-        self._window: list[tuple[int, str, str, str, bool]] = []
-        self._cooldown = cooldown_steps
-        self._last_nudge_step = -100
-
-    def observe(
-        self,
-        step: int,
-        kind: str,
-        *,
-        target: str = "",
-        state_hash: str = "",
-        batched: bool = False,
-    ) -> str | None:
-        """Record one turn's coarse behavior and return a single concise nudge if stalled."""
-        self._window.append((step, kind, target, state_hash, batched))
-        if len(self._window) > 10:
-            self._window.pop(0)
-        if step - self._last_nudge_step < self._cooldown:
-            return None
-        if len(self._window) < 2:
-            return None
-
-        # 1) >= 3 consecutive identical (kind, target) with unchanged state_hash
-        if len(self._window) >= 3:
-            tail3 = self._window[-3:]
-            if (
-                all(t[1] == kind and t[2] == target for t in tail3)
-                and state_hash
-                and all(t[3] == state_hash for t in tail3)
-            ):
-                self._last_nudge_step = step
-                return (
-                    f"(Nhịp: 3 lượt liên tiếp `{kind}` không đổi trạng thái "
-                    "— đổi cách tiếp cận, dùng tìm kiếm/URL/script và lưu trạng thái vào `pin_fact`.)"
-                )
-
-        # 2) >= 2 consecutive unbatched nav calls (scroll/page)
-        tail2 = self._window[-2:]
-        if all(t[1] == "nav" and not t[4] for t in tail2):
-            self._last_nudge_step = step
-            return (
-                "(Nhịp: đã điều hướng/cuộn lẻ 2 lượt liên tiếp "
-                "— ưu tiên `scroll_stitch`, `Ctrl+F`, hoặc nhảy thẳng URL/lọc thay vì cuộn dò.)"
-            )
-
-        # 3) >= 2 consecutive unbatched single-step actions of the same tool target
-        if (
-            target in ("gui_click", "cli_bash", "side_tool")
-            and all(t[2] == target and not t[4] for t in tail2)
-        ):
-            self._last_nudge_step = step
-            if target == "gui_click":
-                return "(Nhịp: đã bấm GUI lẻ 2 lượt liên tiếp — hãy gộp chuỗi thao tác chắc chắn vào `actions=[...]`.)"
-            if target == "cli_bash":
-                return "(Nhịp: đã gọi lệnh lẻ 2 lượt liên tiếp — gộp vào 1 script `exec_python` hoặc `run_parallel`.)"
-            return "(Nhịp: đã gọi công cụ phụ lẻ 2 lượt liên tiếp — ghép song song với thao tác chính để giảm số bước.)"
-        return None
 
 
 def budget_zone(elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> str:

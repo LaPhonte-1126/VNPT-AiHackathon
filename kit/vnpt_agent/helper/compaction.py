@@ -7,11 +7,7 @@ from typing import Any
 
 from .config import (
     API_ERR_OUT_RE,
-    BINARY_IMAGE_EXTS,
     MAX_TOOL_OUT_CHARS,
-    PIN_FACT_MAX_CHARS,
-    POLICY_KEYWORDS,
-    SCHEMA_CMD_KEYWORDS,
 )
 
 def _is_soft_api_error(rc: int, text: str) -> bool:
@@ -340,15 +336,3 @@ def _strip_last_image(messages: list[dict[str, Any]]) -> bool:
             ]
             return True
     return False
-
-
-def _detect_image_mime(raw: bytes) -> str | None:
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if raw.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP":
-        return "image/webp"
-    if raw.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    return None

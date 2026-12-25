@@ -115,21 +115,6 @@ def _normalize_x11_key(item: dict[str, Any]) -> str:
     return "+".join(mapped) if mapped else "Return"
 
 
-def _is_gui_nav_action(item: dict[str, Any]) -> bool:
-    act = str(item.get("type") or item.get("action") or "").strip().lower()
-    if act in ("scroll", "screenshot"):
-        return True
-    if act != "key":
-        return False
-    raw_keys = item.get("keys")
-    if isinstance(raw_keys, list) and raw_keys:
-        tokens = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
-    else:
-        k_str = str(item.get("key") or raw_keys or "").strip().lower()
-        tokens = [p.strip() for p in k_str.split("+") if p.strip()] if k_str else []
-    return bool(tokens) and any(t in _NAV_KEYS for t in tokens)
-
-
 def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
     for item in seq:
         act = str(item.get("type") or item.get("action") or "screenshot").strip().lower()

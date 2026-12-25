@@ -11,9 +11,7 @@ from typing import Any
 from .compaction import _is_soft_api_error
 from .container_kit import VNPT_KIT_PY
 from .config import (
-    COMPLEX_KEYWORDS_V3,
     HTML_ERROR_RE,
-    HTTP_READ_RE,
     LOGIN_WALL_RE,
     MAX_STEPS,
     MUTATION_KEYWORDS,
@@ -216,38 +214,6 @@ def _attach_index_block(messages: list[dict[str, Any]], index_block: str) -> lis
             merged["content"] = index_block if content is None else f"{content}\n\n{index_block}"
         return [*messages[:-1], merged]
     return [*messages, {"role": "user", "content": index_block}]
-
-def _select_route_v3(
-    models: dict[str, str],
-    *,
-    route_mode: str,
-    step_idx: int,
-    instruction: str,
-    escalate_next: bool,
-    consecutive_errors: int,
-    saw_image_next: bool,
-    last_tool_name: str | None,
-    last_tool_args: dict[str, Any] | None,
-    gui_nav_fast: bool = False,
-) -> tuple[str, bool, bool]:
-    mode = (route_mode or "balanced").strip().lower()
-    if mode not in ("pro", "balanced", "swift"):
-        mode = "balanced"
-    if mode == "pro":
-        if gui_nav_fast and not escalate_next and consecutive_errors == 0 and models.get("swift"):
-            return models["swift"], False, False
-        return models["pro"], True, False
-
-    direct_img_read = saw_image_next and not gui_nav_fast
-    if escalate_next or consecutive_errors >= 2 or direct_img_read:
-        return models["pro"], True, False
-
-    if mode == "balanced" and last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
-        lp = str((last_tool_args or {}).get("path", "")).lower()
-        if lp.endswith(".py"):
-            return models["pro"], True, False
-
-    return models["swift"], False, False
 
 def _format_transcript_entry(step_idx: int, fn_name: str, args: dict[str, Any], result_text: str) -> str:
     """Serialize one tool execution as a compact single-line JSONL record for in-container lookup."""
