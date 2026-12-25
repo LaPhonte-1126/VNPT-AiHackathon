@@ -174,7 +174,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
             "name": "gui_desktop",
             "description": (
                 "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720 có lưới tọa độ và nhãn trạng thái `S#->S#`. "
-                "Khi gọi đơn lẻ dùng tham số cấp trên `\"action\"`, hoặc truyền mảng JSON `\"actions\"` (KHÔNG truyền chuỗi) để gom chuỗi chắc chắn trong 1 lượt (1 ảnh cuối). "
+                "Khi gọi đơn lẻ dùng tham số cấp trên `\"action\"`, hoặc truyền mảng JSON `\"actions\"` (KHÔNG truyền chuỗi) để gom >=2 thao tác thật trong 1 lượt (harness tự chụp ảnh cuối, KHÔNG cần kèm `wait`/`screenshot` cuối). "
                 "Khác biệt schema: bên trong từng phần tử của `\"actions\"` BẮT BUỘC dùng khóa `\"type\"` (không dùng `\"action\"`); "
                 "`scroll` CHỈ nhận `x, y, dy` (`dy` nguyên trong `[-10, 10]`, `!= 0`, không `dx`), `key` dùng mảng `\"keys\"` (vd `[\"ctrl\",\"f\"]`, `[\"enter\"]`), `wait` dùng `\"seconds\"` (không `\"ms\"`)."
             ),
@@ -214,7 +214,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
             "name": "x11_gui",
             "description": (
                 "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp có lưới tọa độ và nhãn trạng thái `S#->S#`. "
-                "Truyền `action` đơn lẻ hoặc mảng JSON `actions` (vd `[{'action':'click','x':100,'y':200},{'action':'key','key':'Page_Down'}]`) để gom thao tác (1 ảnh cuối). "
+                "Truyền `action` đơn lẻ hoặc mảng JSON `actions` (vd `[{'action':'click','x':100,'y':200},{'action':'key','key':'Page_Down'}]`) để gom >=2 thao tác thật (harness tự chụp ảnh cuối, KHÔNG cần kèm `wait`/`screenshot` cuối). "
                 "CẤM chạy `pkill Xvfb` hay xóa `/tmp/.X99-lock`."
             ),
             "parameters": {
@@ -348,11 +348,11 @@ def build_system_prompt(
 
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Lập chiến lược 4 dòng từ đầu (`pin_fact(key='plan', ...)`):** sau khi gom đủ tài liệu/ảnh/màn đầu, gọi `pin_fact(key='plan', fact=...)` đúng 1 lần theo khuôn:
+2. **Lập kế hoạch chuỗi thao tác từ đầu (`pin_fact(key='plan', ...)`):** sau khi gom đủ tài liệu/ảnh/bảng đầu, gọi `pin_fact(key='plan', fact=...)` 1 lần để chuẩn bị sẵn **hàng đợi & chuỗi đi ít bước nhất** (không viết lại đề bài chung chung):
    - `Mục tiêu:` tệp đầu ra, định dạng, điều kiện xong.
-   - `Nguồn (1 lượt):` gom đủ file/PDF/ảnh/API song song, đọc xong ghim `key='policy'`, không đọc/zoom lại.
-   - `Mẫu lặp (nếu >=2 mục):` CLI/API viết 1 script `exec_python` làm hết `N` mục; GUI dò đúng `1` mục đầu để chốt thao tác/DB rồi lặp `N-1` mục bằng `actions=[...]` (`URL`/`Ctrl+F` → quyết định → Lưu).
-   - `Chốt:` cách đọc lại trạng thái thật (DB/API/UI/công thức) trước `finish`. Cập nhật `[x]`/`[ ]` theo mốc lớn, không sửa `plan` sau từng tệp lẻ.
+   - `Nguồn (1 lượt):` gom đủ file/PDF/ảnh/API song song; đọc xong ghim `key='policy'` đúng 1 lần, KHÔNG quay lại đọc/zoom/ghim lại.
+   - `Hàng đợi & Chuỗi lặp:` CLI/API gom hết `N` mục vào `1` script `exec_python`; GUI liệt kê đủ mã/dòng cần xử lý `[m1, m2, ...]`, dò đúng `1` mục đầu chốt chuỗi mẫu (URL/phím tắt/nút/ô nhập/Lưu), rồi lặp `N-1` mục bằng `actions=[...]` (>=2 thao tác thật mỗi lượt, bỏ `wait`/`screenshot` cuối).
+   - `Chốt:` read-back trạng thái thật (DB/API/UI/công thức) trước `finish`, ghi tăng dần kết quả đã xác minh. Chỉ cập nhật `[x]`/`[ ]` theo mốc lớn.
 3. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (không comment dài) chạy thẳng bằng `exec_python` — tránh `write_file` rồi copy lại, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp (không `cat /tmp/work/outputs/cmd_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang script `exec_python`.
 4. **OCR song song (`extract_vision`):** khi có nhiều ảnh/PDF scan, gọi `extract_vision(paths=[...])` 1 lượt (mặc định `v-swift`, tự nâng từng ảnh mờ/lỗi lên `v-pro`, tự dùng `pdftotext` cho PDF text, lưu toàn văn vào `/tmp/work/ocr/*.txt` — không OCR lặp).
 5. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`):

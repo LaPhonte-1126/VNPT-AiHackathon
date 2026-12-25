@@ -233,6 +233,16 @@ def _strip_redundant_screenshots(seq: list[dict[str, Any]], take_shot: bool) -> 
     return [seq[-1]]
 
 
+def _count_effective_gui_actions(seq: list[dict[str, Any]]) -> int:
+    """Count real UI actions excluding passive wait/screenshot steps."""
+    return sum(
+        1
+        for a in seq
+        if isinstance(a, dict)
+        and str(a.get("type") or a.get("action") or "screenshot").strip().lower() not in ("wait", "screenshot", "")
+    )
+
+
 def _is_only_scroll_gui_call(args: dict[str, Any]) -> bool:
     """True when a GUI call executes only scroll (+ optional wait/screenshot) and not scroll_stitch."""
     seq = _parse_actions_arg(args.get("actions")) or [args]

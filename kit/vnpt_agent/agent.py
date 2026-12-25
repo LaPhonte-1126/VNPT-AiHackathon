@@ -86,6 +86,7 @@ from .helper import (
     _save_gui_trace,
     _should_soft_block_reload,
     _strip_redundant_screenshots,
+    _count_effective_gui_actions,
     build_full_output_audit_py,
     compact_with_budget,
     format_audit_for_verifier,
@@ -2444,6 +2445,12 @@ class VNPTBuilderAgent(BaseAgent):
         plan_nudge_sent = False
         blocked_gui_keys: set[str] = set()
         gui_inspect_streak = 0
+        single_gui_action_streak = 0
+        gui_explore_steps = 0
+        gui_explore_nudged = False
+        gui_has_mutation = False
+        policy_pin_step = 0
+        policy_writes = 0
         plan_writes_early = 0
         last_pacing_nudge = ""
         gui_stuck_count = 0
@@ -2677,9 +2684,9 @@ class VNPTBuilderAgent(BaseAgent):
                 if step_idx >= 4 and "plan" not in ws_index.pin_keys and not plan_nudge_sent and not finalize_mode:
                     plan_nudge_sent = True
                     transient_parts.append(
-                        "[CHIẾN LƯỢC ĐẦU BÀI]: Chưa có `key='plan'`. Gọi `pin_fact(key='plan', ...)` 1 lần theo 4 dòng: "
-                        "`Mục tiêu:` đầu ra/điều kiện xong | `Nguồn:` đọc gom song song 1 lượt rồi ghim `policy` | "
-                        "`Mẫu lặp:` 1 script `exec_python` (CLI/API) hoặc dò 1 mục rồi lặp `actions=[...]` (GUI) | `Chốt:` read-back thật."
+                        "[CHIẾN LƯỢC ĐẦU BÀI]: Chưa có `key='plan'`. Gọi `pin_fact(key='plan', ...)` 1 lần gồm 4 phần: "
+                        "`Mục tiêu:` đầu ra/điều kiện xong | `Nguồn:` đọc gom song song 1 lượt rồi ghim `policy` (1 lần) | "
+                        "`Hàng đợi & Chuỗi lặp:` 1 script `exec_python` (CLI/API) hoặc liệt kê `[m1, m2, ...]` + chuỗi mẫu `actions=[...]` >=2 thao tác thật (GUI, bỏ `wait`/`screenshot` cuối) | `Chốt:` read-back thật."
                     )
                 if last_pacing_nudge and not finalize_mode:
                     transient_parts.append(last_pacing_nudge)
@@ -2941,6 +2948,9 @@ class VNPTBuilderAgent(BaseAgent):
                                     kw in fact_low for kw in ("quy chế", "quy_che", "policy", "điều khoản", "hạn mức")
                                 ):
                                     policy_pinned = True
+                                    policy_writes += 1
+                                    if policy_pin_step == 0:
+                                        policy_pin_step = step_idx
                                     if last_gui_img_sig and last_gui_img_sig in screen_id_map:
                                         pdf_screen_sids.add(screen_id_map[last_gui_img_sig])
                                 if pkey == "plan" and step_idx <= 6:
@@ -2954,7 +2964,14 @@ class VNPTBuilderAgent(BaseAgent):
                                 "\n(Gợi ý: đọc gom xong đủ nguồn trước rồi mới cập nhật `key='plan'` 1 lần thay vì sửa sau từng tệp lẻ.)"
                                 if (pkey == "plan" and step_idx <= 6 and plan_writes_early >= 3) else ""
                             )
-                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}{plan_churn_note}"
+                            policy_repin_note = (
+                                f"\n(Lưu ý: `policy` đã ghim từ bước {policy_pin_step} — không quay lại đọc/zoom/ghim quy chế nữa; xử lý tiếp hàng đợi `[ ]` trong `key='plan'`.)"
+                                if (
+                                    (pkey in ("policy", "quy_che", "rule", "rules") or "quy chế" in fact_low)
+                                    and policy_writes >= 2
+                                ) else ""
+                            )
+                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}{plan_churn_note}{policy_repin_note}"
                             ws_index.record_action(step_idx, f"pin_fact '{pkey or 'default'}' => {_result_gist(fact, 38)}")
                             consecutive_errors = 0
 
@@ -3664,6 +3681,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         pass
                                 cur_thumb_g = thumb_g[-1] if thumb_g else None
                                 seq_g_eff = _strip_redundant_screenshots(seq_g, bool(args.get("take_screenshot", True)))
+                                n_eff_g = _count_effective_gui_actions(seq_g_eff)
                                 act_kind_g = _gui_action_kind(seq_g_eff)
                                 is_stitch_g = act_kind_g == "scroll_stitch" or tool_text.startswith("scroll_stitch OK")
                                 roi_pct_g = roi_stats_g[-1][0] if roi_stats_g else (roi_diff_g[-1] if roi_diff_g else None)
@@ -3717,6 +3735,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 elif change_kind_g in ("local_ui", "structural", "scroll_moved"):
                                     gui_in_error_or_loop = False
                                 if _is_gui_mutating_seq(seq_g_eff):
+                                    if not is_noop_g:
+                                        gui_has_mutation = True
                                     action_log.record(
                                         step_idx,
                                         fn_name,
@@ -3724,12 +3744,33 @@ class VNPTBuilderAgent(BaseAgent):
                                         target="gui_desktop",
                                         ok=not is_noop_g,
                                         state_hash=img_sig,
-                                        batched=len(seq_g_eff) >= 2,
+                                        batched=n_eff_g >= 2,
                                     )
                                 elif not is_action_g or _gui_seq_has_reload(seq_g_eff):
                                     action_log.record(step_idx, fn_name, "read", target="gui_desktop", state_hash=img_sig)
                                 else:
-                                    action_log.record(step_idx, fn_name, "nav", target="gui_desktop", state_hash=img_sig, batched=len(seq_g_eff) >= 2)
+                                    action_log.record(step_idx, fn_name, "nav", target="gui_desktop", state_hash=img_sig, batched=n_eff_g >= 2)
+                                if is_action_g and not is_noop_g and not finalize_mode:
+                                    if not gui_has_mutation:
+                                        gui_explore_steps += 1
+                                    if n_eff_g <= 1:
+                                        single_gui_action_streak += 1
+                                        if len(seq_g) > len(seq_g_eff):
+                                            tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
+                                    else:
+                                        single_gui_action_streak = 0
+                                    if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
+                                        gui_explore_nudged = True
+                                        last_pacing_nudge = (
+                                            f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào. "
+                                            "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
+                                        )
+                                    elif single_gui_action_streak >= 4:
+                                        last_pacing_nudge = (
+                                            f"[CHIẾN LƯỢC CHUỖI]: Đã {single_gui_action_streak} lượt liên tiếp chỉ có `1` thao tác GUI thật/lượt "
+                                            "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
+                                        )
+                                        single_gui_action_streak = 0
                                 if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_g_eff):
                                     last_type_step = step_idx
                                     last_type_submitted = _gui_seq_is_submit_like(seq_g_eff, prev_had_type=False)
@@ -4010,6 +4051,7 @@ class VNPTBuilderAgent(BaseAgent):
                             cur_struct_x = struct_info_x[-1] if struct_info_x else None
                             struct_changed_x = bool(last_x11_struct and cur_struct_x and cur_struct_x != last_x11_struct)
                             seq_x_eff = _strip_redundant_screenshots(seq_x, bool(args.get("take_screenshot", True)))
+                            n_eff_x = _count_effective_gui_actions(seq_x_eff)
                             act_kind_x = _gui_action_kind(seq_x_eff)
                             is_stitch_x = act_kind_x == "scroll_stitch" or tool_text.startswith("scroll_stitch OK")
                             roi_pct_x = roi_stats_x[-1][0] if roi_stats_x else (roi_diff_x[-1] if roi_diff_x else None)
@@ -4062,6 +4104,8 @@ class VNPTBuilderAgent(BaseAgent):
                             elif change_kind_x in ("local_ui", "structural", "scroll_moved"):
                                 gui_in_error_or_loop = False
                             if _is_gui_mutating_seq(seq_x_eff):
+                                if not is_noop_x:
+                                    gui_has_mutation = True
                                 action_log.record(
                                     step_idx,
                                     fn_name,
@@ -4069,12 +4113,33 @@ class VNPTBuilderAgent(BaseAgent):
                                     target="x11_gui",
                                     ok=not is_noop_x,
                                     state_hash=img_sig,
-                                    batched=len(seq_x_eff) >= 2,
+                                    batched=n_eff_x >= 2,
                                 )
                             elif not is_action or _gui_seq_has_reload(seq_x_eff):
                                 action_log.record(step_idx, fn_name, "read", target="x11_gui", state_hash=img_sig)
                             else:
-                                action_log.record(step_idx, fn_name, "nav", target="x11_gui", state_hash=img_sig, batched=len(seq_x_eff) >= 2)
+                                action_log.record(step_idx, fn_name, "nav", target="x11_gui", state_hash=img_sig, batched=n_eff_x >= 2)
+                            if is_action and not is_noop_x and not finalize_mode:
+                                if not gui_has_mutation:
+                                    gui_explore_steps += 1
+                                if n_eff_x <= 1:
+                                    single_gui_action_streak += 1
+                                    if len(seq_x) > len(seq_x_eff):
+                                        tool_text += "\n(Lưu ý: harness tự chụp ảnh cuối — không cần kèm `screenshot` trong `actions`; hãy gom >=2 thao tác thật mỗi lượt.)"
+                                else:
+                                    single_gui_action_streak = 0
+                                if gui_explore_steps >= 6 and not gui_has_mutation and not gui_explore_nudged:
+                                    gui_explore_nudged = True
+                                    last_pacing_nudge = (
+                                        f"[CHIẾN LƯỢC GUI]: Đã {gui_explore_steps} lượt khám phá nhưng chưa xử lý mục nào. "
+                                        "Dừng dò từng bước: ghi đủ danh sách mục `[m1, m2, ...]` + chuỗi thao tác mẫu vào `pin_fact(key='plan', ...)`, rồi làm dứt điểm mục đầu tiên."
+                                    )
+                                elif single_gui_action_streak >= 4:
+                                    last_pacing_nudge = (
+                                        f"[CHIẾN LƯỢC CHUỖI]: Đã {single_gui_action_streak} lượt liên tiếp chỉ có `1` thao tác GUI thật/lượt "
+                                        "(`wait`/`screenshot` cuối không tính vì harness tự chụp). Chuẩn bị sẵn chuỗi `actions=[...]` (>=2 thao tác thật) theo `key='plan'` để đi ít bước hơn."
+                                    )
+                                    single_gui_action_streak = 0
                             if any(str(a.get("type") or a.get("action") or "").strip().lower() == "type" for a in seq_x_eff):
                                 last_type_step = step_idx
                                 last_type_submitted = _gui_seq_is_submit_like(seq_x_eff, prev_had_type=False)

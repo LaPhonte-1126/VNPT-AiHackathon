@@ -124,6 +124,7 @@ from .gui_driver import (
     _save_gui_trace,
     _should_soft_block_reload,
     _strip_redundant_screenshots,
+    _count_effective_gui_actions,
 )
 from .runtime import (
     ActionLog,
