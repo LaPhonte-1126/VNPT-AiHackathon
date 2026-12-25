@@ -199,6 +199,7 @@ def select_turn_model(
     last_tool_args: dict[str, Any] | None,
     finalize_mode: bool = False,
     gui_prefer_pro: bool = False,
+    is_gui_surface: bool = False,
 ) -> tuple[str, bool, bool]:
     """Cascade model router: `v-swift` default, escalate to `v-pro` only on observed uncertainty."""
     mode = (route_mode or "balanced").strip().lower()
@@ -213,13 +214,13 @@ def select_turn_model(
         return models["swift"], False, False
 
     # Balanced cascade: routine CLI/OCR stay on fast v-swift (120B multimodal);
-    # escalate to v-pro on uncertainty, visual detail, or GUI decisions when enabled.
+    # escalate to v-pro on uncertainty, visual detail, or active GUI tasks when enabled.
     if (
         escalate_next
         or consecutive_errors >= 2
         or unproductive_loop
         or (saw_image_next and visual_detail_needed)
-        or (gui_prefer_pro and saw_image_next and last_tool_name in ("gui_desktop", "x11_gui"))
+        or (gui_prefer_pro and (saw_image_next or is_gui_surface) and last_tool_name is not None and last_tool_name != "extract_vision")
     ):
         return models["pro"], True, False
 

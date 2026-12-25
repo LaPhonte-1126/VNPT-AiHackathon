@@ -365,7 +365,7 @@ Nguyên tắc cốt lõi:
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác báo `(KHÔNG đổi)`/`(LẶP S#)`.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`, sidecar khóa `f12`), `wait` dùng `\"seconds\"`.")
     if has_x11:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))

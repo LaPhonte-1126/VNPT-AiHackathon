@@ -184,7 +184,7 @@ def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
 
 def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
     """Compute smooth per-call LLM timeout bounded by remaining budget before `soft_budget`."""
-    base = 45.0 if "pro" in (active_model or "").lower() else 35.0
+    base = 65.0 if "pro" in (active_model or "").lower() else 35.0
     rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
     return min(base, rem_safe)
 
@@ -2625,6 +2625,7 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool_args=last_tool_args,
                     finalize_mode=finalize_mode,
                     gui_prefer_pro=GUI_PREFER_PRO,
+                    is_gui_surface=bool(has_gui_api or has_x11),
                 )
                 step_effort = "medium" if (
                     rem_sec_now >= max(90.0, 6.0 * latency_tracker.estimate_sec())
@@ -3662,7 +3663,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     change_kind_g = "unproductive_loop"
                                     change_reason_g = status_g
                                 is_stall_g = bool(is_action_g and not is_stitch_g and change_kind_g in ("none", "micro_visual", "unproductive_loop"))
-                                diff_note_g = f", {change_kind_g} ({change_reason_g})" if is_action_g else ""
+                                diff_note_g = "" if (not is_action_g or (change_kind_g == "unproductive_loop" and "unproductive_loop" in status_g)) else f", {change_kind_g} ({change_reason_g})"
                                 if diff_pct_g is not None:
                                     diff_note_g += f", diff={diff_pct_g:.1f}%"
                                 if roi_pct_g is not None and diff_pct_g is not None and diff_pct_g < 2.0:
@@ -4006,7 +4007,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 change_kind_x = "unproductive_loop"
                                 change_reason_x = status_x
                             is_stall_x = bool(is_action and not is_stitch_x and change_kind_x in ("none", "micro_visual", "unproductive_loop"))
-                            diff_note_x = f", {change_kind_x} ({change_reason_x})" if is_action else ""
+                            diff_note_x = "" if (not is_action or (change_kind_x == "unproductive_loop" and "unproductive_loop" in status_x)) else f", {change_kind_x} ({change_reason_x})"
                             if diff_pct_x is not None:
                                 diff_note_x += f", diff={diff_pct_x:.1f}%"
                             if roi_pct_x is not None and diff_pct_x is not None and diff_pct_x < 2.0:
