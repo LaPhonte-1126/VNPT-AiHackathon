@@ -51,12 +51,13 @@ Tài liệu này tóm tắt ngắn gọn các thay đổi từ baseline mặc đ
 | **Offline sau khi vá thêm 2 lỗi từ Codex (`vn_encoding.py` + `vision.py`)** | AST + `test_vnpt_agent.py` | Đạt toàn bộ | `BENCH_PNG_GRID_3TIER_MS=42,2` (lúc Docker bận) / `23,7–25,5` (máy rảnh) | `AST_OK files=31 errs=0`; `ALL_OFFLINE_CHECKS_PASS`; **chưa có điểm portal mới vượt `b0002=47,3`** |
 | `verify_final_examples` (bản định tuyến `select_turn_decision` + fix Codex/Copilot) | `3` bài mẫu (`-n 3`) | `2/3`, `err=0`, **`G=1,000`**, **`P=0,917`** | **`R=0,792`**, `d3`: `9` bước / `83,4K` tok / `191,9s`; `d4`: `11` bước / `76,1K` tok / `174,9s` | `d3` giảm `77%` token và `64%` thời gian so với `probe_arch_examples`; `d1` tăng từ `0,25` → `0,375` (`P=0,75`) |
 | `verify_final_gui` (đối chứng `v-swift` trên ảnh GUI) | `d1.gui.s0116` + `d2.gui.s0101` (`-n 2`) | `0/2`, `exc=0` | `d1`: `31` bước / `247K` (`loop=5`); `d2`: `36` bước / `324K` (`+27%`) | Gateway cộng `~10,5s`/lượt cho cả 3 model nên `v-swift` trên ảnh GUI chậm hơn và không kịp ghi `answer.json` → đã chốt `gui_screen_vision` (`v-pro` `effort=low` khi quyết định từ ảnh GUI, `v-swift` cho lượt không ảnh) và siết `llm_cap_for` |
+| **`b0011` (commit `03f6cbc`, `balanced`)** | **`100/100`, `-n 3`, `4h32m`** | `fin=61` (`out=73/100`, `exc=5`) | **`19,82M` (`13,2%` hạn mức, `-44,8%` vs `b0002`)** | Điểm portal: **`29,5 / 100`** (`-17,8` so với `b0002=47,3`). Gồm `1.348` bước `v-swift` (`64,3%`), `732` `v-pro`, `15` `v-flash`. `4/5` lỗi do `agent.py:356` (`_upload_text` timeout `15s`). **Bài học gốc:** hạn mức `150M` đồng hạng nên dồn 64% bước sang `v-swift` làm tăng sai sót nghiệp vụ dù vẫn ghi đủ file (`73` vs `65`)! |
 
 *(Lưu ý: hạn mức được ban tổ chức đặt ở mức **150 triệu token/ngày**, tính chung cho 3 model.)*
 
 ## 5. Chưa xác minh & lưu ý vận hành
 
-- Chưa chạy lại full 100 bài batch chính thức nộp cổng sau đợt tái cấu trúc, nên chưa có điểm portal mới vượt `b0002=47,3`.
+- Đã hoàn tất chạy và nộp `b0011` (`03f6cbc`, `VNPT_ROUTE_MODE=balanced`): điểm portal **`29,5 / 100`** (thấp hơn `b0002 = 47,3` do `64,3%` lượt chạy bằng `v-swift` dù `out_present=73/100` cao hơn `65/100` của `b0002`). Bước tiếp theo ưu tiên: chạy `b0012` với `VNPT_ROUTE_MODE=pro` (giữ toàn bộ cải tiến kiến trúc mới nhưng không hy sinh độ đúng vì `v-swift`) và sửa `agent.py:356` (`_upload_text` gọi `env.exec(..., timeout_sec=15)` thay vì `self._exec`) cùng `KeyError: 33` / `empty_json: 11`.
 - `d1.tra-cuu-doanh-so.s0001` vẫn sai nghiệp vụ (`q4` / `R=0,25`, không phải lỗi harness).
 - Trên `verify_arch_gui`, cả 2 bài GUI giảm token và `0` lỗi nhưng sát trần mềm `540s` do `28/31` bước gọi `v-pro` (~17–18s/bước) — cần theo dõi độ trễ `v-pro` trên lượt batch lớn.
 - `b0010` (`d1e196e`, `6/100` dở) và worktree `VNPT_wt_next` (`wave8-work`, `192a90b`) hiện không còn cần gộp thêm; nhớ chạy `docker network prune -f` sau khi dừng ngang batch để tránh hết dải mạng bridge.
