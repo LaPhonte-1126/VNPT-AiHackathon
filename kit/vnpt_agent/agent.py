@@ -45,6 +45,7 @@ from .helper import (
     CHECKPOINT_STEPS,
     ENV_PROBE_CMD,
     GUI_MAX_WAIT_SEC,
+    GUI_PREFER_PRO,
     HTTP_READ_RE,
     JOB_DIR,
     MAX_SAVED_OUTPUT_CHARS,
@@ -2623,6 +2624,7 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool_name=last_tool_name,
                     last_tool_args=last_tool_args,
                     finalize_mode=finalize_mode,
+                    gui_prefer_pro=GUI_PREFER_PRO,
                 )
                 step_effort = "medium" if (
                     rem_sec_now >= max(90.0, 6.0 * latency_tracker.estimate_sec())
@@ -2683,7 +2685,7 @@ class VNPTBuilderAgent(BaseAgent):
                         pinned_indices=pinned_indices,
                         ledger=ws_index.ledger,
                     )
-                    if context_budget.pressure(messages) >= 1.35
+                    if context_budget.pressure(messages) >= 1.05
                     else messages
                 )
                 send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
@@ -2785,7 +2787,7 @@ class VNPTBuilderAgent(BaseAgent):
                 ct = int(getattr(usage, "completion_tokens", 0) or 0)
                 total_in += pt
                 total_out += ct
-                context_budget.update_usage(pt, _estimate_chars(messages))
+                context_budget.update_usage(pt, _estimate_chars(send_messages))
                 resp_id = getattr(resp, "id", None)
 
                 assistant_entry: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
