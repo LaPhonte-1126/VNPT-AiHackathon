@@ -347,7 +347,7 @@ def build_system_prompt(
     if has_web_api:
         kit_lines.append(
             "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
-            "`HttpSession.from_session_file('/app/.session')` (`.cookies`, URL tương đối tự nối theo URL tuyệt đối đầu tiên; "
+            "`HttpSession.from_session_file('/app/.session')` (tắt `from_session`, `.cookies`, tự kế thừa `base_url` đã gọi; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
             "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`post_form`/`get_json`/`post_json`."
         )
@@ -372,6 +372,7 @@ def build_system_prompt(
         ops.append("- Web/API: bám `api_map`, so `len(items)==total`; timeout ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
+        ops.append("- Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt). Bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết.")
     if has_gui_api:
         ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:

@@ -1371,6 +1371,38 @@ class HttpSession:
         return ck or None
 
     @classmethod
+    def from_session(cls, path: str = "/app/.session") -> "HttpSession":
+        """Alias for `from_session_file` (models often guess this name)."""
+        return cls.from_session_file(path)
+
+    @staticmethod
+    def _load_cached_base_url() -> str:
+        cache_p = "/tmp/work/cache/http_base_url.txt"
+        try:
+            if os.path.isfile(cache_p):
+                with open(cache_p, "r", encoding="utf-8", errors="replace") as f:
+                    return HttpSession._normalize_base_url(f.read().strip())
+        except OSError:
+            pass
+        return ""
+
+    @staticmethod
+    def _save_cached_base_url(base_url: str) -> None:
+        norm = HttpSession._normalize_base_url(base_url)
+        if not norm:
+            return
+        cache_dir = "/tmp/work/cache"
+        cache_p = os.path.join(cache_dir, "http_base_url.txt")
+        try:
+            os.makedirs(cache_dir, exist_ok=True)
+            fd, tmp_p = tempfile.mkstemp(prefix=".burl_", suffix=".tmp", dir=cache_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(norm)
+            os.replace(tmp_p, cache_p)
+        except OSError:
+            pass
+
+    @classmethod
     def from_session_file(cls, path: str = "/app/.session") -> "HttpSession":
         """Create a session pre-loaded with cookie (and optional base_url) from `/app/.session`."""
         ck = ""
@@ -1400,14 +1432,19 @@ class HttpSession:
                     else:
                         ck_parts.append(s)
                 ck = "; ".join(ck_parts)
+        if not cls._normalize_base_url(base_url):
+            env_url = os.environ.get("APP_URL") or os.environ.get("BASE_URL") or ""
+            base_url = cls._normalize_base_url(env_url) or cls._load_cached_base_url()
         return cls(cookie=ck or None, base_url=base_url)
 
     def _resolve_url(self, url: str) -> str:
         raw = str(url or "").strip()
         parsed = urllib.parse.urlsplit(raw)
         if parsed.scheme in ("http", "https") and parsed.netloc:
+            norm = f"{parsed.scheme}://{parsed.netloc}"
             if not self.base_url:
-                self.base_url = f"{parsed.scheme}://{parsed.netloc}"
+                self.base_url = norm
+            self._save_cached_base_url(norm)
             return raw
         if parsed.scheme:
             return raw

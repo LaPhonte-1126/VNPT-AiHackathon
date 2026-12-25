@@ -511,6 +511,13 @@ def compact_with_budget(
                 if is_prev_turn:
                     resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
                     if not resp_txt or _is_failed_tool_response(resp_txt):
+                        if len(fn["arguments"]) <= 4000:
+                            continue
+                        old_arg = fn["arguments"]
+                        new_arg = _shrink_code_arg_stub(old_arg, cap=800)
+                        if len(new_arg) < len(old_arg):
+                            fn["arguments"] = new_arg
+                            compacted_chars += len(old_arg) - len(new_arg)
                         continue
                 old_arg = fn["arguments"]
                 new_arg = _shrink_code_arg_stub(old_arg, cap=200)
@@ -543,7 +550,13 @@ def compact_with_budget(
         if epoch_cutoff > budget.frozen_cutoff:
             budget.frozen_cutoff = epoch_cutoff
         cutoff = max(2, min(raw_cutoff, budget.frozen_cutoff or epoch_cutoff))
-    arg_cap = 220 if aggressive else 360
+    arg_cap = 160 if aggressive else (220 if pressure >= 1.15 else 360)
+    old_asst_cap = 160 if pressure >= 1.15 else 280
+    eff_recent_tool_cap = min(
+        recent_tool_cap,
+        1200 if aggressive else (1800 if pressure >= 1.0 else recent_tool_cap),
+    )
+    eff_recent_preview_cap = min(2600, max(900, eff_recent_tool_cap - 300))
 
     # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
     # while keeping the latest turn and the immediately preceding failed script readable.
@@ -563,6 +576,13 @@ def compact_with_budget(
                     if is_prev_turn:
                         resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
                         if _is_failed_tool_response(resp_txt):
+                            if len(fn["arguments"]) <= 4000:
+                                continue
+                            old_arg = fn["arguments"]
+                            new_arg = _shrink_code_arg_stub(old_arg, cap=800)
+                            if len(new_arg) < len(old_arg):
+                                fn["arguments"] = new_arg
+                                compacted_chars += len(old_arg) - len(new_arg)
                             continue
                     old_arg = fn["arguments"]
                     new_arg = _shrink_code_arg_stub(old_arg, cap=200)
@@ -571,8 +591,8 @@ def compact_with_budget(
                         compacted_chars += len(old_arg) - len(new_arg)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
-            if len(content) > recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
-                new_content = _compact_recent_tool_output(content)
+            if len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
+                new_content = _compact_recent_tool_output(content, preview_cap=eff_recent_preview_cap)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
 
@@ -614,8 +634,8 @@ def compact_with_budget(
                         compacted_chars += max(0, len(old_arg) - len(new_arg))
                         fn["arguments"] = new_arg
             content = msg.get("content")
-            if isinstance(content, str) and len(content) > 280:
-                new_content = _head_tail(content, 280, head_ratio=0.45)
+            if isinstance(content, str) and len(content) > old_asst_cap:
+                new_content = _head_tail(content, old_asst_cap, head_ratio=0.45)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
         elif role == "tool" and isinstance(msg.get("content"), str):

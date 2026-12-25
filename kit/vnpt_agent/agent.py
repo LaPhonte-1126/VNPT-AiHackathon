@@ -2167,7 +2167,7 @@ class VNPTBuilderAgent(BaseAgent):
             "| Nguồn | Kích thước | Tệp toàn văn | Trích ngắn |\n"
             "|---|---|---|---|\n"
             + "\n".join(summary_rows)
-            + "\nDùng `exec_python` đọc/parse trực tiếp các tệp `/tmp/work/ocr/*.txt` trên đĩa (KHÔNG gọi `extract_vision` lặp)."
+            + "\nDùng 1 script `exec_python` (hoặc gọi song song nhiều `read_file` trong 1 lượt) để đọc/parse các tệp `/tmp/work/ocr/*.txt` trên đĩa — KHÔNG đọc lẻ từng file mỗi lượt và KHÔNG gọi `extract_vision` lặp."
         )
         if err_blocks:
             header += "\n\n" + "\n\n".join(err_blocks)
