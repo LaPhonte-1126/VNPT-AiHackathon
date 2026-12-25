@@ -182,9 +182,11 @@ def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
     return rep.hard, rep.soft
 
 
-def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
-    """Compute smooth per-call LLM timeout bounded by remaining budget before `soft_budget`."""
-    base = 65.0 if "pro" in (active_model or "").lower() else 35.0
+def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC, latency_tracker: StepLatencyTracker | None = None) -> float:
+    """Compute smooth per-call LLM timeout derived from measured per-model latency."""
+    if latency_tracker is not None:
+        return latency_tracker.llm_cap_for(active_model, elapsed, soft_budget)
+    base = 45.0 if "pro" in (active_model or "").lower() else 35.0
     rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
     return min(base, rem_safe)
 
@@ -2440,6 +2442,9 @@ class VNPTBuilderAgent(BaseAgent):
         recent_gui_img_sigs: list[str] = []
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         plan_nudge_sent = False
+        blocked_gui_keys: set[str] = set()
+        gui_inspect_streak = 0
+        plan_writes_early = 0
         last_pacing_nudge = ""
         gui_stuck_count = 0
         unchanged_img_count = 0
@@ -2672,9 +2677,9 @@ class VNPTBuilderAgent(BaseAgent):
                 if step_idx >= 4 and "plan" not in ws_index.pin_keys and not plan_nudge_sent and not finalize_mode:
                     plan_nudge_sent = True
                     transient_parts.append(
-                        "[GỢI Ý LẬP KẾ HOẠCH]: Chưa có `key='plan'`. Trong lượt này hãy gọi "
-                        "`pin_fact(key='plan', fact='1) [ ] ... 2) [ ] ...')` liệt kê rõ mục tiêu + cách làm nhanh nhất "
-                        "(gom `actions=[...]` trên GUI / 1 script `exec_python` trên CLI/API) kèm thao tác tiếp theo."
+                        "[CHIẾN LƯỢC ĐẦU BÀI]: Chưa có `key='plan'`. Gọi `pin_fact(key='plan', ...)` 1 lần theo 4 dòng: "
+                        "`Mục tiêu:` đầu ra/điều kiện xong | `Nguồn:` đọc gom song song 1 lượt rồi ghim `policy` | "
+                        "`Mẫu lặp:` 1 script `exec_python` (CLI/API) hoặc dò 1 mục rồi lặp `actions=[...]` (GUI) | `Chốt:` read-back thật."
                     )
                 if last_pacing_nudge and not finalize_mode:
                     transient_parts.append(last_pacing_nudge)
@@ -2700,7 +2705,7 @@ class VNPTBuilderAgent(BaseAgent):
                     if _kept:
                         step_tools = _kept
 
-                llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC)
+                llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
                     budget_ln = _format_budget_line(step_idx, elapsed, is_gui=is_gui_surface, soft_budget=TASK_SOFT_BUDGET_SEC)
@@ -2712,6 +2717,7 @@ class VNPTBuilderAgent(BaseAgent):
                     send_messages = [*send_messages[:-1], last_u]
                 orig_model = active_model
                 fallback_from: str | None = None
+                _llm_t0 = time.monotonic()
                 try:
                     resp = await asyncio.wait_for(
                         self._call_llm_v4(
@@ -2726,6 +2732,7 @@ class VNPTBuilderAgent(BaseAgent):
                         ),
                         timeout=llm_cap,
                     )
+                    latency_tracker.record_model(orig_model, time.monotonic() - _llm_t0)
                 except asyncio.TimeoutError:
                     resp = None
                     elapsed_after = time.monotonic() - t0
@@ -2936,14 +2943,18 @@ class VNPTBuilderAgent(BaseAgent):
                                     policy_pinned = True
                                     if last_gui_img_sig and last_gui_img_sig in screen_id_map:
                                         pdf_screen_sids.add(screen_id_map[last_gui_img_sig])
-                                if pkey == "plan":
-                                    plan_pinned = True
+                                if pkey == "plan" and step_idx <= 6:
+                                    plan_writes_early += 1
                                 immutable_this = True
                             trunc_note = (
                                 f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
                                 if len(raw_fact) > PIN_FACT_MAX_CHARS else ""
                             )
-                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}"
+                            plan_churn_note = (
+                                "\n(Gợi ý: đọc gom xong đủ nguồn trước rồi mới cập nhật `key='plan'` 1 lần thay vì sửa sau từng tệp lẻ.)"
+                                if (pkey == "plan" and step_idx <= 6 and plan_writes_early >= 3) else ""
+                            )
+                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}{plan_churn_note}"
                             ws_index.record_action(step_idx, f"pin_fact '{pkey or 'default'}' => {_result_gist(fact, 38)}")
                             consecutive_errors = 0
 
@@ -3462,6 +3473,13 @@ class VNPTBuilderAgent(BaseAgent):
                                 view_image_counts[p] = vi_cnt + 1
                                 if view_image_counts[p] >= 2:
                                     tool_text += f"\n(Lưu ý: đã xem `{p}` {view_image_counts[p]} lần — hãy ghi nhận thông tin bằng `pin_fact` để không xem lặp.)"
+                                if has_gui_api or has_x11:
+                                    gui_inspect_streak += 1
+                                    if gui_inspect_streak >= 3:
+                                        tool_text += (
+                                            f"\n[CHIẾN LƯỢC]: Đã {gui_inspect_streak} lượt chỉ soi/cắt ảnh mà chưa thao tác app "
+                                            "— chốt thông tin vào `key='policy'`/`key='gui_state'` và thực thi ngay mục đầu tiên trong `plan`."
+                                        )
                                 pending_images.append((p, data_url))
                                 saw_image_next = True
                                 consecutive_errors = 0
@@ -3487,6 +3505,19 @@ class VNPTBuilderAgent(BaseAgent):
                                 args = {**args, "actions": raw_actions_g[:12]}
                                 raw_actions_g = args["actions"]
                             seq_g = _parse_actions_arg(raw_actions_g) or [args]
+                            _hit_blk = [
+                                str(k).lower()
+                                for it in seq_g
+                                if str(it.get("type") or it.get("action") or "").lower() == "key"
+                                for k in _normalize_keys_arg(it)
+                                if str(k).lower() in blocked_gui_keys
+                            ]
+                            if _hit_blk:
+                                tool_text = f"CHẶN PHÍM BỊ KHÓA: sidecar GUI đã từ chối `{_hit_blk}` trước đó — đổi cách thao tác khác."
+                                consecutive_errors = 0
+                                traj_obs.append({"content": tool_text})
+                                messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
+                                continue
                             if _should_soft_block_reload(
                                 seq_g,
                                 step_idx=step_idx,
@@ -3575,6 +3606,13 @@ class VNPTBuilderAgent(BaseAgent):
                                 )
                             except asyncio.TimeoutError:
                                 tool_text, data_url = f"gui_desktop lỗi (rc=124): Quá thời gian chờ ({int(cap_gui)}s)", None
+                            if "ACT_HTTP_ERR" in tool_text and "400" in tool_text:
+                                _m_blk = re.search(r"bị khóa[^:\n]*:\s*\[([^\]]+)\]", tool_text, re.IGNORECASE)
+                                if _m_blk:
+                                    for _tk in re.findall(r"['\"]([^'\"]+)['\"]", _m_blk.group(1)):
+                                        blocked_gui_keys.add(_tk.strip().lower())
+                            if is_action_g and not tool_text.startswith("gui_desktop lỗi"):
+                                gui_inspect_streak = 0
                             if data_url:
                                 img_sig = raw_hash_g[0] if raw_hash_g else f"{len(data_url)}:{data_url[-64:]}"
                                 if img_sig == last_gui_img_sig and is_action_g:
@@ -3913,6 +3951,8 @@ class VNPTBuilderAgent(BaseAgent):
                             tool_text, data_url = f"x11_gui lỗi (rc=124): Quá thời gian chờ ({int(cap_x11)}s)", None
                         if data_url:
                             is_action = bool(args.get("actions")) or str(args.get("action") or args.get("type") or "screenshot").strip().lower() != "screenshot"
+                            if is_action and not tool_text.startswith("x11_gui lỗi"):
+                                gui_inspect_streak = 0
                             img_sig = raw_hash_x[0] if raw_hash_x else f"{len(data_url)}:{data_url[-64:]}"
                             if img_sig == last_gui_img_sig and is_action:
                                 await asyncio.sleep(0.6)

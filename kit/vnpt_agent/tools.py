@@ -348,7 +348,11 @@ def build_system_prompt(
 
 Nguyên tắc cốt lõi:
 1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Lập kế hoạch trước khi làm (`pin_fact`):** ở bước 1–2 (sau khi đọc đầu bài/tài liệu quy chế/màn đầu), gọi `pin_fact(key='plan', fact='1) [ ] ... 2) [ ] ...')` ghi ngắn danh sách mục tiêu, ràng buộc và bước kiểm tra; cập nhật `[x]`/`[ ]` khi xong từng mốc để không làm lặp hay lạc hướng. Ghim quy chế vào `key='policy'`.
+2. **Lập chiến lược 4 dòng từ đầu (`pin_fact(key='plan', ...)`):** sau khi gom đủ tài liệu/ảnh/màn đầu, gọi `pin_fact(key='plan', fact=...)` đúng 1 lần theo khuôn:
+   - `Mục tiêu:` tệp đầu ra, định dạng, điều kiện xong.
+   - `Nguồn (1 lượt):` gom đủ file/PDF/ảnh/API song song, đọc xong ghim `key='policy'`, không đọc/zoom lại.
+   - `Mẫu lặp (nếu >=2 mục):` CLI/API viết 1 script `exec_python` làm hết `N` mục; GUI dò đúng `1` mục đầu để chốt thao tác/DB rồi lặp `N-1` mục bằng `actions=[...]` (`URL`/`Ctrl+F` → quyết định → Lưu).
+   - `Chốt:` cách đọc lại trạng thái thật (DB/API/UI/công thức) trước `finish`. Cập nhật `[x]`/`[ ]` theo mốc lớn, không sửa `plan` sau từng tệp lẻ.
 3. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (không comment dài) chạy thẳng bằng `exec_python` — tránh `write_file` rồi copy lại, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp (không `cat /tmp/work/outputs/cmd_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang script `exec_python`.
 4. **OCR song song (`extract_vision`):** khi có nhiều ảnh/PDF scan, gọi `extract_vision(paths=[...])` 1 lượt (mặc định `v-swift`, tự nâng từng ảnh mờ/lỗi lên `v-pro`, tự dùng `pdftotext` cho PDF text, lưu toàn văn vào `/tmp/work/ocr/*.txt` — không OCR lặp).
 5. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`):
@@ -365,7 +369,7 @@ Nguyên tắc cốt lõi:
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác báo `(KHÔNG đổi)`/`(LẶP S#)`.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`, sidecar khóa `f12`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))

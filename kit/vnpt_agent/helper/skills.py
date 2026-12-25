@@ -9,14 +9,12 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Gộp `actions=[...]` (bỏ `screenshot` cuối); nhảy nhanh bằng URL (`ctrl+l→url`) "
-        "hoặc `Ctrl+F` thay cuộn dò từng hàng. Ghép `pin_fact`/ghi file song song; "
-        "trang/PDF dài dùng `scroll_stitch`. Theo đúng mã, định dạng và đơn vị trong đề bài; đọc lại app trước khi ghi output."
+        "[SKILL gui_api] 2 pha: dò đúng 1 mục đầu chốt luồng/DB, rồi lặp `N-1` mục bằng `actions=[...]` (bỏ `screenshot` cuối, nhảy URL `ctrl+l` hoặc `Ctrl+F`). "
+        "Quy chế/PDF chỉ xem 1 lượt rồi ghim `key='policy'` (viewer trắng/mờ thì đừng zoom/crop lặp — chuyển sang danh sách chính). Đọc lại app trước khi ghi output."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Gộp `actions=[{'action':...}]` (bỏ `screenshot` cuối); ưu tiên URL (`ctrl+l→url`) "
-        "hoặc `Ctrl+F` thay cuộn dò từng hàng. Trang/PDF dài dùng `scroll_stitch` (Esc nếu mở nhầm Save). "
-        "Theo đúng mã, định dạng và đơn vị trong đề bài; đọc lại app trước khi ghi output. Cấm pkill Xvfb/xóa .X*-lock."
+        "[SKILL x11_gui] 2 pha: dò đúng 1 mục đầu chốt luồng, rồi lặp `N-1` mục bằng `actions=[{'action':...}]` (bỏ `screenshot` cuối, dùng `Ctrl+F`/URL thay cuộn dò). "
+        "Quy chế/PDF xem 1 lượt rồi ghim `key='policy'`, tránh cắt/soi ảnh màn hình lặp. Đọc lại app trước output. Cấm pkill Xvfb/xóa .X*-lock."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "

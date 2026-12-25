@@ -23,6 +23,28 @@ class StepLatencyTracker:
         self._max_samples = max_samples
         self._ewma: float | None = None
         self._samples: list[float] = []
+        self._model_samples: dict[str, list[float]] = {}
+
+    def record_model(self, model_name: str, duration_sec: float) -> None:
+        key = "pro" if "pro" in (model_name or "").lower() else "swift"
+        val = max(0.5, min(90.0, float(duration_sec)))
+        buf = self._model_samples.setdefault(key, [])
+        buf.append(val)
+        if len(buf) > self._max_samples:
+            del buf[: len(buf) - self._max_samples]
+
+    def llm_cap_for(self, model_name: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
+        """Dynamic per-call timeout derived from measured per-model latency, bounded by budget."""
+        key = "pro" if "pro" in (model_name or "").lower() else "swift"
+        buf = self._model_samples.get(key) or []
+        if len(buf) >= 2:
+            ordered = sorted(buf)
+            p75 = ordered[min(len(ordered) - 1, int(0.75 * (len(ordered) - 1)))]
+            est = max(12.0, min(75.0, max(35.0 if key == "swift" else 45.0, 2.8 * p75)))
+        else:
+            est = 45.0 if key == "pro" else 35.0
+        rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
+        return round(min(est, rem_safe), 1)
 
     def record(self, duration_sec: float) -> None:
         val = max(0.5, min(60.0, float(duration_sec)))
