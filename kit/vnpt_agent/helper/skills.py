@@ -14,9 +14,9 @@ SKILLS: dict[str, str] = {
         "Ghim `policy` 1 lần, cấm quay lại. Read-back mã/trạng thái thật."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Dò 1 mục đầu, lặp `N-1` mục bằng `actions=[{'action':...}]` "
-        "(>=2 thao tác thật, `URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
-        "Ghim `policy` 1 lần, cấm quay lại. Read-back mã/trạng thái thật. Cấm pkill Xvfb."
+        "[SKILL x11_gui] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Bảng nhiều dòng khó đọc: chạy 1 script `xdotool` chụp từng mục ra `/tmp/r*.png` rồi `extract_vision(paths=[...])` 1 lượt. "
+        "Lặp xử lý bằng `actions=[{'action':...}]` (`URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
+        "Ghim `policy` 1 lần, read-back mã/trạng thái thật. Cấm pkill Xvfb."
     ),
     "web_api": (
         "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "
