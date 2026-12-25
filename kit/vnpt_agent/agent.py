@@ -44,16 +44,9 @@ from .helper import (
     BINARY_SHEET_EXTS,
     CHECKPOINT_STEPS,
     ENV_PROBE_CMD,
-    FINALIZE_RESERVE_SEC,
-    GUI_AMBER_BUDGET_SEC,
-    GUI_FINALIZE_RESERVE_SEC,
     GUI_MAX_WAIT_SEC,
-    GUI_PREFER_PRO,
-    GUI_RED_BUDGET_SEC,
-    FINALIZE_STEP_AT,
     HTTP_READ_RE,
     JOB_DIR,
-    MAX_HISTORY_CHARS,
     MAX_SAVED_OUTPUT_CHARS,
     MAX_STEPS,
     MAX_TOOL_OUT_CHARS,
@@ -73,7 +66,6 @@ from .helper import (
     ContextBudget,
     OutputReport,
     ProgressTracker,
-    StallDetector,
     StepLatencyTracker,
     _GUI_KEY_ALIASES,
     _NAV_KEYS,
@@ -102,7 +94,6 @@ from .helper import (
     budget_zone,
     build_full_output_audit_py,
     compact_with_budget,
-    finalize_threshold_sec,
     format_audit_for_verifier,
     format_budget_line as _rt_format_budget_line,
     is_uncertain_ocr,
@@ -138,7 +129,6 @@ from .helper import (
     _pick_models,
     _result_gist,
     _safe_int,
-    _select_route_v3,
     _strip_last_image,
     _timeout_hint,
     _truncate,
@@ -206,12 +196,10 @@ def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
 
 
 def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC) -> float:
-    """Compute dynamic per-call LLM timeout so a late API spike never blows past 540s."""
+    """Compute smooth per-call LLM timeout bounded by remaining budget before `soft_budget`."""
     base = 45.0 if "pro" in (active_model or "").lower() else 35.0
-    rem = max(12.0, soft_budget - elapsed)
-    if elapsed >= 400.0:
-        return min(base, max(12.0, (soft_budget - 10.0) - elapsed))
-    return min(base, rem)
+    rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
+    return min(base, rem_safe)
 
 
 def _format_budget_line(
@@ -2444,7 +2432,7 @@ class VNPTBuilderAgent(BaseAgent):
                 f"### Gợi ý OCR song song:\nPhát hiện {len(probe_imgs)} ảnh"
                 + (f" ({img_preview})" if img_preview else "")
                 + (" và PDF scan" if "SCANNED" in file_schema else "")
-                + " — gọi `extract_vision(paths=[...])` 1 lượt song song (mặc định `high_precision=True`, lưu toàn văn tại `/tmp/work/ocr/*.txt`).\n"
+                + " — gọi `extract_vision(paths=[...])` 1 lượt song song (mặc định `v-swift`, tự nâng từng ảnh mờ/lệch bảng lên `v-pro`, lưu toàn văn tại `/tmp/work/ocr/*.txt`).\n"
             )
 
         user_intro = (
@@ -2500,7 +2488,6 @@ class VNPTBuilderAgent(BaseAgent):
         screen_id_map: dict[str, str] = {}
         seen_gui_transitions: set[tuple[str, str, str]] = set()
         gui_loop_epochs: dict[tuple[str, str, str], int] = {}
-        progress_epoch = 0
         last_progress_step = 0
         policy_pinned = False
         plan_pinned = False
@@ -2510,7 +2497,6 @@ class VNPTBuilderAgent(BaseAgent):
         latency_tracker = StepLatencyTracker()
         context_budget = ContextBudget()
         progress_tracker = ProgressTracker(cooldown_steps=3)
-        last_gui_simple_exec = False
         self._last_stale_answer_warned_for_mut = 0
         self._last_soft_out_rejects = 0
         last_type_step = -10
@@ -2523,7 +2509,6 @@ class VNPTBuilderAgent(BaseAgent):
         recent_gui_states: list[tuple[str, str, tuple[int, int] | None]] = []
         plan_nudge_sent = False
         last_pacing_nudge = ""
-        last_gui_nav_only = False
         gui_stuck_count = 0
         unchanged_img_count = 0
         last_click_xy: tuple[int, int] | None = None
@@ -2537,7 +2522,6 @@ class VNPTBuilderAgent(BaseAgent):
         mutations_line_count = 0
         step_warn_sent = False
         finalize_mode_sent = False
-        token_warn_sent = False
         self._last_rt_tokens = (0, 0)
         self._last_rt_note = ""
         failed_pdf_paths: set[str] = set()
@@ -2604,10 +2588,10 @@ class VNPTBuilderAgent(BaseAgent):
                 coarse_sig = _coarse_gui_action_sig(g_args)
                 trans_key = (prev_sid, coarse_sig, cur_sid)
                 prev_epoch = gui_loop_epochs.get(trans_key)
-                repeated_without_progress = prev_epoch is not None and prev_epoch == progress_epoch
+                repeated_without_progress = prev_epoch is not None and prev_epoch == progress_tracker.progress_epoch
                 if is_action:
                     seen_gui_transitions.add(trans_key)
-                    gui_loop_epochs[trans_key] = progress_epoch
+                    gui_loop_epochs[trans_key] = progress_tracker.progress_epoch
                 if is_action and img_sig == prev_img_sig:
                     status_txt = "KHÔNG đổi"
                     is_noop = True
@@ -2645,17 +2629,7 @@ class VNPTBuilderAgent(BaseAgent):
 
                 rem_sec_now = TASK_SOFT_BUDGET_SEC - elapsed
                 finalize_reserve_sec = latency_tracker.finalize_threshold_sec(TASK_SOFT_BUDGET_SEC)
-                finalize_mode = elapsed >= finalize_reserve_sec or step_idx >= FINALIZE_STEP_AT
-                if not token_warn_sent and (total_in + total_out) >= 450_000:
-                    token_warn_sent = True
-                    finalize_mode = True
-                    messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[CẢNH BÁO NGÂN SÁCH TOKEN — {(total_in + total_out):,} token] "
-                            "Chốt kết quả đã xác minh vào `/app/output/` (hoặc kiểm tra nhẹ read-back) và gọi `finish` ngay."
-                        ),
-                    })
+                finalize_mode = elapsed >= finalize_reserve_sec or step_idx >= (MAX_STEPS - 4)
                 if finalize_mode and not finalize_mode_sent:
                     finalize_mode_sent = True
                     messages.append({
@@ -2719,10 +2693,8 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool_args=last_tool_args,
                     finalize_mode=finalize_mode,
                 )
-                last_gui_nav_only = False
-                last_gui_simple_exec = False
                 step_effort = "medium" if (
-                    rem_sec_now >= 220.0
+                    rem_sec_now >= max(90.0, 6.0 * latency_tracker.estimate_sec())
                     and (
                         escalate_next
                         or consecutive_errors >= 2
@@ -2773,11 +2745,15 @@ class VNPTBuilderAgent(BaseAgent):
                 if last_pacing_nudge and not finalize_mode:
                     transient_parts.append(last_pacing_nudge)
                     last_pacing_nudge = ""
-                view_messages = _build_windowed_messages(
-                    messages,
-                    immutable_indices=immutable_indices,
-                    pinned_indices=pinned_indices,
-                    ledger=ws_index.ledger,
+                view_messages = (
+                    _build_windowed_messages(
+                        messages,
+                        immutable_indices=immutable_indices,
+                        pinned_indices=pinned_indices,
+                        ledger=ws_index.ledger,
+                    )
+                    if context_budget.pressure(messages) >= 1.35
+                    else messages
                 )
                 send_messages = _attach_index_block(view_messages, "\n\n".join(transient_parts))
 
@@ -2830,11 +2806,7 @@ class VNPTBuilderAgent(BaseAgent):
                             if not fb_model or fb_model == active_model or rem_fb < 18.0:
                                 continue
                             active_model = fb_model
-                            fb_timeout = (
-                                min(fb_cap, max(12.0, (TASK_SOFT_BUDGET_SEC - 10.0) - elapsed_fb))
-                                if elapsed_fb >= 400.0
-                                else min(fb_cap, max(8.0, rem_fb - 3.0))
-                            )
+                            fb_timeout = min(fb_cap, max(12.0, (TASK_SOFT_BUDGET_SEC - 10.0) - elapsed_fb))
                             try:
                                 resp = await asyncio.wait_for(
                                     self._call_llm_v4(
@@ -3022,7 +2994,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         messages[old_idx]["content"] = f"[pin_fact cũ cho key='{pkey}' đã được thay thế]"
                                 pinned_facts.append(fact)
                                 ws_index.record_pin_key(pkey)
-                                progress_epoch += 1
+                                progress_tracker.mark_progress()
                                 last_progress_step = step_idx
                                 fact_low = fact.lower()
                                 if pkey in ("policy", "quy_che", "rule", "rules") or any(
@@ -3159,7 +3131,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 if len(ws_index.mutations) > prev_muts:
                                     action_log.record(step_idx, fn_name, "write", target="api")
                                 if _is_out_py:
-                                    progress_epoch += 1
+                                    progress_tracker.mark_progress()
                                     last_progress_step = step_idx
                                     action_log.record(step_idx, fn_name, "output", target="answer.json")
                                 if len(ws_index.mutations) > prev_muts or "[Đầu ra /app/output]:" in tool_text:
@@ -3383,7 +3355,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
                                 ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
                                 if _is_out_wf:
-                                    progress_epoch += 1
+                                    progress_tracker.mark_progress()
                                     last_progress_step = step_idx
                                     action_log.record(step_idx, fn_name, "output", target=p)
                                 _bname = os.path.basename(p)
@@ -3464,7 +3436,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
                                 ws_index.record_action(step_idx, f"edit_file {p} -> OK")
                                 if _is_out_ef:
-                                    progress_epoch += 1
+                                    progress_tracker.mark_progress()
                                     last_progress_step = step_idx
                                     action_log.record(step_idx, fn_name, "output", target=p)
                                 _bname = os.path.basename(p)
@@ -3746,7 +3718,7 @@ class VNPTBuilderAgent(BaseAgent):
                                         raw_same=(img_sig == last_gui_img_sig),
                                     )
                                 if is_action_g and change_kind_g == "local_ui":
-                                    progress_epoch += 1
+                                    progress_tracker.mark_progress()
                                     last_progress_step = step_idx
                                 diff_pct_g = metrics_g.get("diff_pct")
                                 if diff_pct_g is None and last_gui_thumb is not None and cur_thumb_g is not None:
@@ -3829,15 +3801,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 saw_image_next = True
                                 consecutive_errors = 0
                                 img_changed_g = img_sig not in recent_gui_img_sigs
-                                nav_only_g = all(_is_gui_nav_action(a) for a in seq_g)
-                                last_gui_nav_only = bool(is_action_g and img_changed_g and nav_only_g and not is_stall_g)
-                                last_gui_simple_exec = bool(
-                                    is_action_g
-                                    and img_changed_g
-                                    and not is_stall_g
-                                    and change_kind_g in ("structural", "scroll_moved", "local_ui")
-                                    and (len(seq_g) >= 2 or act_kind_g in ("type", "key", "scroll"))
-                                )
                                 if is_action_g and (img_sig == last_gui_img_sig or (img_sig in recent_gui_img_sigs and call_sig == last_gui_sig)):
                                     unchanged_img_count += 1
                                     gui_stuck_count += 1
@@ -4100,7 +4063,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     raw_same=(img_sig == last_gui_img_sig),
                                 )
                             if is_action and change_kind_x == "local_ui":
-                                progress_epoch += 1
+                                progress_tracker.mark_progress()
                                 last_progress_step = step_idx
                             diff_pct_x = metrics_x.get("diff_pct")
                             if diff_pct_x is None and last_gui_thumb is not None and cur_thumb_x is not None:
@@ -4202,16 +4165,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 unchanged_img_count = 0
                                 gui_stuck_count = 0
                                 micro_diff_streak = 0
-                            img_changed_x = img_sig not in recent_gui_img_sigs
-                            nav_only_x = all(_is_gui_nav_action(a) for a in seq_x)
-                            last_gui_nav_only = bool(is_action and img_changed_x and nav_only_x and not is_stall_x)
-                            last_gui_simple_exec = bool(
-                                is_action
-                                and img_changed_x
-                                and not is_stall_x
-                                and change_kind_x in ("structural", "scroll_moved", "local_ui")
-                                and (len(seq_x) >= 2 or act_kind_x in ("type", "key", "scroll"))
-                            )
                             recent_gui_img_sigs.append(img_sig)
                             if len(recent_gui_img_sigs) > 4:
                                 recent_gui_img_sigs.pop(0)
@@ -4496,7 +4449,7 @@ class VNPTBuilderAgent(BaseAgent):
                 elif any(fn in ("finish", "pin_fact") for fn in _step_fns) and len(_step_fns) == 1:
                     _obs_kind, _obs_target = "meta", "side_tool" if (has_gui_api or has_x11) else "meta"
                 _step_progressed = bool(
-                    action_log.last_step("write") == step_idx
+                    (action_log.last_step("write") == step_idx and not _gui_tcs)
                     or action_log.last_step("output") == step_idx
                     or (any(fn == "pin_fact" for fn in _step_fns) and consecutive_errors == 0)
                     or (consecutive_errors == 0 and any(fn in ("extract_vision", "write_file", "edit_file") for fn in _step_fns))

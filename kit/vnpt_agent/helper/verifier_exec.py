@@ -167,7 +167,9 @@ def format_audit_for_verifier(audit: dict[str, Any], out_check: str) -> tuple[st
     ev_lines = [f"OUT_CHECK: {out_check}"]
     ev_lines.append(f"ANOMALIES ({len(anomalies)}): " + ("; ".join(str(x) for x in anomalies[:12]) if anomalies else "không"))
     if cross.get("mut_only") or cross.get("out_only"):
-        ev_lines.append(f"ID_DIFF: mut_only={cross.get('mut_only', [])}, out_only={cross.get('out_only', [])}")
+        ev_lines.append(
+            f"CODE_OVERLAP_REF (chỉ tham khảo mẫu mã, có thể gồm SKU sản phẩm): mut_only={cross.get('mut_only', [])}, out_only={cross.get('out_only', [])}"
+        )
     ev_lines.append(f"WRITES_LOG: total={writes_total}, err_4xx_5xx={writes_err}")
     if writes_tail:
         ev_lines.append("WRITES_TAIL:\n" + "\n".join(str(x)[:200] for x in writes_tail[-8:]))

@@ -140,8 +140,13 @@ class ProgressTracker:
         is_new_state = bool(state_hash) and state_hash not in self._seen_states
         if state_hash:
             self._seen_states.add(state_hash)
-        if progressed or is_new_state:
+        if progressed:
             self.mark_progress(state_hash=state_hash)
+            return None
+        if is_new_state:
+            # First visit to a new screen is forward navigation (no nag),
+            # without bumping progress_epoch so earlier A->B edges remain detectable.
+            self._recent_no_progress.clear()
             return None
 
         sig = action_sig or target

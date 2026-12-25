@@ -8,7 +8,6 @@ from typing import Any
 from .config import (
     API_ERR_OUT_RE,
     BINARY_IMAGE_EXTS,
-    MAX_HISTORY_CHARS,
     MAX_TOOL_OUT_CHARS,
     PIN_FACT_MAX_CHARS,
     POLICY_KEYWORDS,

@@ -62,12 +62,7 @@ LOGIN_WALL_RE = re.compile(
     r"|<title>[^<]*(?:đăng nhập|login|sign\s*in)[^<]*</title>[\s\S]{0,2000}<input[^>]+type=['\"]?password['\"]?",
     re.IGNORECASE,
 )
-FINALIZE_RESERVE_SEC = 480
-GUI_FINALIZE_RESERVE_SEC = 420
-FINALIZE_STEP_AT = 64
 GUI_PREFER_PRO = False
-GUI_AMBER_BUDGET_SEC = 390
-GUI_RED_BUDGET_SEC = 480
 GUI_MAX_WAIT_SEC = 0.6
 
 REQUIRED_TOOL_ARGS_V4 = {
