@@ -91,7 +91,7 @@ class ContextBudget:
     windowed byte count from a raw message list.
     """
 
-    def __init__(self, *, target_tokens: int = TARGET_PROMPT_TOKENS, chars_per_token: float = 3.6) -> None:
+    def __init__(self, *, target_tokens: int = TARGET_PROMPT_TOKENS, chars_per_token: float = 2.7) -> None:
         self.target_tokens = max(2000, int(target_tokens))
         self.last_prompt_tokens: int = 0
         self.last_sent_chars: int = 0
@@ -195,6 +195,139 @@ def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gis
     parts.append(f"len={len(text)}")
     head = " | ".join(parts)
     return f"[biên lai: {head}{saved}] {gist}".strip()
+
+
+_READONLY_TOOLS = frozenset({"read_file", "view_image", "extract_vision", "check_jobs"})
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "gui_desktop", "x11_gui", "start_job", "kill_job"})
+_BASH_WRITE_RE = re.compile(
+    r"(?:>>?|\b(?:rm|mv|cp|tee|mkdir|touch|chmod|chown|python3?|perl|node|pip)\b|"
+    r"\bsed\s+-i\b|-X\s*(?:POST|PUT|PATCH|DELETE)\b|--data|-d\s)",
+    re.IGNORECASE,
+)
+_RECEIPT_HEADER_RE = re.compile(r"^\[biên lai:\s*([^\]]+)\]")
+_RECEIPT_MUTATION_RE = re.compile(
+    r"(?:\b(?:post|put|patch|delete)_(?:json|form)\b|\bwrite_(?:file|json|csv|xlsx)\b|"
+    r"\bupdate_xlsx\w*\b|\brecalc_xlsx\b|/writes\.jsonl\b|\bHTTP\s+(?:POST|PUT|PATCH|DELETE)\b)",
+    re.IGNORECASE,
+)
+
+
+def _index_tool_responses(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """Map tool_call_id -> raw tool response text."""
+    lookup: dict[str, str] = {}
+    for msg in messages:
+        if msg.get("role") == "tool" and msg.get("tool_call_id"):
+            content = msg.get("content")
+            lookup[str(msg["tool_call_id"])] = content if isinstance(content, str) else ""
+    return lookup
+
+
+def _is_failed_tool_response(content: str) -> bool:
+    """True when a paired tool response reports non-zero exit code or error."""
+    text = (content or "").lstrip()
+    if not text:
+        return False
+    m_rc = _EXIT_CODE_RE.match(text)
+    if m_rc:
+        return m_rc.group(1) != "0"
+    if text.startswith("[biên lai:"):
+        m_hdr = _RECEIPT_HEADER_RE.match(text)
+        return bool(m_hdr and "| ERR" in m_hdr.group(1))
+    low = text[:180].lower()
+    return any(tok in low for tok in ("traceback", "syntaxerror", "lỗi ", "lỗi:", "chặn ", "error:"))
+
+
+def _is_rollup_eligible_receipt(
+    content: str,
+    tool_name: str = "",
+    raw_args: str = "",
+) -> bool:
+    """True only for OK, non-saved, read-only `[biên lai: ...]` receipts safe to merge."""
+    if not content.startswith("[biên lai:"):
+        return False
+    m_hdr = _RECEIPT_HEADER_RE.match(content)
+    if not m_hdr:
+        return False
+    hdr = m_hdr.group(1)
+    if "saved=/tmp/work/" in hdr or "saved=/tmp/work/" in content:
+        return False
+    if "| ERR" in hdr or "| ERR" in content[:180]:
+        return False
+    parts = [p.strip() for p in hdr.split("|")]
+    tname = (tool_name or (parts[0] if parts else "")).strip()
+    if tname in _WRITE_TOOLS:
+        return False
+    if _RECEIPT_MUTATION_RE.search(content):
+        return False
+    if tname in _READONLY_TOOLS:
+        return True
+    if tname in ("run_bash", "run_parallel"):
+        target = raw_args or (parts[1] if len(parts) > 1 else "")
+        return not bool(_BASH_WRITE_RE.search(target))
+    return False
+
+
+def _receipt_summary_label(content: str) -> str:
+    m_hdr = _RECEIPT_HEADER_RE.match(content)
+    if not m_hdr:
+        return "step"
+    parts = [p.strip() for p in m_hdr.group(1).split("|") if p.strip()]
+    keep = [p for p in parts[:3] if p != "OK" and not p.startswith("len=")]
+    return ":".join(keep)[:48] if keep else "step"
+
+
+def _rollup_old_receipts(
+    msgs: list[dict[str, Any]],
+    *,
+    end_idx: int | None = None,
+    immutable_indices: set[int] | None = None,
+    tc_lookup: dict[str, tuple[str, str]] | None = None,
+) -> int:
+    """Merge consecutive OK read-only `[biên lai: ...]` messages in-place (preserving indices,
+    `tool_call_id` pairing, every `saved=/tmp/work/...` path, every `ERR`, and every write receipt).
+    Returns number of receipts collapsed.
+    """
+    limit = len(msgs) if end_idx is None else max(0, min(len(msgs), int(end_idx)))
+    immutable = immutable_indices or set()
+    lookup = tc_lookup if tc_lookup is not None else _index_tool_calls(msgs)
+    run: list[tuple[int, str]] = []
+    collapsed = 0
+
+    def _flush() -> None:
+        nonlocal collapsed
+        if len(run) >= 2:
+            labels = [_receipt_summary_label(c) for _, c in run]
+            summary = f"[tổng hợp {len(run)} bước: {'; '.join(labels)}]"
+            if len(summary) > 560:
+                summary = summary[:556] + "...]"
+            first_idx = run[0][0]
+            msgs[first_idx]["content"] = summary
+            for idx_r, _ in run[1:]:
+                msgs[idx_r]["content"] = "[đã gộp]"
+            collapsed += len(run) - 1
+        run.clear()
+
+    for idx in range(2, limit):
+        if idx in immutable:
+            _flush()
+            continue
+        msg = msgs[idx]
+        role = msg.get("role")
+        if role == "assistant":
+            # Keep run open across consecutive assistant->tool receipt turns.
+            continue
+        if role != "tool" or not isinstance(msg.get("content"), str):
+            _flush()
+            continue
+        content = msg["content"]
+        tid = str(msg.get("tool_call_id") or "")
+        tname, rargs = lookup.get(tid, ("", ""))
+        if _is_rollup_eligible_receipt(content, tname, rargs):
+            run.append((idx, content))
+        else:
+            _flush()
+    _flush()
+    return collapsed
 
 
 def _index_tool_calls(messages: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -325,7 +458,7 @@ def compact_with_budget(
         return pressure
 
     aggressive = pressure >= 1.25
-    keep_recent = 6 if aggressive else 8
+    keep_recent = 4 if aggressive else 8
     raw_cutoff = max(2, len(messages) - keep_recent)
     step_epoch = max(1, int(epoch_size))
     if pressure >= 1.12:
@@ -340,21 +473,32 @@ def compact_with_budget(
         cutoff = max(2, min(raw_cutoff, budget.frozen_cutoff or epoch_cutoff))
     arg_cap = 220 if aggressive else 360
     tc_lookup = _index_tool_calls(messages)
+    resp_lookup = _index_tool_responses(messages)
 
     # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
-    # while keeping the latest turn completely intact so prompts stay below the 12K knee.
+    # while keeping the latest turn and the immediately preceding failed script readable.
     recent_end = max(cutoff, _latest_turn_start(messages))
+    asst_turns = [
+        i for i in range(len(messages))
+        if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")
+    ]
+    prev_asst_idx = asst_turns[-2] if len(asst_turns) >= 2 else -1
     for idx in range(cutoff, recent_end):
         if idx in immutable:
             continue
         msg = messages[idx]
         role = msg.get("role")
         if role == "assistant":
+            is_prev_turn = idx == prev_asst_idx
             for tc in msg.get("tool_calls") or []:
                 fn = tc.get("function")
                 if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
                     continue
                 if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 600:
+                    if is_prev_turn:
+                        resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
+                        if _is_failed_tool_response(resp_txt):
+                            continue
                     fn["arguments"] = _shrink_code_arg_stub(fn["arguments"], cap=280)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
@@ -387,10 +531,12 @@ def compact_with_budget(
                     msg["content"] = _compact_tool_output(content, cap, "pinned")
                 continue
             # Normal and noise old tool outputs collapse to clean typed receipts.
-            if content.startswith("[biên lai:"):
+            if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
                 continue
             if len(content) > (180 if idx in noise else 320):
                 tid = str(msg.get("tool_call_id") or "")
                 tname, rargs = tc_lookup.get(tid, ("", ""))
                 msg["content"] = format_typed_receipt(tname, rargs, content)
+    if pressure >= 1.05:
+        _rollup_old_receipts(messages, end_idx=cutoff, immutable_indices=immutable, tc_lookup=tc_lookup)
     return pressure

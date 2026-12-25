@@ -145,60 +145,124 @@ def _normalize_x11_key(item: dict[str, Any]) -> str:
     return "+".join(mapped) if mapped else "Return"
 
 
+_URL_LIKE_RE = re.compile(
+    r"(?:://|\blocalhost\b|\b[a-z0-9-]+\.local\b|\b[a-z0-9.-]+:\d{2,5}/)",
+    re.IGNORECASE,
+)
+
+
+def _is_url_like_text(text: str) -> bool:
+    """True when typed text looks like a URL, host, localhost, or *.local address."""
+    return bool(text and _URL_LIKE_RE.search(text))
+
+
+def _is_find_shortcut(toks: set[str]) -> bool:
+    return ("ctrl" in toks or "control" in toks) and "f" in toks
+
+
+def _is_url_bar_shortcut(toks: set[str]) -> bool:
+    return (
+        (("ctrl" in toks or "control" in toks) and "l" in toks)
+        or ("alt" in toks and "d" in toks)
+        or "f6" in toks
+    )
+
+
 def has_gui_text_input(seq: list[dict[str, Any]]) -> bool:
-    """True when a GUI sequence types text outside a Ctrl+F find bar."""
+    """True when a GUI sequence types non-URL text outside find (Ctrl+F) and URL (Ctrl+L/Alt+D/F6) bars."""
     in_find = False
+    in_url_bar = False
     for item in seq:
         if not isinstance(item, dict):
             continue
         act = str(item.get("type") or item.get("action") or "").strip().lower()
         if act == "key":
             toks = set(_extract_key_tokens(item))
-            if ("ctrl" in toks or "control" in toks) and "f" in toks:
-                in_find = True
+            if _is_find_shortcut(toks):
+                in_find, in_url_bar = True, False
+            elif _is_url_bar_shortcut(toks):
+                in_url_bar, in_find = True, False
             elif "escape" in toks or "esc" in toks or "return" in toks or "enter" in toks:
-                in_find = False
+                in_find = in_url_bar = False
         elif act == "type":
-            if in_find:
+            if in_find or in_url_bar or _is_url_like_text(str(item.get("text") or "")):
                 continue
             return True
         elif act in ("click", "double_click", "triple_click"):
-            in_find = False
+            in_find = in_url_bar = False
     return False
 
 
 def is_gui_submit_like(seq: list[dict[str, Any]], *, prev_had_type: bool = False) -> bool:
-    """True when a GUI sequence submits/saves (Enter outside Ctrl+F, Ctrl+S, or non-find type+click)."""
+    """True when a GUI sequence submits/saves (Ctrl+S, Enter outside find/URL bar & non-URL type, or non-URL/non-search type followed by a click)."""
     has_type = prev_had_type
-    has_click = False
+    clicked_after_type = False
     in_find = False
+    in_url_bar = False
+    last_type_was_url = False
     for item in seq:
         if not isinstance(item, dict):
             continue
         act = str(item.get("type") or item.get("action") or "").strip().lower()
         if act == "key":
             toks = set(_extract_key_tokens(item))
-            if ("ctrl" in toks or "control" in toks) and "f" in toks:
-                in_find = True
+            if _is_find_shortcut(toks):
+                in_find, in_url_bar = True, False
+            elif _is_url_bar_shortcut(toks):
+                in_url_bar, in_find = True, False
             elif "escape" in toks or "esc" in toks:
-                in_find = False
+                in_find = in_url_bar = False
+                last_type_was_url = False
             elif ("ctrl" in toks or "control" in toks) and "s" in toks:
                 return True
             elif "enter" in toks or "return" in toks:
-                if in_find:
-                    in_find = False
+                if in_find or in_url_bar or last_type_was_url:
+                    in_find = in_url_bar = False
+                    last_type_was_url = False
                     continue
                 return True
         elif act == "type":
-            if in_find:
+            txt = str(item.get("text") or "")
+            if in_find or in_url_bar:
                 continue
+            if _is_url_like_text(txt):
+                last_type_was_url = True
+                continue
+            last_type_was_url = False
             has_type = True
+            clicked_after_type = False
         elif act in ("click", "double_click"):
-            in_find = False
-            has_click = True
+            in_find = in_url_bar = False
+            if has_type:
+                clicked_after_type = True
         elif act == "triple_click":
-            in_find = False
-    return bool(has_type and has_click)
+            in_find = in_url_bar = False
+    return bool(has_type and clicked_after_type)
+
+
+def is_gui_click_mutation_candidate(seq: list[dict[str, Any]], change_kind: str) -> bool:
+    """True when `seq` performs a non-navigation click outside find/URL bars and causes local_ui/structural change."""
+    if change_kind not in ("local_ui", "structural"):
+        return False
+    in_find = False
+    in_url_bar = False
+    for item in seq:
+        if not isinstance(item, dict):
+            continue
+        act = str(item.get("type") or item.get("action") or "").strip().lower()
+        if act == "key":
+            toks = set(_extract_key_tokens(item))
+            if _is_find_shortcut(toks):
+                in_find, in_url_bar = True, False
+            elif _is_url_bar_shortcut(toks):
+                in_url_bar, in_find = True, False
+            elif "escape" in toks or "esc" in toks or "enter" in toks or "return" in toks:
+                in_find = in_url_bar = False
+        elif act in ("click", "double_click", "right_click"):
+            if not in_find and not in_url_bar:
+                return True
+            in_find = in_url_bar = False
+    return False
 
 
 def _is_gui_mutating_seq(seq: list[dict[str, Any]]) -> bool:
@@ -276,22 +340,8 @@ def _gui_seq_ends_with_clear_or_find(seq: list[dict[str, Any]]) -> bool:
 
 
 def _gui_seq_is_submit_like(seq: list[dict[str, Any]], *, prev_had_type: bool = False) -> bool:
-    """True when a GUI sequence looks like a real Save/Approve/Reject submission."""
-    has_type = prev_had_type
-    has_click = False
-    for item in seq:
-        act = str(item.get("type") or item.get("action") or "").strip().lower()
-        if act == "type":
-            has_type = True
-        elif act in ("click", "double_click"):
-            has_click = True
-        elif act == "key":
-            toks = set(_extract_key_tokens(item))
-            if ("enter" in toks or "return" in toks) and has_type:
-                return True
-            if ("ctrl" in toks or "control" in toks) and "s" in toks:
-                return True
-    return bool(has_type and has_click)
+    """Backward-compatible alias delegating to `is_gui_submit_like`."""
+    return is_gui_submit_like(seq, prev_had_type=prev_had_type)
 
 
 def _strip_redundant_screenshots(seq: list[dict[str, Any]], take_shot: bool) -> list[dict[str, Any]]:

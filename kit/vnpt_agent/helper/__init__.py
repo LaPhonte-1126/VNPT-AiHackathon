@@ -134,6 +134,9 @@ from .gui_driver import (
     _batch_has_blind_select_submit,
     coerce_gui_actions,
     find_blocked_gui_key_hits,
+    has_gui_text_input,
+    is_gui_click_mutation_candidate,
+    is_gui_submit_like,
     parse_blocked_gui_keys,
 )
 from .runtime import (

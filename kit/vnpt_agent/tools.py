@@ -7,10 +7,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "exec_python",
             "description": (
-                "Chạy script Python trực tiếp trong container qua upload_file (không lỗi escape bash/WinError 206, "
-                "tự kiểm tra cú pháp trên host trước khi chạy, tự thêm /tmp vào sys.path để import `vnpt_kit`). "
-                "Container KHÔNG có `openpyxl`/`pypdf`/`PyPDF2`/`fitz`/`PIL`/`requests`/`pandas`/`numpy` — dùng `vnpt_kit.*`. "
-                "Ưu tiên `exec_python` trực tiếp (KHÔNG gọi `write_file` rồi copy lại vào `exec_python`)."
+                "Chạy Python trong container (`/tmp` đã ở `sys.path` cho `vnpt_kit`, tự kiểm cú pháp trước khi chạy). "
+                "Thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy` — dùng `vnpt_kit.*`. Chạy thẳng `code`, không qua `write_file`."
             ),
             "parameters": {
                 "type": "object",
@@ -28,9 +26,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "extract_vision",
             "description": (
-                "Trích xuất nguyên văn văn bản tiếng Việt, số liệu, ngày tháng và bảng Markdown "
-                "từ NHIỀU ảnh hoặc trang PDF scan SONG SONG trong 1 lượt (nhanh hơn nhiều so với gọi `view_image` từng tệp; "
-                "trả về văn bản bền vững không bị rơi khỏi ngữ cảnh khi nén lịch sử)."
+                "Trích xuất chữ Việt, số, ngày và bảng Markdown từ nhiều ảnh/PDF scan SONG SONG trong 1 lượt "
+                "(lưu văn bản bền vững vào `/tmp/work/ocr/*.txt`)."
             ),
             "parameters": {
                 "type": "object",
@@ -43,8 +40,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "prompt": {"type": "string", "description": "Mô tả các trường, con số hoặc bảng cần trích xuất chính xác."},
                     "page_start": {"type": "integer", "default": 1, "description": "Trang PDF bắt đầu."},
                     "page_end": {"type": "integer", "default": 8, "description": "Trang PDF kết thúc."},
-                    "high_precision": {"type": "boolean", "default": False, "description": "Mặc định False (chạy v-swift trước cho nhanh, harness tự nâng riêng từng ảnh lên v-pro nếu phát hiện [mờ]/bảng lỗi/rỗng). Chỉ đặt True ngay từ đầu khi ảnh có con dấu, chữ ký hoặc chữ viết tay khó."},
-                    "force_reocr": {"type": "boolean", "default": False, "description": "True CHỈ khi bản OCR trước báo [mờ] hoặc thiếu chữ (tối đa 1 lần/ảnh; harness tự chặn nếu bản v-pro đã đầy đủ)."},
+                    "high_precision": {"type": "boolean", "default": False, "description": "True chỉ khi có dấu/chữ ký/chữ viết tay khó (mặc định False: v-swift trước, tự nâng v-pro nếu mờ)."},
+                    "force_reocr": {"type": "boolean", "default": False, "description": "True chỉ khi bản trước báo [mờ]/thiếu chữ (tối đa 1 lần/ảnh)."},
                 },
                 "required": ["paths"],
             },
@@ -54,7 +51,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Chạy lệnh bash trong container (cwd=/app). Output dài hơn 8000 ký tự được rút gọn trên prompt và lưu toàn bộ bản đầy đủ vào /tmp/work/outputs/cmd_*.txt.",
+            "description": "Chạy bash trong container (cwd=/app). Output >8000 ký tự lưu tại `/tmp/work/outputs/cmd_*.txt`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -70,9 +67,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "read_file",
             "description": (
-                "Đọc thông minh mọi loại tệp: văn bản/code/JSON/CSV/XML, Word (.docx), Excel (.xlsx/.xls), PDF (.pdf) và ảnh (.png/.jpg/.webp/.gif/.bmp). "
-                "Hỗ trợ `query` (tìm đúng đoạn cần xem), `sheet` (chọn sheet Excel), `page_start`/`page_end` (trang PDF), "
-                "và `summarize=true` (dùng mô hình rút trích ý chính từ tài liệu dài thay vì cắt theo từ khóa)."
+                "Đọc tệp text/JSON/CSV/XML/DOCX/XLSX/PDF/ảnh. Hỗ trợ `query`, `sheet`, `page_start`/`page_end`, `summarize=true`."
             ),
             "parameters": {
                 "type": "object",
@@ -97,7 +92,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Ghi nội dung UTF-8 vào tệp dữ liệu/đầu ra (`/app/output/*`). KHÔNG dùng `write_file` cho script Python cần chạy ngay rồi copy lại vào `exec_python` — hãy gọi thẳng `exec_python(code=...)` (hoặc kèm `verify_cmd` nếu bắt buộc dùng `write_file`).",
+            "description": "Ghi UTF-8 vào tệp dữ liệu/đầu ra (`/app/output/*`). Script Python cần chạy ngay thì gọi `exec_python`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -114,9 +109,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "edit_file",
             "description": (
-                "Sửa một hoặc nhiều đoạn ngắn trong tệp có sẵn bằng tìm-và-thay chính xác (mỗi đoạn khớp đúng 1 lần). "
-                "Truyền `(target, replacement)` hoặc mảng `edits=[{'target':..., 'replacement':...}]` để sửa nhiều chỗ trong 1 lượt. "
-                "Có thể kèm `verify_cmd` để kiểm tra ngay sau khi sửa."
+                "Sửa 1 hoặc nhiều đoạn duy nhất trong tệp bằng tìm-thay chính xác (`target`/`replacement` hoặc `edits=[{target,replacement}]`). "
+                "Tùy chọn `verify_cmd`."
             ),
             "parameters": {
                 "type": "object",
@@ -146,7 +140,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "view_image",
-            "description": "Xem trực tiếp 1 ảnh PNG/JPG/JPEG/WEBP/GIF (không dùng cho PDF). Tùy chọn `crop={x,y,w,h}` để cắt 1:1 độ phân giải gốc soi con dấu/chữ ký/số nhỏ (tiết kiệm token ảnh). Nhiều ảnh/PDF scan ưu tiên `extract_vision`.",
+            "description": "Xem 1 ảnh (không PDF). Tùy chọn `crop={x,y,w,h}` 1:1 soi dấu/số nhỏ. Nhiều ảnh ưu tiên `extract_vision`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -173,10 +167,10 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "gui_desktop",
             "description": (
-                "Tương tác desktop HTTP http://gui.local:8000 (Bearer token /app/.gui_token) kèm ảnh 1280x720 có lưới tọa độ và nhãn trạng thái `S#->S#`. "
-                "Khi gọi đơn lẻ dùng tham số cấp trên `\"action\"`, hoặc truyền mảng JSON `\"actions\"` (KHÔNG truyền chuỗi) để gom >=2 thao tác thật trong 1 lượt (harness tự chụp ảnh cuối, KHÔNG cần kèm `wait`/`screenshot` cuối). "
-                "Khác biệt schema: bên trong từng phần tử của `\"actions\"` BẮT BUỘC dùng khóa `\"type\"` (không dùng `\"action\"`); "
-                "`scroll` CHỈ nhận `x, y, dy` (`dy` nguyên trong `[-10, 10]`, `!= 0`, không `dx`), `key` dùng mảng `\"keys\"` (vd `[\"ctrl\",\"f\"]`, `[\"enter\"]`), `wait` dùng `\"seconds\"` (không `\"ms\"`)."
+                "Desktop HTTP `http://gui.local:8000` (ảnh 1280x720 + lưới + `S#->S#`). "
+                "Đơn lẻ dùng `\"action\"`; gom >=2 bước dùng mảng `\"actions\"` (không chuỗi, không kèm `wait`/`screenshot` cuối). "
+                "Trong `\"actions\"` BẮT BUỘC dùng `\"type\"` (không `\"action\"`); "
+                "`scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"`, `wait` dùng `\"seconds\"`."
             ),
             "parameters": {
                 "type": "object",
@@ -213,9 +207,8 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "x11_gui",
             "description": (
-                "Tương tác màn hình ảo X11 DISPLAY=:99 (xdotool + import -window root) kèm ảnh chụp có lưới tọa độ và nhãn trạng thái `S#->S#`. "
-                "Truyền `action` đơn lẻ hoặc mảng JSON `actions` (vd `[{'action':'click','x':100,'y':200},{'action':'key','key':'Page_Down'}]`) để gom >=2 thao tác thật (harness tự chụp ảnh cuối, KHÔNG cần kèm `wait`/`screenshot` cuối). "
-                "CẤM chạy `pkill Xvfb` hay xóa `/tmp/.X99-lock`."
+                "Màn hình X11 `DISPLAY=:99` (ảnh có lưới + `S#->S#`). Đơn lẻ dùng `action`, gom >=2 bước dùng `actions=[{'action':...}]` "
+                "(tự chụp ảnh cuối). Cấm `pkill Xvfb` / xóa `/tmp/.X99-lock`."
             ),
             "parameters": {
                 "type": "object",
@@ -246,7 +239,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "pin_fact",
-            "description": "Ghim ngắn gọn quy tắc/ràng buộc/trạng thái quan trọng (tối đa 1200 ký tự) để luôn giữ nguyên trong bộ nhớ làm việc dù lịch sử bị nén. Truyền `key` giống nhau để ghi đè bản ghi cũ; đặt `delete=true` kèm `key` để xóa hẳn bản ghi.",
+            "description": "Ghim ngắn (<=1200 ký tự) quy tắc/trạng thái giữ qua nén. Cùng `key` ghi đè; `delete=true` để xóa.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -262,7 +255,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_parallel",
-            "description": "Chạy SONG SONG tối đa 4 lệnh bash độc lập (tự giới hạn theo CPU/RAM trống của container). Output dài được lưu toàn bộ vào /tmp/work/outputs/cmd_*.txt.",
+            "description": "Chạy song song 2–4 lệnh bash độc lập (tự giới hạn CPU/RAM). Log dài lưu `/tmp/work/outputs/cmd_*.txt`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -281,7 +274,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "start_job",
-            "description": "Khởi chạy 1 lệnh nặng chạy nền (setsid, tự kiểm tra CPU/RAM trống của container). Log đầy đủ lưu tại /tmp/work/jobs/j*.out và tự động báo khi hoàn tất.",
+            "description": "Chạy nền 1 lệnh nặng (`setsid`). Log lưu `/tmp/work/jobs/j*.out`, tự báo khi xong.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -297,7 +290,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "check_jobs",
-            "description": "Kiểm tra trạng thái và 20 dòng log mới nhất của các tác vụ nền đang chạy hoặc vừa xong (kèm đường dẫn /tmp/work/jobs/j*.out).",
+            "description": "Xem trạng thái và 20 dòng cuối log của tác vụ nền (`/tmp/work/jobs/j*.out`).",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -308,7 +301,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "kill_job",
-            "description": "Dừng hẳn 1 tác vụ nền đang chạy theo `job_id` (vd: `j1`), kèm toàn bộ tiến trình con.",
+            "description": "Dừng tác vụ nền theo `job_id` (vd: `j1`) kèm tiến trình con.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -322,7 +315,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "finish",
-            "description": "Kết thúc tác vụ. Harness tự kiểm tra SHA-256 dữ liệu gốc, cấu trúc JSON/CSV/XLSX trong /app/output trước khi cho phép kết thúc.",
+            "description": "Kết thúc tác vụ sau khi harness kiểm tra SHA-256 dữ liệu gốc và định dạng `/app/output`.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -341,41 +334,51 @@ def build_system_prompt(
     has_gui_api: bool = True,
     has_x11: bool = True,
     has_parallel: bool = True,
+    has_web_api: bool = True,
+    has_docs_or_images: bool = True,
 ) -> str:
     """Build a lean, surface-aware system prompt to avoid sending unused rules every step."""
-    parts = [
-        """Bạn là kỹ sư AI tự chủ giải quyết bài toán VNPT Track 2 (Linux, dữ liệu `/app`, đầu ra `/app/output/`).
-
-Nguyên tắc cốt lõi:
-1. **Bảo toàn dữ liệu gốc:** không sửa/xóa `/app/files`, `/app/du_lieu_cu`, `/app/backup`. Chỉ ghi đầu ra vào `/app/output/`.
-2. **Lập kế hoạch chuỗi thao tác từ đầu (`pin_fact(key='plan', ...)`):** sau khi gom đủ tài liệu/ảnh/bảng đầu, gọi `pin_fact(key='plan', fact=...)` 1 lần để chuẩn bị sẵn **hàng đợi & chuỗi đi ít bước nhất** (không viết lại đề bài chung chung):
-   - `Mục tiêu:` tệp đầu ra, định dạng, điều kiện xong.
-   - `Nguồn (1 lượt):` gom đủ file/PDF/ảnh/API song song; đọc xong ghim `key='policy'` đúng 1 lần, KHÔNG quay lại đọc/zoom/ghim lại.
-   - `Hàng đợi & Chuỗi lặp:` CLI/API gom hết `N` mục vào `1` script `exec_python`; GUI liệt kê đủ mã/dòng cần xử lý `[m1, m2, ...]`, dò đúng `1` mục đầu chốt chuỗi mẫu (URL/phím tắt/nút/ô nhập/Lưu), rồi lặp `N-1` mục bằng `actions=[...]` (>=2 thao tác thật mỗi lượt, bỏ `wait`/`screenshot` cuối).
-   - `Chốt:` read-back trạng thái thật (DB/API/UI/công thức) trước `finish`, ghi tăng dần kết quả đã xác minh. Chỉ cập nhật `[x]`/`[ ]` theo mốc lớn.
-   - `Nhịp 3 pha:` (1) gom đọc/OCR song song 1–2 lượt đầu → (2) tính & kiểm tra toàn bộ bằng 1 script Python (lưu `/tmp/work/plan.json`; bài nhiều mục có thể lưu `/tmp/work/checklist.json` mặc định `"pending"`) → (3) thực thi ghi batch + read-back xác nhận sớm trước khi sát trần thời gian.
-3. **Code-as-Action (`exec_python`):** viết script Python ngắn gọn (không comment dài) chạy thẳng bằng `exec_python` — tránh `write_file` rồi copy lại, tránh `python3 -c` và tránh lặp `run_bash`/`curl` rời rạc. Dùng `read_file` cho từng tệp (không `cat /tmp/work/outputs/cmd_*.txt`). Nếu đã đọc 1 tệp >=3 lần, chuyển sang script `exec_python`.
-4. **OCR song song (`extract_vision`):** khi có nhiều ảnh/PDF scan, gọi `extract_vision(paths=[...])` 1 lượt (mặc định `v-swift`, tự nâng từng ảnh mờ/lỗi lên `v-pro`, tự dùng `pdftotext` cho PDF text, lưu toàn văn vào `/tmp/work/ocr/*.txt` — không OCR lặp).
-5. **Dùng `/tmp/vnpt_kit.py`:** container không có internet và thường thiếu `openpyxl`, `pypdf`, `PyPDF2`, `fitz`, `PIL`, `pytesseract`, `requests`, `numpy`, `cv2`, `pandas` (`exec_python` đã thêm `/tmp` vào `sys.path`):
-   - Tệp/bảng: `read_pdf(path, page_start=None, page_end=None, timeout=20) -> str`, `read_docx(path) -> list[str]`, `read_xml(path, max_items=200) -> list[dict]`, `read_json(path) -> Any`, `write_json(path, data, indent=2) -> str`, `search_files(root='/app', contains=None, exts=None, max_hits=40) -> list[dict]`, `read_table(path, sheet=None) -> list[dict]`, `read_xlsx_sheets(path, sheet=None) -> dict[str, dict]`, `update_xlsx_cells(path, sheet, updates, out_path=None) -> str`, `write_xlsx(path, {sheet: list[list]|list[dict]}, recalc=True) -> str`, `recalc_xlsx(path, timeout=30) -> list[str]`, `write_csv(path, rows, fieldnames=None, delimiter=',') -> str`.
-   - Chuẩn hóa/mã hóa VN: `parse_vn_date(val) -> date|None`, `parse_vn_number(val) -> float|None`, `normalize_nfc(text) -> str`, `detect_vn_encoding(text) -> str`, `auto_decode_vn(text) -> (str, enc)`, `tcvn3_to_unicode(text) -> str`, `vni_to_unicode(text) -> str`.
-   - Web/HTML: `http_forms(html) -> list[{action, method, enctype, fields:[{tag, name, type, value, options}]}]` (không phải `inputs`), `extract_tables(html) -> list[list[dict[str, str]]]` (dòng là `dict` theo tên cột, không phải `row[0]`), `HttpSession.from_session_file('/app/.session')` (`get`/`head`/`post_form` → `(status, str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` → `(status, data)`; `post`/`put`/`patch`/`delete` → `json=` trả `(status, data)`, `data=`/rỗng trả `(status, str)`; `get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)` → `(status, list)`). Hàm tắt: `http_get`/`post_form` → `(status, str)`, `get_json`/`post_json` → `(status, data)` (không có `http_post`), `read_file(path, sheet=None)` (không dùng cho ảnh).
-6. **Bộ nhớ `/tmp/work/` & chống lặp:** đọc `[CHỈ MỤC HIỆN TẠI]` và `[Tóm tắt đã làm => kết quả gần nhất]` ở cuối prompt để không lặp việc cũ. Đầu ra đầy đủ lưu sẵn trong `/tmp/work/` (tra bằng `read_file(path, query=...)`):
-   - `/tmp/work/history.jsonl` (nhật ký từng bước) | `/tmp/work/outputs/cmd_*.txt` (output lệnh dài) | `/tmp/work/ocr/*.txt` (toàn văn OCR) | `/tmp/work/jobs/j*.out` (log chạy nền) | `/tmp/work/writes.jsonl` (biên lai ghi HTTP)."""
+    kit_lines = [
+        "5. **`/tmp/vnpt_kit.py`** (thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
+        "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
+        "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `detect_vn_encoding`, `auto_decode_vn`, `tcvn3_to_unicode`, `vni_to_unicode`.",
+        "   - Trạng thái: `save_state(key, obj)`, `load_state(key, default=None)`, `load_session(path='/app/.session')`.",
     ]
+    if has_web_api:
+        kit_lines.append(
+            "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
+            "`HttpSession.from_session_file('/app/.session')` (`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
+            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`post_form`/`get_json`/`post_json`."
+        )
+    parts = [
+        "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
+        "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
+        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** gom đủ nguồn rồi ghim 1 lần (hàng đợi `N` mục + chuỗi mẫu + điều kiện xong). Đọc nguồn xong ghim `key='policy'` 1 lần, không đọc lại.\n"
+        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm.",
+        "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
+    ]
+    if has_docs_or_images:
+        parts.append("4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`, không OCR lặp).")
+    parts.append("\n".join(kit_lines))
+    parts.append(
+        "6. **`/tmp/work/`:** tra `read_file(path, query=...)` thay vì lặp việc: "
+        "`/tmp/work/history.jsonl` | `/tmp/work/outputs/cmd_*.txt` | `/tmp/work/ocr/*.txt` | `/tmp/work/jobs/j*.out` | `/tmp/work/writes.jsonl`."
+    )
     ops: list[str] = []
     if has_parallel:
-        ops.append("- Song song/nền: `run_parallel` (2–4 lệnh độc lập), `start_job`/`check_jobs`/`kill_job` (việc nặng chạy nền).")
-    ops.append("- Web/API: bám `api_map`, `http_forms()`, `get_all_pages` (so `len(items) == total`); timeout khi ghi thì `GET` kiểm tra trước.")
+        ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
+    if has_web_api:
+        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; timeout ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
-        ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác báo `(KHÔNG đổi)`/`(LẶP S#)`.")
+        ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ nhận `x,y,dy` (`[-10, 10]`, `!=0`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
-    parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
-    parts.append("8. **Read-back trước `finish`:** đọc lại trạng thái thật (API/UI — kiểm đúng cột trạng thái/mã lý do đã lưu, KHÔNG báo theo dự định), kiểm tra định dạng/công thức `.xlsx` (không `None`), Unicode NFC, đủ mục theo đề bài. Luôn gọi công cụ mỗi lượt.")
-    parts.append("9. **Chống suy đoán & không bịa kết quả:** không bao giờ tự điền giá trị suy đoán hoặc giả vờ hoàn tất cho trường/mục chưa xác minh hay chưa ghi thật khi dữ liệu thiếu hoặc sắp hết giờ; ghi rõ trạng thái thiếu/chưa xác minh kèm lý do cụ thể.")
+    if ops:
+        parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
+    parts.append("8. **Read-back trước `finish`:** kiểm trạng thái thật (API/UI), công thức `.xlsx` (không `None`), NFC, đủ mục. Luôn gọi tool mỗi lượt.")
+    parts.append("9. **Chống bịa:** không tự điền suy đoán cho mục chưa xác minh/chưa ghi thật; ghi rõ trạng thái thiếu kèm lý do.")
     return "\n".join(parts)
 
 

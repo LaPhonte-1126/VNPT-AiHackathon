@@ -1846,6 +1846,46 @@ def read_file(path: str, sheet: str | None = None) -> Any:
         return f.read()
 
 
+_STATE_CACHE_DIR = "/tmp/work/cache"
+
+
+def _state_path(key: str) -> str:
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(key or "").strip()).strip("._") or "state"
+    return os.path.join(_STATE_CACHE_DIR, f"{safe_key}.json")
+
+
+def save_state(key: str, obj: Any) -> str:
+    """Atomically write JSON state to `/tmp/work/cache/<safe_key>.json`."""
+    dest = _state_path(key)
+    os.makedirs(_STATE_CACHE_DIR, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=_STATE_CACHE_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def load_state(key: str, default: Any = None) -> Any:
+    """Load JSON state from `/tmp/work/cache/<safe_key>.json`, returning `default` if missing."""
+    dest = _state_path(key)
+    if not os.path.isfile(dest):
+        return default
+    with open(dest, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def load_session(path: str = "/app/.session") -> HttpSession:
+    """Shortcut returning `HttpSession.from_session_file(path)`."""
+    return HttpSession.from_session_file(path)
+
+
 read_csv = read_table
 '''
 

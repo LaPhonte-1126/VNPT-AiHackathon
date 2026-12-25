@@ -9,35 +9,30 @@ from typing import Any
 # Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
 SKILLS: dict[str, str] = {
     "gui_api": (
-        "[SKILL gui_api] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Dò 1 mục đầu chốt luồng/DB, lặp `N-1` mục bằng `actions=[...]` "
-        "(>=2 thao tác thật, `URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
-        "Ghim `policy` 1 lần, cấm quay lại. Read-back mã/trạng thái thật."
+        "[SKILL gui_api] Lập `Hàng đợi`+`Chuỗi mẫu` trong `plan`. Dò 1 mục chốt luồng, lặp `N-1` mục bằng `actions` "
+        "(`URL`/`Ctrl+F`, bỏ `screenshot` cuối; không gộp mù dropdown+Submit). Ghim `policy` 1 lần; read-back trạng thái thật."
     ),
     "x11_gui": (
-        "[SKILL x11_gui] Lập `Hàng đợi` + `Chuỗi mẫu` trong `plan`. Bảng nhiều dòng khó đọc: chạy 1 script `xdotool` chụp từng mục ra `/tmp/r*.png` rồi `extract_vision(paths=[...])` 1 lượt. "
-        "Lặp xử lý bằng `actions=[{'action':...}]` (`URL`/`Ctrl+F`, bỏ `wait`/`screenshot` cuối; không gộp mù dropdown+Submit). "
-        "Ghim `policy` 1 lần, read-back mã/trạng thái thật. Cấm pkill Xvfb."
+        "[SKILL x11_gui] Lập `Hàng đợi`+`Chuỗi mẫu`. Bảng dày: `xdotool` chụp `/tmp/r*.png` rồi `extract_vision(paths=[...])` 1 lượt. "
+        "Lặp bằng `actions` (`URL`/`Ctrl+F`, bỏ `screenshot` cuối; không gộp mù dropdown+Submit). Ghim `policy` 1 lần; cấm `pkill Xvfb`."
     ),
     "web_api": (
-        "[SKILL web_api] Bám `api_map` và `vnpt_kit.HttpSession.from_session_file('/app/.session')`. "
-        "Đọc form qua `http_forms(html)` (khóa `fields`) và bảng qua `extract_tables(html)` (dòng là `dict`). "
-        "Phân trang bằng `get_all_pages` đối chiếu `len(items)==total`. Không gửi lại lệnh ghi đã OK; timeout thì `GET` kiểm tra trước."
+        "[SKILL web_api] Bám `api_map` + `vnpt_kit.load_session()`. "
+        "Form: `http_forms(html)` (`fields`); bảng: `extract_tables(html)` (`dict`). "
+        "Phân trang `get_all_pages`, kiểm `len(items)==total`. Không gửi lại ghi đã OK."
     ),
     "excel": (
-        "[SKILL excel] Không có `openpyxl`/`pandas` — dùng `vnpt_kit.read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`. "
-        "Trước `finish` kiểm tra giá trị công thức đã tính sẵn (không `None`, không `#REF!/#DIV/0!/#VALUE!/#NAME?`)."
+        "[SKILL excel] Dùng `vnpt_kit.read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`. "
+        "Kiểm công thức đã tính (không `None`, không `#REF!/#DIV/0!/#VALUE!/#NAME?`)."
     ),
     "pdf_ocr": (
-        "[SKILL pdf_ocr] PDF có text dùng `vnpt_kit.read_pdf(path, page_start, page_end)`. "
-        "PDF scan hoặc >=2 ảnh gọi `extract_vision(paths=[...])` 1 lượt song song (lưu `/tmp/work/ocr/*.txt`, không OCR lặp)."
+        "[SKILL pdf_ocr] PDF text dùng `vnpt_kit.read_pdf`. PDF scan/>=2 ảnh gọi `extract_vision(paths=[...])` 1 lượt."
     ),
     "doc_xml_vn": (
-        "[SKILL doc_xml_vn] `.docx` dùng `vnpt_kit.read_docx(path)`, `.xml` dùng `vnpt_kit.read_xml(path)`. "
-        "Chữ Việt cũ kiểm tra `auto_decode_vn` / `tcvn3_to_unicode` / `vni_to_unicode`; chuẩn hóa `normalize_nfc`, `parse_vn_date`, `parse_vn_number`."
+        "[SKILL doc_xml_vn] `.docx`/`xml`: `read_docx`/`read_xml`. Mã Việt cũ: `auto_decode_vn`/`tcvn3_to_unicode`/`vni_to_unicode`; chuẩn hóa `normalize_nfc`, `parse_vn_date`, `parse_vn_number`."
     ),
     "logs_bulk": (
-        "[SKILL logs_bulk] Tệp log/CSV/JSONL lớn lọc và tổng hợp bằng 1 script `exec_python` (không phân trang `read_file` thủ công); "
-        "kiểm tra múi giờ (UTC vs UTC+7), mã hóa và trùng lặp trước khi xuất kết quả."
+        "[SKILL logs_bulk] Lọc log/CSV/JSONL lớn bằng 1 script `exec_python`; kiểm múi giờ (UTC vs UTC+7), mã hóa, trùng lặp."
     ),
 }
 
