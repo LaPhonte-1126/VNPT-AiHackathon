@@ -2875,8 +2875,9 @@ class VNPTBuilderAgent(BaseAgent):
                     protect_last_image_msgs=last_turn_image_msgs,
                 )
                 _step_extra: dict[str, Any] = {}
-                if context_budget.last_receipt_stats.get("candidates", 0) > 0:
-                    _step_extra["receipt_stats"] = {k: v for k, v in context_budget.last_receipt_stats.items() if v}
+                _rstats = getattr(context_budget, "last_receipt_stats", None)
+                if isinstance(_rstats, dict) and _rstats.get("candidates", 0) > 0:
+                    _step_extra["receipt_stats"] = {k: v for k, v in _rstats.items() if v}
                 if context_budget.last_compacted_chars > 0 or context_budget.last_rollup_count > 0:
                     _step_extra["ctx_compact"] = {
                         "chars": context_budget.last_compacted_chars,
@@ -3056,7 +3057,6 @@ class VNPTBuilderAgent(BaseAgent):
                 _step_extra["xhigh_used"] = xhigh_turns_used
                 _step_extra["medium_used"] = medium_turns_used
                 _step_extra["est_prompt_chars"] = _sent_prompt_chars
-                _step_extra["prompt_role_chars"] = prompt_role_chars(send_messages, step_tools)
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
                 if step_effort == "xhigh" and rem_sec_now >= 60.0:
@@ -3076,6 +3076,7 @@ class VNPTBuilderAgent(BaseAgent):
                     else:
                         last_u["content"] = f"{last_u.get('content') or ''}\n\n{budget_ln}".strip()
                     send_messages = [*send_messages[:-1], last_u]
+                _step_extra["prompt_role_chars"] = prompt_role_chars(send_messages, step_tools)
                 orig_model = active_model
                 fallback_from: str | None = None
                 _llm_t0 = time.monotonic()
