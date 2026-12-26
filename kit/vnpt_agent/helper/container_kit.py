@@ -1490,7 +1490,47 @@ _PAGER_SINGLE_RE = re.compile(r"(?:trang|page)\s*(\d+)\b", re.I)
 _TOTAL_RE = re.compile(r"(\d[\d.,]*)\s*(?:dòng|bản ghi|kết quả|rows|results|items|records)", re.I)
 _PAGE_QS = ("page", "trang", "p", "offset", "start", "per", "per_page", "limit")
 _PAGER_SEEN: dict = {}
+_PAGER_WARNED_PATHS: set[str] = set()
 _PAGER_UNHANDLED_EXCEPTION = False
+
+
+class _PagerLinkParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[str, str, str]] = []
+        self.current: dict[str, Any] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() == "a" and self.current is None:
+            values = {k.lower(): v or "" for k, v in attrs}
+            self.current = {"href": values.get("href", ""), "rel": values.get("rel", ""), "text": []}
+
+    def handle_data(self, data: str) -> None:
+        if self.current is not None:
+            self.current["text"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "a" and self.current is not None:
+            self.links.append((self.current["href"], self.current["rel"], " ".join(self.current["text"])))
+            self.current = None
+
+
+def _pager_has_next(raw: str, page: int) -> bool:
+    parser = _PagerLinkParser()
+    parser.feed(raw)
+    parser.close()
+    for href, rel, label in parser.links:
+        parsed = urllib.parse.urlsplit(href)
+        query = urllib.parse.parse_qs(parsed.query)
+        next_page = any(
+            str(value).isdigit() and int(value) == page + 1
+            for key in ("page", "trang")
+            for value in query.get(key, [])
+        )
+        is_next = "next" in rel.lower().split() or bool(re.search(r"\b(?:next|tiếp|sau)\b", label, re.I))
+        if next_page and is_next:
+            return True
+    return False
 
 
 def pager_info(html_text):
@@ -1505,8 +1545,17 @@ def pager_info(html_text):
     m = _PAGER_SINGLE_RE.search(plain)
     if not m:
         return None
-    has_next = bool(re.search(r"(?:[?&](?:page|trang)=|\brel\s*=\s*['\"]?next\b|>\s*(?:next|tiếp|sau)\s*<)", raw, re.I))
-    return {"page": int(m.group(1)), "pages": None, "total": t.group(1) if t else None, "has_next": has_next}
+    page = int(m.group(1))
+    container = re.search(
+        r"<(\w+)\b(?=[^>]*(?:class|id)\s*=\s*['\"][^'\"]*(?:pagination|pager|paging)[^'\"]*['\"]|role\s*=\s*['\"]navigation['\"])[^>]*>(.*?)</\1\s*>",
+        raw,
+        re.I | re.S,
+    )
+    in_pager = bool(container and _PAGER_SINGLE_RE.search(re.sub(r"<[^>]*>", " ", container.group(2))))
+    has_next = _pager_has_next(raw, page)
+    if not in_pager and not has_next:
+        return None
+    return {"page": page, "pages": None, "total": t.group(1) if t else None, "has_next": has_next}
 
 
 def _note_pager(url, html_text):
@@ -1528,10 +1577,11 @@ def _warn_pager():
     for key, st in _PAGER_SEEN.items():
         pages = st["pages"]
         incomplete = len(st["seen"]) < pages if pages else st["has_next"]
-        if incomplete:
+        if incomplete and key not in _PAGER_WARNED_PATHS:
             current = max(st["seen"], default=0)
             total_pages = str(pages) if pages else "?"
             print(f"[PAGINATION INCOMPLETE] {key}: mới tải trang {current}/{total_pages} (khai báo {st['total'] or '?'} dòng) - lặp đủ mọi trang (`get_many`) rồi mới kết luận thiếu dữ liệu.", file=sys.stderr)
+            _PAGER_WARNED_PATHS.add(key)
 
 
 _PAGER_ORIGINAL_EXCEPTHOOK = sys.excepthook
@@ -1584,11 +1634,16 @@ def _looks_uncommitted_200(body_text: str, content_type: str = "") -> bool:
             obj = json.loads(text)
         except ValueError:
             obj = None
-        if isinstance(obj, dict) and ("error" in obj or obj.get("ok") is False or obj.get("success") is False):
+        if isinstance(obj, dict) and (bool(obj.get("error")) or obj.get("ok") is False or obj.get("success") is False):
             return True
-    if re.search(r"<form\b[^>]*\bmethod\s*=\s*(['\"]?)post\1", text, re.I) and re.search(r"xác nhận|xac nhan|confirm|resubmit", text, re.I):
+    forms = [m.group(0) for m in re.finditer(r"<form\b(?=[^>]*\bmethod\s*=\s*(['\"]?)post\1)[^>]*>.*?</form\s*>", text, re.I | re.S)]
+    headings = re.findall(r"<(?:title|h1|h2)\b[^>]*>.*?</(?:title|h1|h2)\s*>", text, re.I | re.S)
+    confirmation_context = " ".join((*forms, *headings))
+    if re.search(r"xác nhận|xac nhan|confirm|resubmit", confirmation_context, re.I):
         return True
-    return bool(re.search(r"(?:class\s*=\s*['\"][^'\"]*(?:error|alert-danger)[^'\"]*['\"]|\b(?:error| lỗi|that bai|failed)\s*[:!])", text, re.I))
+    alert = re.search(r"<(?:div|p|span)\b(?=[^>]*(?:class\s*=\s*['\"][^'\"]*(?:error|alert-danger|alert-error)[^'\"]*['\"]|role\s*=\s*['\"]alert['\"]))[^>]*>.*?</(?:div|p|span)\s*>", text, re.I | re.S)
+    error_headings = re.findall(r"<(?:title|h1)\b[^>]*>.*?</(?:title|h1)\s*>", text, re.I | re.S)
+    return bool((alert and re.search(r"error|lỗi|that bai|failed|thất bại", alert.group(0), re.I)) or re.search(r"error|lỗi|that bai|failed|thất bại", " ".join(error_headings), re.I))
 
 
 def _body_pairs(body, content_type):
@@ -1600,15 +1655,17 @@ def _body_pairs(body, content_type):
             items = urllib.parse.parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
     except ValueError:
         return []
-    hidden = {"csrf", "_csrf", "token", "m", "loc", "action"}
+    hidden = {"csrf", "_csrf", "csrf_token", "csrfmiddlewaretoken", "_token", "authenticity_token", "__requestverificationtoken", "requestverificationtoken", "session_nonce"}
     return sorted({hashlib.sha1(f"{k}={v}".encode("utf-8")).hexdigest()[:8] for k, v in items if str(k).lower() not in hidden})[:80]
 
 
 def _near_dup_prior(method, url, pairs, path=MUTATION_LOG_PATH):
     if len(pairs) < 3 or not os.path.isfile(path):
         return False
+    best = None
+    best_rank = None
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for row_index, line in enumerate(f):
             try:
                 e = json.loads(line)
             except ValueError:
@@ -1619,13 +1676,17 @@ def _near_dup_prior(method, url, pairs, path=MUTATION_LOG_PATH):
                 overlap = len(old & new) / max(len(old), len(new))
                 diff_count = len(old ^ new)
                 if diff_count == 0 or (overlap >= 0.8 and diff_count >= 1):
-                    return {
+                    rank = (diff_count == 0, overlap, row_index)
+                    if best_rank is not None and rank <= best_rank:
+                        continue
+                    best_rank = rank
+                    best = {
                         "overlap": overlap,
                         "diff_count": diff_count,
                         "block": diff_count == 0 or (overlap >= 0.9 and max(len(old), len(new)) >= 6),
                         "response": str(e.get("response_preview") or "committed response recorded")[:120],
                     }
-    return None
+    return best
 
 
 def _prior_response_snippet(method, url, payload_hash, path=MUTATION_LOG_PATH):
@@ -2683,7 +2744,7 @@ def apply_plan(name, write_fn, read_fn):
     res = {"written": [], "skipped": [], "refused": [], "failed": [], "read_failed": []}
     for r in load_state(name, []) or []:
         live = None if r.get("skip") else read_fn(r)
-        if not r.get("skip") and live is None:
+        if not r.get("skip") and live is None and r.get("baseline") is not None:
             res["read_failed"].append((r["id"], "sửa read_fn (trả về None)"))
         elif r.get("skip") or _match(live, r["target"]):
             res["skipped"].append(r["id"])
