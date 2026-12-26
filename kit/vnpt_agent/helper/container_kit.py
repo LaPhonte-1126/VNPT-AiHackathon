@@ -8,6 +8,7 @@ from pathlib import Path
 VNPT_KIT_PY = r'''"""Lightweight helper toolkit for VNPT Track 2 tasks (auto-installed at /tmp/vnpt_kit.py)."""
 from __future__ import annotations
 
+import atexit
 import csv
 import datetime as _dt
 import hashlib
@@ -1484,7 +1485,40 @@ def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
     return out
 
 
-def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | None, resp_text: str) -> None:
+_PAGER_RE = re.compile(r"(?:trang|page)\s*(\d+)\s*(?:/|of|trên)\s*(\d+)", re.I)
+_TOTAL_RE = re.compile(r"(\d[\d.,]*)\s*(?:dòng|bản ghi|kết quả|rows|results|items|records)", re.I)
+_PAGE_QS = ("page", "trang", "p", "offset", "start", "per", "per_page", "limit")
+_PAGER_SEEN: dict = {}
+
+
+def pager_info(html_text):
+    m = _PAGER_RE.search(html_text or "")
+    t = _TOTAL_RE.search(html_text or "")
+    return {"page": int(m.group(1)), "pages": int(m.group(2)), "total": t.group(1) if t else "?"} if m else None
+
+
+def _note_pager(url, html_text):
+    info = pager_info(html_text)
+    if info:
+        sp = urllib.parse.urlsplit(url)
+        qs = sorted((k, v) for k, v in urllib.parse.parse_qsl(sp.query) if k.lower() not in _PAGE_QS)
+        st = _PAGER_SEEN.setdefault(sp.path + "?" + urllib.parse.urlencode(qs), {"pages": 0, "total": "?", "seen": set()})
+        st["pages"], st["total"] = max(st["pages"], info["pages"]), info["total"]
+        st["seen"].add(info["page"])
+
+
+def _warn_pager():
+    for key, st in _PAGER_SEEN.items():
+        if len(st["seen"]) < st["pages"]:
+            print(f"[PAGINATION INCOMPLETE] {key}: mới tải trang {sorted(st['seen'])[:8]}/{st['pages']} (khai báo {st['total']} dòng) - lặp đủ mọi trang (`get_many`) rồi mới kết luận thiếu dữ liệu.", file=sys.stderr)
+
+
+atexit.register(_warn_pager)
+
+
+def _record_mutation(
+    method: str, url: str, status: int, body_bytes: bytes | None, resp_text: str, pairs: list | None = None
+) -> None:
     m = method.upper()
     if m not in ("POST", "PUT", "PATCH", "DELETE"):
         return
@@ -1496,6 +1530,7 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
         "status": int(status),
         "ok": ok,
         "payload_hash": hashlib.sha256(body_bytes or b"").hexdigest()[:16],
+        "pairs": pairs or [],
         "err_preview": "" if ok else re.sub(r"\s+", " ", (resp_text or "")).strip()[:200],
     }
     try:
@@ -1507,6 +1542,34 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+def _body_pairs(body, content_type):
+    try:
+        if "json" in (content_type or ""):
+            obj = json.loads(body.decode("utf-8", "replace"))
+            items = obj.items() if isinstance(obj, dict) else []
+        else:
+            items = urllib.parse.parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
+    except ValueError:
+        return []
+    return sorted({hashlib.sha1(f"{k}={v}".encode("utf-8")).hexdigest()[:8] for k, v in items})[:80]
+
+
+def _near_dup_prior(method, url, pairs, path=MUTATION_LOG_PATH):
+    if len(pairs) < 3 or not os.path.isfile(path):
+        return False
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            prev = e.get("pairs") if isinstance(e, dict) else None
+            if prev and e.get("method") == method and e.get("url") == url and e.get("ok") is True:
+                if len(set(prev) & set(pairs)) >= 0.8 * max(len(prev), len(pairs)):
+                    return True
+    return False
 
 
 def _has_prior_2xx_write(
@@ -1832,19 +1895,25 @@ class HttpSession:
             if _has_prior_2xx_write(m, full_url, payload_hash):
                 print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already 2xx)", file=sys.stderr)
                 return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
+        pairs = _body_pairs(body, content_type) if (m in ("POST", "PUT", "PATCH") and body) else []
+        if pairs and not allow_duplicate and _near_dup_prior(m, full_url, pairs):
+            print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {m} {full_url} (>=80% trường trùng lần ghi 2xx trước) - kiểm tra trang danh sách có hàng mới chưa; chỉ gọi lại với allow_duplicate=True nếu thật sự cần tạo thêm.", file=sys.stderr)
+            return (409, {"near_duplicate_skip": True}) if parse_json else (409, '{"near_duplicate_skip": true}')
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
                 txt = "" if m == "HEAD" else resp.read().decode("utf-8", "replace")
-                _record_mutation(m, full_url, resp.status, body, txt)
+                if m == "GET" and not parse_json:
+                    _note_pager(full_url, txt)
+                _record_mutation(m, full_url, resp.status, body, txt, pairs=pairs)
                 return resp.status, self._decode_body(txt, parse_json, url=full_url, status=resp.status)
         except urllib.error.HTTPError as e:
             txt = "" if m == "HEAD" else e.read().decode("utf-8", "replace")
-            _record_mutation(m, full_url, e.code, body, txt)
+            _record_mutation(m, full_url, e.code, body, txt, pairs=pairs)
             return e.code, self._decode_body(txt, parse_json, url=full_url, status=e.code)
         except Exception as e:
-            _record_mutation(m, full_url, 0, body, repr(e))
+            _record_mutation(m, full_url, 0, body, repr(e), pairs=pairs)
             raise
 
     def get(
@@ -2181,25 +2250,31 @@ class HttpSession:
             spec: tuple[str, str, bytes | None, dict[str, str]],
         ) -> tuple[tuple[int, str], urllib.request.Request, list[str]]:
             method, target, body, req_headers = spec
+            ct_hdr = next((str(v) for k, v in req_headers.items() if k.lower() == "content-type"), "")
+            pairs = _body_pairs(body, ct_hdr) if (method in ("POST", "PUT", "PATCH") and body) else []
             if method in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
                 payload_hash = hashlib.sha256(body).hexdigest()[:16]
                 if _has_prior_2xx_write(method, target, payload_hash):
                     print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already 2xx)", file=sys.stderr)
                     req = urllib.request.Request(target, headers=req_headers, method=method)
                     return (200, '{"idempotent_skip": true}'), req, []
+                if pairs and _near_dup_prior(method, target, pairs):
+                    print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {method} {target} (>=80% trường trùng lần ghi 2xx trước) — kiểm tra trang danh sách trước khi gửi lại với allow_duplicate=True.", file=sys.stderr)
+                    req = urllib.request.Request(target, headers=req_headers, method=method)
+                    return (409, '{"near_duplicate_skip": true}'), req, []
             req = urllib.request.Request(target, data=body, headers=req_headers, method=method)
             try:
                 with opener.open(req, timeout=timeout) as resp:
                     status = int(getattr(resp, "status", 200))
                     text = resp.read().decode("utf-8", errors="replace")
-                    _record_mutation(method, target, status, body, text)
+                    _record_mutation(method, target, status, body, text, pairs=pairs)
                     return (status, text), req, list(resp.headers.get_all("Set-Cookie", []))
             except urllib.error.HTTPError as e:
                 text = e.read().decode("utf-8", errors="replace") if getattr(e, "fp", None) else str(e)
-                _record_mutation(method, target, int(e.code), body, text)
+                _record_mutation(method, target, int(e.code), body, text, pairs=pairs)
                 return (int(e.code), text), req, list(e.headers.get_all("Set-Cookie", []))
             except Exception as e:
-                _record_mutation(method, target, 0, body, repr(e))
+                _record_mutation(method, target, 0, body, repr(e), pairs=pairs)
                 return (0, f"[ERR] {e}"), req, []
 
         first = _send_one(req_specs[0])

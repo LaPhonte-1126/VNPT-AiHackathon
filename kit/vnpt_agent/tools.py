@@ -350,7 +350,7 @@ def build_system_prompt(
             "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
             "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
-            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
+            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`; `pager_info(html)->dict|None` (`page`,`pages`,`total:str`; HTML phân trang: `get_many` qua `page=1..pages`); ghi gần-trùng lần 2xx trước bị `NEAR_DUPLICATE_SKIP` (HTTP 409) trừ khi `allow_duplicate=True`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
         )
     parts = [
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",

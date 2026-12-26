@@ -310,6 +310,16 @@ def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
     return rep.hard, rep.soft
 
 
+def _rate_limit_delay_sec(attempt: int) -> float:
+    return min(
+        62.0,
+        max(
+            RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)],
+            61.0 - (time.time() % 60.0),
+        ),
+    )
+
+
 def _compute_llm_cap(active_model: str, elapsed: float, soft_budget: float = TASK_SOFT_BUDGET_SEC, latency_tracker: StepLatencyTracker | None = None) -> float:
     """Compute smooth per-call LLM timeout derived from measured per-model latency."""
     if latency_tracker is not None:
@@ -1319,8 +1329,7 @@ class VNPTBuilderAgent(BaseAgent):
                 if attempt >= max_attempts - 1:
                     raise
                 if isinstance(e, RateLimitError):
-                    # API v1.2 §3.8: 20 RPM / 200K TPM reset per minute; wait past the minute boundary.
-                    delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
+                    delay = _rate_limit_delay_sec(attempt)
                 else:
                     delay = 1.5 * (2 ** min(attempt, 3))
                 sleep_delay = delay + random.uniform(0.2, 1.0)
@@ -1331,7 +1340,7 @@ class VNPTBuilderAgent(BaseAgent):
                 last_exc = e
                 if e.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
                     if e.status_code == 429:
-                        delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
+                        delay = _rate_limit_delay_sec(attempt)
                     else:
                         delay = 1.5 * (2 ** min(attempt, 3))
                     sleep_delay = delay + random.uniform(0.2, 1.0)
@@ -1419,13 +1428,23 @@ class VNPTBuilderAgent(BaseAgent):
                     last_exc = e
                     if attempt >= max_attempts - 1:
                         break
-                    delay = RATE_LIMIT_BACKOFF_SEC[attempt] if isinstance(e, RateLimitError) else (1.5 * (2 ** min(attempt, 3)))
-                    await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), max(0.5, remaining_sec - (time.monotonic() - t_sum_start))))
+                    is_rate_limit = isinstance(e, RateLimitError)
+                    delay = _rate_limit_delay_sec(attempt) if is_rate_limit else (1.5 * (2 ** min(attempt, 3)))
+                    sleep_delay = delay + random.uniform(0.2, 1.0)
+                    rem_budget = remaining_sec - (time.monotonic() - t_sum_start)
+                    if is_rate_limit and sleep_delay > rem_budget:
+                        break
+                    await asyncio.sleep(min(sleep_delay, max(0.5, rem_budget)))
                 except APIStatusError as e:
                     last_exc = e
                     if e.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                        delay = RATE_LIMIT_BACKOFF_SEC[attempt] if e.status_code == 429 else (1.5 * (2 ** min(attempt, 3)))
-                        await asyncio.sleep(min(delay + random.uniform(0.2, 1.0), max(0.5, remaining_sec - (time.monotonic() - t_sum_start))))
+                        is_rate_limit = e.status_code == 429
+                        delay = _rate_limit_delay_sec(attempt) if is_rate_limit else (1.5 * (2 ** min(attempt, 3)))
+                        sleep_delay = delay + random.uniform(0.2, 1.0)
+                        rem_budget = remaining_sec - (time.monotonic() - t_sum_start)
+                        if is_rate_limit and sleep_delay > rem_budget:
+                            break
+                        await asyncio.sleep(min(sleep_delay, max(0.5, rem_budget)))
                         continue
                     break
             raise last_exc if last_exc is not None else RuntimeError("summarize failed")
@@ -1981,6 +2000,13 @@ class VNPTBuilderAgent(BaseAgent):
                 f"\n[PARTIAL BATCH: {eff_delta_2xx} lượt ghi đã 2xx trước khi lỗi — nạp baseline/plan bằng `load_state`, "
                 "KHÔNG tính lại % trên giá trị live; chỉ ghi phần còn lại (ưu tiên `apply_plan`)]"
             )
+        if eff_delta_2xx >= 1 and not getattr(self, "_form_verify_hinted", False):
+            if any('"method": "POST"' in ml for ml in new_mut_lines):
+                self._form_verify_hinted = True
+                tool_text += (
+                    "\n[XÁC MINH SAU GHI: đối chiếu trên trang/API DANH SÁCH (theo mã tham chiếu), "
+                    "KHÔNG đọc lại chính biểu mẫu trống; chưa thấy bản ghi mới thì kiểm tra lại trước khi gửi thêm]"
+                )
         if "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower():
             if cache_files:
                 tool_text += "\nTỆP TRẠNG THÁI ĐANG CÓ: " + ", ".join(cache_files[:10]) + " (đọc bằng `load_state(key)`)"
@@ -2377,10 +2403,11 @@ class VNPTBuilderAgent(BaseAgent):
         self._last_write_finish_warned = False
         self._last_ocr_finish_warned = False
         self._last_empty_ans_after_write_warned = False
+        self._form_verify_hinted = False
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
-        route_mode = os.environ.get("VNPT_ROUTE_MODE", "balanced").strip().lower()
+        route_mode = os.environ.get("VNPT_ROUTE_MODE", "pro").strip().lower()
 
         _full_trace_on = os.environ.get("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes")
         _full_trace_path = (self.logs_dir / "trace_full.jsonl") if _full_trace_on else None
@@ -2890,10 +2917,16 @@ class VNPTBuilderAgent(BaseAgent):
                         if eff_mut_2xx == 0 and bash_write_count == 0 and action_log.last_step("output") == 0:
                             biz_early_write_nudged = True
                             escalate_next = True
+                            channel_hint = (
+                                " Nếu chưa biết kênh ghi: HTML → `GET` trang rồi `http_forms(html)` (action/method/tên trường); "
+                                "JS/API → `discover_write_endpoints(js)`; đừng đoán URL/payload."
+                                if task_surface_type == "biz_only"
+                                else ""
+                            )
                             transient_parts.append(
                                 f"[NHỊP THỰC THI SỚM — {int(elapsed)}s/{TASK_SOFT_BUDGET_SEC}s, bước {step_idx}]: "
                                 "Chưa ghi nhận thao tác ghi dữ liệu hay tệp `/app/output/*` nào. "
-                                "Hãy chuyển sang pha thực thi/xuất kết quả và xác minh sớm trước khi chạm mốc chốt."
+                                f"Hãy chuyển sang pha thực thi/xuất kết quả và xác minh sớm trước khi chạm mốc chốt.{channel_hint}"
                             )
                     elif task_surface_type in ("x11", "http_gui", "gui_api"):
                         if gui_write_count == 0 and gui_state_change_clicks < 2:
@@ -3019,6 +3052,7 @@ class VNPTBuilderAgent(BaseAgent):
                 fallback_from: str | None = None
                 _llm_t0 = time.monotonic()
                 _throttled_step = False
+                _stop_task_for_429 = False
                 try:
                     resp = await self._call_llm(
                         client,
@@ -3044,8 +3078,13 @@ class VNPTBuilderAgent(BaseAgent):
                     _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
                     traj.add_step(
                         source="system",
-                        message=f"LLM 429 ở bước {step_idx}: dừng lượt này và chờ mốc phút kế tiếp; không fallback trong bucket RPM.",
+                        message=f"LLM 429 ở bước {step_idx}; không fallback trong bucket RPM.",
                     )
+                    delay = _rate_limit_delay_sec(0) + random.uniform(0.2, 1.0)
+                    if time.monotonic() + delay >= t0 + TASK_SOFT_BUDGET_SEC:
+                        break
+                    await asyncio.sleep(delay)
+                    traj.add_step(source="system", message=f"LLM 429 ở bước {step_idx}: đã chờ mốc phút kế tiếp.")
                     _throttled_step = True
                     continue
                 except (asyncio.TimeoutError, APITimeoutError):
@@ -3090,14 +3129,22 @@ class VNPTBuilderAgent(BaseAgent):
                                     raise
                                 traj.add_step(
                                     source="system",
-                                    message=f"LLM 429 ở fallback bước {step_idx}: dừng bucket RPM hiện tại.",
+                                    message=f"LLM 429 ở fallback bước {step_idx}.",
                                 )
+                                delay = _rate_limit_delay_sec(0) + random.uniform(0.2, 1.0)
+                                if time.monotonic() + delay >= t0 + TASK_SOFT_BUDGET_SEC:
+                                    _stop_task_for_429 = True
+                                    break
+                                await asyncio.sleep(delay)
+                                traj.add_step(source="system", message=f"LLM 429 ở fallback bước {step_idx}: đã chờ mốc phút kế tiếp.")
                                 resp = None
                                 _throttled_step = True
                                 break
                             except (asyncio.TimeoutError, APITimeoutError):
                                 latency_tracker.record_model(active_model, fb_timeout, timed_out=True)
                                 continue
+                    if _stop_task_for_429:
+                        break
                     if _throttled_step:
                         continue
                     if resp is None:

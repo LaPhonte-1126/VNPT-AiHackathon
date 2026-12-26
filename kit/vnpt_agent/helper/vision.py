@@ -68,7 +68,7 @@ async def extract_vision_batch(
 ) -> tuple[str, bool, int, int]:
     """Batch parallel OCR/vision extraction with adaptive DPI, anti-diacritic-hallucination prompt, and caching."""
     raw_paths = args.get("paths")
-    paths = [str(p).strip() for p in raw_paths if isinstance(p, str) and str(p).strip()] if isinstance(raw_paths, list) else []
+    paths = list(dict.fromkeys(p.strip() for p in raw_paths if isinstance(p, str) and p.strip())) if isinstance(raw_paths, list) else []
     if not paths:
         return "Lỗi `extract_vision`: danh sách `paths` rỗng.", False, 0, 0
     prompt_extra = str(args.get("prompt") or "").strip()
@@ -308,7 +308,7 @@ async def extract_vision_batch(
             if models.get("swift") and models["swift"] != vision_model:
                 candidates.append(models["swift"])
             last_err = ""
-            last_was_rate_limited = False
+            saw_rate_limited = False
             for cand_m in candidates:
                 kwargs: dict[str, Any] = {
                     "model": cand_m,
@@ -378,8 +378,14 @@ async def extract_vision_batch(
                                     content = esc_txt
                                     used_is_pro = True
                                     used_tier = "v-pro (auto)"
-                            except Exception:
-                                pass
+                            except Exception as esc_exc:
+                                esc_rl = (
+                                    isinstance(esc_exc, RateLimitError)
+                                    or (isinstance(esc_exc, APIStatusError) and esc_exc.status_code == 429)
+                                    or "429" in str(esc_exc)
+                                )
+                                esc_tag = "rate_limited:429" if esc_rl else type(esc_exc).__name__
+                                used_tier = f"{used_tier} [pro-esc:{esc_tag}]"
                         ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
                         saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
                         try:
@@ -407,18 +413,25 @@ async def extract_vision_batch(
                             or (isinstance(exc, APIStatusError) and exc.status_code == 429)
                             or "429" in last_err
                         )
-                        last_was_rate_limited = is_rl
+                        if is_rl:
+                            saw_rate_limited = True
+                            if att_v < 2:
+                                delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0))) + random.uniform(0.25, 1.0)
+                                if rem_try >= delay + 30.0:
+                                    await asyncio.sleep(delay)
+                                    continue
+                            break
                         is_5xx = isinstance(exc, InternalServerError) or (
-                            isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
+                            isinstance(exc, APIStatusError) and exc.status_code in (500, 502, 503, 504)
                         )
-                        if (is_rl or is_5xx) and att_v < 2 and rem_try >= 45.0:
+                        if is_5xx and att_v < 2 and rem_try >= 45.0:
                             await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
                             continue
                         break
-            reason = "rate_limited:429" if last_err and last_was_rate_limited else (
+            reason = "rate_limited:429" if last_err and saw_rate_limited else (
                 "timeout" if "TimeoutError" in last_err or "timed out" in last_err.lower() else "error:vision"
             )
-            return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False, "rate_limited" if last_was_rate_limited else "failed", reason
+            return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False, "rate_limited" if saw_rate_limited else "failed", reason
 
     results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
     blocks = list(text_blocks) + list(errors)

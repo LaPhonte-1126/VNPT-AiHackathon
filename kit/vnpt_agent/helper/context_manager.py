@@ -103,7 +103,8 @@ class ContextBudget:
         self.last_prompt_tokens: int = 0
         self.last_sent_chars: int = 0
         self.last_raw_chars: int = 0
-        self.chars_per_token: float = float(chars_per_token)
+        self.sent_cpt: float = float(chars_per_token)
+        self.raw_cpt: float = float(chars_per_token)
         self.frozen_cutoff: int = 0
         self.last_rollup_count: int = 0
         self.last_compacted_chars: int = 0
@@ -120,7 +121,7 @@ class ContextBudget:
             ratio = sc / float(pt)
             # Blend slowly, clamped to sane range for mixed Vietnamese/JSON/code prompts.
             ratio = max(1.8, min(6.0, ratio))
-            self.chars_per_token = 0.6 * self.chars_per_token + 0.4 * ratio
+            self.sent_cpt = 0.6 * self.sent_cpt + 0.4 * ratio
         if raw_chars is not None and int(raw_chars) > 0:
             self.last_raw_chars = int(raw_chars)
 
@@ -131,12 +132,11 @@ class ContextBudget:
 
     def estimate_tokens_for_chars(self, chars: int, *, basis: str = "sent") -> int:
         c = max(0, int(chars or 0))
-        cpt = max(1.8, self.chars_per_token)
-        ref_chars = self.last_raw_chars if basis == "raw" else self.last_sent_chars
-        if self.last_prompt_tokens > 0 and ref_chars > 0:
-            # Extrapolate strictly within the same basis (`raw` vs `raw`, `sent` vs `sent`).
-            delta_chars = c - ref_chars
-            est = self.last_prompt_tokens + int(delta_chars / cpt)
+        if basis == "raw":
+            return max(0, int(c / max(1.8, self.raw_cpt)))
+        cpt = max(1.8, self.sent_cpt)
+        if self.last_prompt_tokens > 0 and self.last_sent_chars > 0:
+            est = self.last_prompt_tokens + int((c - self.last_sent_chars) / cpt)
             return max(0, est)
         return max(0, int(c / cpt))
 
@@ -240,6 +240,44 @@ _BASH_WRITE_RE = re.compile(
     r"\bsed\s+-i\b|-X\s*(?:POST|PUT|PATCH|DELETE)\b|--data|-d\s)",
     re.IGNORECASE,
 )
+_BASH_READONLY_COMMANDS = frozenset({"cat", "cut", "file", "find", "grep", "head", "ls", "pdftotext", "rg", "sed", "sort", "stat", "tail", "uniq", "wc"})
+_BASH_UNSAFE_READ_RE = re.compile(r"(?:`|\$\(|\b-(?:exec|delete|ok)\b|\bsort\b[^;&|]*\s-o(?:\s|$))", re.I)
+_AUTHORITATIVE_SOURCE_RE = re.compile(
+    r"(?:/app/files/|(?:policy|policies|rule|rules|record|records|price|pricing|prices|"
+    r"ch[ií]nh\s*s[aá]ch|quy\s*(?:ch[eế]|đ[iị]nh)|đ[oơ]n\s*gi[aá]|b[aả]ng\s*gi[aá]|"
+    r"m[uứ]c\s*gi[aá]|gi[aá]\s*b[aá]n|danh\s*m[uụ]c|gi[aá]))",
+    re.I,
+)
+_HTTP_STATUS_RE = re.compile(r"(?:\bHTTP(?:/[\d.]+)?\s+|\bstatus(?:_code)?\s*[:=]\s*|\bstatus_code\s*=\s*)(2\d\d|[1-5]\d\d)\b", re.I)
+
+
+def _bash_is_read_only(raw_args: str) -> bool:
+    try:
+        args = json.loads(raw_args) if raw_args else {}
+    except (ValueError, TypeError):
+        return False
+    command = args.get("command") if isinstance(args, dict) else None
+    if not isinstance(command, str) or not command.strip() or _BASH_WRITE_RE.search(command) or _BASH_UNSAFE_READ_RE.search(command):
+        return False
+    # Every command segment must be recognized; unknown shell syntax stays untouched.
+    segments = re.split(r"\s*(?:&&|\|\||;|\|)\s*", command)
+    for segment in segments:
+        try:
+            words = segment.strip().split()
+        except (ValueError, TypeError):
+            return False
+        if not words:
+            return False
+        executable = words[0].rsplit("/", 1)[-1].lower()
+        if executable not in _BASH_READONLY_COMMANDS:
+            return False
+        if executable == "pdftotext" and (len(words) < 3 or words[-1] != "-"):
+            return False
+    return True
+
+
+def _is_authoritative_source(tname: str, raw_args: str, content: str) -> bool:
+    return bool(_AUTHORITATIVE_SOURCE_RE.search(raw_args) or _AUTHORITATIVE_SOURCE_RE.search(content[:12000]))
 _RECEIPT_HEADER_RE = re.compile(r"^\[biên lai:\s*([^\]]+)\]")
 _RECEIPT_MUTATION_RE = re.compile(
     r"(?:\b(?:post|put|patch|delete)_(?:json|form)\b|\bwrite_(?:file|json|csv|xlsx)\b|"
@@ -530,12 +568,49 @@ def compact_with_budget(
     ]
     prev_asst_idx = asst_turns[-2] if len(asst_turns) >= 2 else -1
 
+    protected_ids = {
+        str(tc.get("id") or "")
+        for turn_idx in asst_turns[-2:]
+        for tc in (messages[turn_idx].get("tool_calls") or [])
+        if tc.get("id")
+    }
+    protected_indices = set(asst_turns[-2:])
+    protected_indices.update(
+        idx for idx, msg in enumerate(messages)
+        if msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") in protected_ids
+    )
+    for idx, msg in enumerate(messages):
+        if msg.get("role") != "tool" or idx in pinned or idx in immutable:
+            continue
+        content = msg.get("content")
+        if not isinstance(content, str) or len(content) <= 1200:
+            continue
+        tid = str(msg.get("tool_call_id") or "")
+        tname, rargs = tc_lookup.get(tid, ("", ""))
+        if tid in protected_ids or tname not in ("read_file", "run_bash", "http_get"):
+            continue
+        if _is_failed_tool_response(content) or _is_authoritative_source(tname, rargs, content):
+            continue
+        if tname == "run_bash":
+            if not _bash_is_read_only(rargs) or not _EXIT_CODE_RE.match(content.lstrip()) or _EXIT_CODE_RE.match(content.lstrip()).group(1) != "0":
+                continue
+        elif tname == "http_get":
+            status_m = _HTTP_STATUS_RE.search(content[:1000])
+            if not status_m or not 200 <= int(status_m.group(1)) < 300:
+                continue
+        elif content.lstrip().startswith(("Lỗi ", "Lỗi:", "Không thể đọc", "Không đọc được")):
+            continue
+        new_content = format_typed_receipt(tname, rargs, content)
+        if len(new_content) < len(content):
+            msg["content"] = new_content
+            compacted_chars += len(content) - len(new_content)
+
     # Unconditionally shrink bulky (>1,200c) code/file args to <=200c stubs even below pressure 0.78:
     #   - >=2 turns old: always shrink (unless immutable)
     #   - 1 turn old (prev_asst_idx): shrink if succeeded (non-empty, not failed); keep failed script readable.
     #   - latest turn (asst_turns[-1]): always keep readable.
     for idx in asst_turns[:-1]:
-        if idx in immutable:
+        if idx in immutable or idx in protected_indices:
             continue
         is_prev_turn = idx == prev_asst_idx
         for tc in messages[idx].get("tool_calls") or []:
@@ -597,7 +672,7 @@ def compact_with_budget(
     # while keeping the latest turn and the immediately preceding failed script readable.
     recent_end = max(cutoff, _latest_turn_start(messages))
     for idx in range(cutoff, recent_end):
-        if idx in immutable:
+        if idx in immutable or idx in protected_indices:
             continue
         msg = messages[idx]
         role = msg.get("role")
@@ -650,7 +725,7 @@ def compact_with_budget(
                 _ocr_budget_used += len(content)
 
     for idx in range(2, cutoff):
-        if idx in immutable:
+        if idx in immutable or idx in protected_indices:
             continue
         msg = messages[idx]
         role = msg.get("role")
@@ -675,6 +750,10 @@ def compact_with_budget(
                 msg["content"] = new_content
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
+            tid = str(msg.get("tool_call_id") or "")
+            tname, rargs = tc_lookup.get(tid, ("", ""))
+            if _is_authoritative_source(tname, rargs, content):
+                continue
             if idx in pinned:
                 cap = 1400 if aggressive else 2400
                 if len(content) > cap:
@@ -688,8 +767,6 @@ def compact_with_budget(
             if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
                 continue
             if len(content) > (180 if idx in noise else 320):
-                tid = str(msg.get("tool_call_id") or "")
-                tname, rargs = tc_lookup.get(tid, ("", ""))
                 new_content = format_typed_receipt(tname, rargs, content)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
