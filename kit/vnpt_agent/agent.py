@@ -1258,12 +1258,14 @@ class VNPTBuilderAgent(BaseAgent):
         if use_pro_effort and "pro" in model.lower():
             kwargs["reasoning_effort"] = reasoning_effort
         elif "flash" in model.lower():
-            if os.environ.get("VNPT_FLASH_THINKING", "1").strip().lower() not in ("0", "false", "no"):
-                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+            flash_thinking = os.environ.get("VNPT_FLASH_THINKING", "0").strip().lower() not in ("0", "false", "no")
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": flash_thinking}}
+            if flash_thinking:
                 kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
         elif "swift" in model.lower():
-            if os.environ.get("VNPT_SWIFT_THINKING", "0").strip().lower() in ("1", "true", "yes"):
-                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+            swift_thinking = os.environ.get("VNPT_SWIFT_THINKING", "0").strip().lower() in ("1", "true", "yes")
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": swift_thinking}}
+            if swift_thinking:
                 kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
 
         last_exc: Exception | None = None
@@ -2183,10 +2185,15 @@ class VNPTBuilderAgent(BaseAgent):
             and not getattr(self, "_last_write_finish_warned", False)
         )
         needs_ocr_audit = remaining_sec >= 60.0 and not getattr(self, "_last_ocr_finish_warned", False)
-        if needs_write_audit or needs_ocr_audit:
+        needs_empty_answer_audit = (
+            remaining_sec >= 45.0
+            and eff_mut_2xx > 0
+            and not getattr(self, "_last_empty_ans_after_write_warned", False)
+        )
+        if needs_write_audit or needs_ocr_audit or needs_empty_answer_audit:
             audit_py = (
                 "import json, os\n"
-                "result={'failed':0,'ok2':0,'statuses':{},'answer_unknown':False,'ocr_txt_count':0}\n"
+                "result={'failed':0,'ok2':0,'statuses':{},'answer_unknown':False,'answer_all_empty':False,'ocr_txt_count':0}\n"
                 "p='/tmp/work/writes.jsonl'\n"
                 "if os.path.isfile(p):\n"
                 "  with open(p,encoding='utf-8',errors='replace') as fh:\n"
@@ -2206,7 +2213,12 @@ class VNPTBuilderAgent(BaseAgent):
                 "      if isinstance(value,dict): return any(str(k).lower() in ('null','unknown') or has_unknown(v) for k,v in value.items())\n"
                 "      if isinstance(value,list): return any(has_unknown(v) for v in value)\n"
                 "      return isinstance(value,str) and value.lower() in ('null','unknown')\n"
+                "    def empty(value):\n"
+                "      if value is None or isinstance(value,str): return not value\n"
+                "      if isinstance(value,(dict,list)): return not value or all(empty(v) for v in (value.values() if isinstance(value,dict) else value))\n"
+                "      return False\n"
                 "    result['answer_unknown']=has_unknown(data)\n"
+                "    result['answer_all_empty']=isinstance(data,(dict,list)) and empty(data)\n"
                 "  except (ValueError,OSError): pass\n"
                 "d='/tmp/work/ocr'\n"
                 "if os.path.isdir(d): result['ocr_txt_count']=sum(1 for n in os.listdir(d) if n.lower().endswith('.txt') and os.path.isfile(os.path.join(d,n)))\n"
@@ -2224,6 +2236,13 @@ class VNPTBuilderAgent(BaseAgent):
                     write_audit = None
         audit_statuses = write_audit.get("statuses", {}) if isinstance(write_audit, dict) else {}
         has_hard_write_status = any(str(k) in ("400", "405", "415", "422", "500", "501") for k in audit_statuses)
+        if needs_empty_answer_audit and isinstance(write_audit, dict) and write_audit.get("answer_all_empty"):
+            self._last_empty_ans_after_write_warned = True
+            return False, (
+                f"CẢNH BÁO KẾT QUẢ RỖNG: đã có {eff_mut_2xx} lần ghi DB thành công (HTTP 2xx), "
+                "nhưng `/app/output/answer.json` chỉ chứa giá trị rỗng. Hãy đọc lại trạng thái thật từ ứng dụng/API "
+                "và dựng lại `answer.json` bằng dữ liệu thực trước khi gọi `finish`."
+            ), False, finish_audit_bounces
         if (
             needs_write_audit
             and isinstance(write_audit, dict)
@@ -2326,6 +2345,9 @@ class VNPTBuilderAgent(BaseAgent):
         return True, tool_text, False, finish_audit_bounces
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
+        self._last_write_finish_warned = False
+        self._last_ocr_finish_warned = False
+        self._last_empty_ans_after_write_warned = False
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
@@ -3109,11 +3131,18 @@ class VNPTBuilderAgent(BaseAgent):
                         completion_tokens=ct,
                         extra=_step_extra,
                     )
-                    escalate_next = True
-                    messages.append({
-                        "role": "user",
-                        "content": "Hãy gọi công cụ (ví dụ `exec_python`, `extract_vision`, `read_file`, `run_bash`, `edit_file`, hoặc `finish`). Có thể gọi nhiều `read_file` độc lập trong cùng một lượt.",
-                    })
+                    if finish_reason == "length":
+                        escalate_next = True
+                        force_medium_next = True
+                        pro_cooldown = max(pro_cooldown, 2)
+                        nudge = (
+                            "Phản hồi trước đã vượt `max_tokens` trước khi phát sinh tool call. "
+                            "Hãy viết script ngắn hoặc gọi ngay 1 công cụ để tiếp tục."
+                        )
+                    else:
+                        escalate_next = True
+                        nudge = "Hãy gọi công cụ (ví dụ `exec_python`, `extract_vision`, `read_file`, `run_bash`, `edit_file`, hoặc `finish`). Có thể gọi nhiều `read_file` độc lập trong cùng một lượt."
+                    messages.append({"role": "user", "content": nudge})
                     continue
 
                 traj_tcs: list[dict[str, Any]] = []

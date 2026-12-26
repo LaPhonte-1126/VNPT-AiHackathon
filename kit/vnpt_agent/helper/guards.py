@@ -86,6 +86,8 @@ def _error_hint(combined: str) -> str:
         if tip:
             return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
     cl = (combined or "").lower()
+    if ("/flatedecode" in cl or "b'%pdf-'" in cl or "'%pdf-'" in cl) and not ("read_pdf" in cl or "extract_vision" in cl):
+        return "\nGỢI Ý PDF: dùng `vnpt_kit.read_pdf(path)` hoặc `extract_vision(paths=[...])` thay vì tự phân tích object PDF thô."
     if "415" in cl and ("status=415" in cl or "http 415" in cl or "unsupported media type" in cl or "application/json" in cl or "dạng json" in cl):
         return "\nGỢI Ý HTTP 415: hãy dùng `post_json`/`put_json`/`patch_json` để gửi JSON với `Content-Type: application/json`, không dùng `post_form`/`data=`."
     if re.search(r"(?:status(?:_code)?\s*[=:]\s*405|http\s*405|method\s+not\s+allowed)", cl):

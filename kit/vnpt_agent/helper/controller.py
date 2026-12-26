@@ -413,8 +413,7 @@ def select_turn_decision(
 
     flash_model = models.get("flash") or ""
     if flash_model and prompt_chars >= flash_ctx_threshold_chars:
-        # API spec §4.3: V Flash under tool_choice="auto" frequently drops tool calls after thinking;
-        # enforce tool_choice="required" (verified live with enable_thinking=True).
+        # v-flash uses enable_thinking=False with tool_choice="required" in tool-calling loops to prevent 8K reasoning loops.
         return flash_model, False, True, "low", "flash_long_ctx"
 
     return models["swift"], False, False, "low", "swift_default"
