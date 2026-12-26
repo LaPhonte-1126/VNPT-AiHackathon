@@ -25,6 +25,67 @@ from .config import (
 )
 
 
+def check_missing_python_imports(
+    code: str, missing_packages: set[str] | list[str] | tuple[str, ...]
+) -> str | None:
+    """Block unguarded imports unavailable in the current Python environment."""
+    if not code or not missing_packages:
+        return None
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return None
+
+    def catches_import_error(handler: ast.ExceptHandler) -> bool:
+        if handler.type is None:
+            return True
+        names = []
+        for node in ast.walk(handler.type):
+            if isinstance(node, ast.Name):
+                names.append(node.id)
+        return bool(set(names) & {"ImportError", "ModuleNotFoundError", "Exception"})
+
+    guarded = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try) and any(catches_import_error(h) for h in node.handlers):
+            guarded.update(id(child) for child in node.body if isinstance(child, (ast.Import, ast.ImportFrom)))
+
+    missing = {str(package).strip().split(".")[0] for package in missing_packages if str(package).strip()}
+    found = set()
+    for node in ast.walk(tree):
+        if id(node) in guarded:
+            continue
+        if isinstance(node, ast.Import):
+            found.update(alias.name.split(".")[0] for alias in node.names if alias.name.split(".")[0] in missing)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            root = node.module.split(".")[0]
+            if root in missing:
+                found.add(root)
+    if not found:
+        return None
+
+    alternatives = {
+        "requests": "`vnpt_kit.HttpSession` / `urllib.request`",
+        "httpx": "`vnpt_kit.HttpSession` / `urllib.request`",
+        "aiohttp": "`vnpt_kit.HttpSession` / `urllib.request`",
+        "bs4": "`vnpt_kit.html_text`, `http_forms`, `extract_tables` / `xml.etree.ElementTree`",
+        "lxml": "`vnpt_kit.html_text`, `http_forms`, `extract_tables` / `xml.etree.ElementTree`",
+        "pandas": "`vnpt_kit.read_xlsx_sheets`, `update_xlsx_cells` / `csv`",
+        "openpyxl": "`vnpt_kit.read_xlsx_sheets`, `update_xlsx_cells` / `csv`",
+        "fitz": "`pdftotext`, `pdftoppm`, `extract_vision`",
+        "pypdf": "`pdftotext`, `pdftoppm`, `extract_vision`",
+        "pdfplumber": "`pdftotext`, `pdftoppm`, `extract_vision`",
+    }
+    tips = sorted({alternatives[p] for p in found if p in alternatives})
+    generic = sorted(p for p in found if p not in alternatives)
+    advice = []
+    if tips:
+        advice.append("dùng " + "; ".join(tips))
+    if generic:
+        advice.append("bỏ `" + "`, `".join(generic) + "` hoặc thay bằng thư viện chuẩn Python / `vnpt_kit`")
+    return f"CHẶN import thiếu gói: `{'`, `'.join(sorted(found))}`. " + "; ".join(advice) + "."
+
+
 
 _MOD_HINT_MAP: dict[str, str] = {
     "openpyxl": "dùng `vnpt_kit.read_xlsx_sheets` / `update_xlsx_cells` / `write_xlsx` (thuần stdlib)",
