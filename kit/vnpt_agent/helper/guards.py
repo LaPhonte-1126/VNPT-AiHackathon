@@ -86,9 +86,9 @@ def _error_hint(combined: str) -> str:
         if tip:
             return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
     cl = (combined or "").lower()
-    if "415" in cl and ("status=415" in cl or "unsupported media type" in cl or "chỉ nhận thân request dạng json" in cl or "application/json" in cl):
+    if "415" in cl and ("status=415" in cl or "http 415" in cl or "unsupported media type" in cl or "application/json" in cl or "dạng json" in cl):
         return "\nGỢI Ý HTTP 415: hãy dùng `post_json`/`put_json`/`patch_json` để gửi JSON với `Content-Type: application/json`, không dùng `post_form`/`data=`."
-    if "keyerror" in cl and ("csv.dictreader" in cl or re.search(r"dict_keys\(\[['\"][^'\"]*[;\t][^'\"]*['\"]\]\)", cl)):
+    if "keyerror" in cl and ("csv.dictreader" in cl or re.search(r"dict_keys\(\[[^\]]*['\"][^'\"]*[;\t][^'\"]*['\"]", cl)):
         return "\nGỢI Ý CSV: dùng `vnpt_kit.read_table(path)` để tự nhận dấu phân cách `;`/tab/`,` và mã hóa tiếng Việt."
     if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
@@ -99,7 +99,7 @@ def _error_hint(combined: str) -> str:
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
         return f"\nGỢI Ý `vnpt_kit`: hàm có sẵn (tự sinh từ mã nguồn) gồm {_vnpt_kit_api_summary()}."
     if any(k in cl for k in ("status=501", "không có thao tác này", "không có tài nguyên này")):
-        return "\nGỢI Ý API: endpoint vừa gọi không tồn tại/chưa hỗ trợ — dừng đoán đường dẫn REST; kiểm tra form HTML thật (`http_forms`) hoặc handler trong JS trước khi ghi."
+        return "\nGỢI Ý API: endpoint vừa gọi không tồn tại/chưa hỗ trợ — dừng đoán đường dẫn REST; kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler trong JS trước khi ghi."
     return ""
 
 

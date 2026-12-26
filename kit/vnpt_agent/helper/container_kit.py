@@ -1277,33 +1277,52 @@ def http_forms(html_text: str) -> list[dict[str, Any]]:
 
 
 def discover_write_endpoints(text: str) -> list[dict[str, str]]:
-    """Find likely mutation endpoints in forms and nearby JavaScript request code."""
+    """Find likely mutation endpoints in HTML forms and JS request calls."""
     source = text or ""
     found: list[dict[str, str]] = []
+    mut_methods = {"POST", "PUT", "PATCH", "DELETE"}
     for form in http_forms(source):
+        method = str(form.get("method") or "GET").upper()
+        if method not in mut_methods:
+            continue
         fields = form.get("fields", [])
         names = [str(field.get("name", "")).strip() for field in fields if isinstance(field, dict)]
         found.append({
-            "method": str(form.get("method") or "GET").upper(),
+            "method": method,
             "path": str(form.get("action") or "").strip(),
             "source": "form",
             "fields": ",".join(name for name in names if name),
         })
 
-    call_re = re.compile(r"\b(?:fetch|api)\s*\(\s*(['\"])([^'\"\r\n]{1,500})\1\s*,?([^)]{0,700})\)", re.IGNORECASE)
-    method_re = re.compile(r"(?:\bmethod\s*:\s*['\"]?|\bMETHOD\s*=\s*['\"]?|['\"])(POST|PUT|PATCH|DELETE)\b", re.IGNORECASE)
+    call_re = re.compile(r"\b(?:fetch|api)\s*\(\s*(['\"])([^'\"\r\n]{1,500})\1\s*,([^)]{0,700})\)", re.IGNORECASE)
+    method_re = re.compile(r"(?:\bmethod\s*:\s*['\"]?|\bMETHOD\s*=\s*['\"]?)(POST|PUT|PATCH|DELETE)\b", re.IGNORECASE)
     for match in call_re.finditer(source):
         method_match = method_re.search(match.group(3))
         if method_match:
             found.append({"method": method_match.group(1).upper(), "path": match.group(2).strip(), "source": "js"})
 
-    literal_re = re.compile(r"(['\"])(/[^'\"\r\n]{1,500})\1")
-    for match in literal_re.finditer(source):
-        start, end = max(0, match.start() - 180), min(len(source), match.end() + 180)
-        nearby = source[start:end]
-        method_match = method_re.search(nearby)
-        if method_match:
-            found.append({"method": method_match.group(1).upper(), "path": match.group(2).strip(), "source": "js"})
+    helper_re = re.compile(
+        r"\b(?:axios|\$)\s*\.\s*(post|put|patch|delete)\s*\(\s*(['\"])([^'\"\r\n]{1,500})\2",
+        re.IGNORECASE,
+    )
+    for match in helper_re.finditer(source):
+        found.append({"method": match.group(1).upper(), "path": match.group(3).strip(), "source": "js"})
+
+    xhr_re = re.compile(
+        r"\.open\s*\(\s*(['\"])(POST|PUT|PATCH|DELETE)\1\s*,\s*(['\"])([^'\"\r\n]{1,500})\3",
+        re.IGNORECASE,
+    )
+    for match in xhr_re.finditer(source):
+        found.append({"method": match.group(2).upper(), "path": match.group(4).strip(), "source": "js"})
+
+    obj_re = re.compile(r"\{([^{}]{0,400})\}", re.DOTALL)
+    url_re = re.compile(r"\b(?:url|endpoint|action)\s*:\s*(['\"])(/[^'\"\r\n]{1,500})\1", re.IGNORECASE)
+    for match in obj_re.finditer(source):
+        body = match.group(1)
+        um = url_re.search(body)
+        mm = method_re.search(body)
+        if um and mm:
+            found.append({"method": mm.group(1).upper(), "path": um.group(2).strip(), "source": "js"})
 
     out: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()

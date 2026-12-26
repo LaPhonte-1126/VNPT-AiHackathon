@@ -2167,29 +2167,30 @@ class VNPTBuilderAgent(BaseAgent):
         eff_mut_2xx = mutations_line_count if mutations_2xx_count is None else mutations_2xx_count
         write_audit = None
         needs_write_audit = (
-            remaining_sec >= 20.0
+            remaining_sec >= 45.0
             and eff_mut_2xx == 0
             and not getattr(self, "_last_write_finish_warned", False)
         )
-        needs_ocr_audit = remaining_sec >= 40.0 and not getattr(self, "_last_ocr_finish_warned", False)
+        needs_ocr_audit = remaining_sec >= 60.0 and not getattr(self, "_last_ocr_finish_warned", False)
         if needs_write_audit or needs_ocr_audit:
             audit_py = (
                 "import json, os\n"
                 "result={'failed':0,'ok2':0,'statuses':{},'answer_unknown':False,'ocr_txt_count':0}\n"
                 "p='/tmp/work/writes.jsonl'\n"
                 "if os.path.isfile(p):\n"
-                "  for line in open(p,encoding='utf-8',errors='replace'):\n"
-                "    try: row=json.loads(line)\n"
-                "    except (ValueError,TypeError): continue\n"
-                "    if not isinstance(row,dict): continue\n"
-                "    status=row.get('status'); key=str(status) if status is not None else 'unknown'\n"
-                "    result['statuses'][key]=result['statuses'].get(key,0)+1\n"
-                "    if row.get('ok') is False: result['failed']+=1\n"
-                "    if isinstance(status,int) and 200<=status<300: result['ok2']+=1\n"
+                "  with open(p,encoding='utf-8',errors='replace') as fh:\n"
+                "    for line in fh:\n"
+                "      try: row=json.loads(line)\n"
+                "      except (ValueError,TypeError): continue\n"
+                "      if not isinstance(row,dict): continue\n"
+                "      status=row.get('status'); key=str(status) if status is not None else 'unknown'\n"
+                "      result['statuses'][key]=result['statuses'].get(key,0)+1\n"
+                "      if row.get('ok') is False: result['failed']+=1\n"
+                "      if isinstance(status,int) and 200<=status<300: result['ok2']+=1\n"
                 "p='/app/output/answer.json'\n"
                 "if os.path.isfile(p):\n"
                 "  try:\n"
-                "    data=json.load(open(p,encoding='utf-8'))\n"
+                "    with open(p,encoding='utf-8') as fh: data=json.load(fh)\n"
                 "    def has_unknown(value):\n"
                 "      if isinstance(value,dict): return any(str(k).lower() in ('null','unknown') or has_unknown(v) for k,v in value.items())\n"
                 "      if isinstance(value,list): return any(has_unknown(v) for v in value)\n"
@@ -2200,16 +2201,26 @@ class VNPTBuilderAgent(BaseAgent):
                 "if os.path.isdir(d): result['ocr_txt_count']=sum(1 for n in os.listdir(d) if n.lower().endswith('.txt') and os.path.isfile(os.path.join(d,n)))\n"
                 "print(json.dumps(result))\n"
             )
-            audit_rc, audit_out, _ = await self._exec(env, f"python3 -c {shlex.quote(audit_py)}", timeout_sec=8)
+            audit_timeout = max(3, min(8, int(remaining_sec - 35)))
+            try:
+                audit_rc, audit_out, _ = await self._exec(env, f"python3 -c {shlex.quote(audit_py)}", timeout_sec=audit_timeout)
+            except (RuntimeError, OSError):
+                audit_rc, audit_out = 1, ""
             if audit_rc == 0:
                 try:
                     write_audit = json.loads(audit_out.strip().splitlines()[-1])
                 except (ValueError, IndexError):
                     write_audit = None
-        if needs_write_audit and isinstance(write_audit, dict) and write_audit.get("failed", 0) >= 1 and write_audit.get("ok2", 0) == 0:
+        audit_statuses = write_audit.get("statuses", {}) if isinstance(write_audit, dict) else {}
+        has_hard_write_status = any(str(k) in ("400", "405", "415", "422", "500", "501") for k in audit_statuses)
+        if (
+            needs_write_audit
+            and isinstance(write_audit, dict)
+            and write_audit.get("ok2", 0) == 0
+            and (has_hard_write_status or write_audit.get("failed", 0) >= 2)
+        ):
             self._last_write_finish_warned = True
-            status_counts = write_audit.get("statuses", {})
-            count_text = ", ".join(f"{status}: {count}" for status, count in sorted(status_counts.items())) or "không rõ"
+            count_text = ", ".join(f"{status}: {count}" for status, count in sorted(audit_statuses.items())) or "không rõ"
             detail = (
                 "Có ghi thất bại và chưa có HTTP 2xx; hãy dùng `post_json`/`put_json`/`patch_json` nếu status là 415, "
                 "hoặc gọi `discover_write_endpoints`/`http_forms` để tìm endpoint ghi thật nếu gặp 501/404/405."
