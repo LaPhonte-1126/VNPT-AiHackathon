@@ -3104,7 +3104,9 @@ class VNPTBuilderAgent(BaseAgent):
                         message=msg.content or "",
                         prompt_tokens=pt,
                         completion_tokens=ct,
+                        extra=_step_extra,
                     )
+                    escalate_next = True
                     messages.append({
                         "role": "user",
                         "content": "Hãy gọi công cụ (ví dụ `exec_python`, `extract_vision`, `read_file`, `run_bash`, `edit_file`, hoặc `finish`). Có thể gọi nhiều `read_file` độc lập trong cùng một lượt.",
