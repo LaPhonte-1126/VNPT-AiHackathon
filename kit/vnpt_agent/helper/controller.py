@@ -417,8 +417,7 @@ def select_turn_decision(
         and prompt_chars >= flash_ctx_threshold_chars
         and last_tool_name in (None, "read_file", "run_bash", "extract_vision")
     ):
-        # b0016 routed exec_python through v-flash: d1 exact_both fell 5/8->2/8 and tokens rose 21.6%.
-        # v-flash uses enable_thinking=False with tool_choice="required" in tool-calling loops to prevent 8K reasoning loops.
+        # Restrict non-thinking v-flash to read/discovery/OCR turns; compute/write scripts stay on v-swift/v-pro.
         return flash_model, False, True, "low", "flash_long_ctx"
 
     return models["swift"], False, False, "low", "swift_default"

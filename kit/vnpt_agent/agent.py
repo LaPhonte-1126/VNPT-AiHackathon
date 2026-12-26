@@ -174,13 +174,18 @@ from .trajectory import TrajectoryWriter
 
 def _exec_python_has_readback(code: str, stdout: str) -> bool:
     """Recognize a read-back that occurs after a successful API write in one script."""
-    text = str(code or "")
+    out_txt = str(stdout or "")
+    if any(k in out_txt for k in ("Traceback", "status=4", "status=5")):
+        return False
+    # Strip full-line Python comments so commented examples do not falsely verify writes.
+    active_lines = [ln for ln in str(code or "").splitlines() if not ln.lstrip().startswith("#")]
+    text = "\n".join(active_lines)
     write_calls = list(re.finditer(r"\.(?:post|put|patch|delete)\s*\(", text, flags=re.I))
     write_calls.extend(re.finditer(r"urllib\.request\.urlopen\s*\(", text, flags=re.I))
     write_end = max((m.end() for m in write_calls), default=-1)
     if write_end >= 0 and re.search(r"\.get\s*\(|urllib\.request\.urlopen\s*\(", text[write_end:], flags=re.I):
         return True
-    return bool(re.search(r"\b200\b[\s\S]*?read[-_ ]?back", str(stdout or ""), flags=re.I))
+    return bool(re.search(r"\b200\b[\s\S]*?read[-_ ]?back", out_txt, flags=re.I))
 
 
 _WRITE_INTENT_RE = re.compile(

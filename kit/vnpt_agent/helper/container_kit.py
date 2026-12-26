@@ -1510,7 +1510,7 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
 
 
 def _has_prior_2xx_write(
-    method: str, url: str, payload_hash: str, path: str = "/tmp/work/writes.jsonl"
+    method: str, url: str, payload_hash: str, path: str = MUTATION_LOG_PATH
 ) -> bool:
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
@@ -1827,11 +1827,11 @@ class HttpSession:
         m = method.upper()
         resolved_url = self._resolve_url(url)
         full_url = self._build_url(resolved_url, params)
-        if m in ("POST", "PUT", "PATCH", "DELETE") and body and not allow_duplicate:
+        if m in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
             payload_hash = hashlib.sha256(body).hexdigest()[:16]
             if _has_prior_2xx_write(m, full_url, payload_hash):
                 print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already 2xx)", file=sys.stderr)
-                return 200, '{"idempotent_skip": true}'
+                return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
@@ -2181,7 +2181,7 @@ class HttpSession:
             spec: tuple[str, str, bytes | None, dict[str, str]],
         ) -> tuple[tuple[int, str], urllib.request.Request, list[str]]:
             method, target, body, req_headers = spec
-            if body and not allow_duplicate:
+            if method in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
                 payload_hash = hashlib.sha256(body).hexdigest()[:16]
                 if _has_prior_2xx_write(method, target, payload_hash):
                     print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already 2xx)", file=sys.stderr)
@@ -2204,13 +2204,18 @@ class HttpSession:
 
         first = _send_one(req_specs[0])
         first_status = first[0][0]
-        if first_status in (404, 405, 415, 501):
+        # Fail-fast only on method/media/endpoint-unsupported errors (not 404, which may be item-specific).
+        if first_status in (405, 415, 501) and len(req_specs) > 1:
             print(
                 f"[vnpt_kit WARN] post_many fail-fast: first item returned status={first_status} on {req_specs[0][1]}; "
-                f"stopping remaining {len(req_specs) - 1} items",
+                f"skipping remaining {len(req_specs) - 1} items",
                 file=sys.stderr,
             )
-            completed = [first]
+            skipped = [
+                ((0, '{"skipped_fail_fast": true}'), urllib.request.Request(sp[1], headers=sp[3], method=sp[0]), [])
+                for sp in req_specs[1:]
+            ]
+            completed = [first, *skipped]
         else:
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 completed = [first, *list(ex.map(_send_one, req_specs[1:]))]
