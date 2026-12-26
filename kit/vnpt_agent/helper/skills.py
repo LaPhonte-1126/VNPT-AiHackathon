@@ -34,7 +34,7 @@ def skill_web_api() -> str:
         "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), "
         "`discover_write_endpoints(js_or_html)->list[dict]`, `extract_tables(html)` (dòng là `dict`), "
         "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
-        "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
+        "`get`/`head`/`post_form`→`(st,str)`; `get_bytes`→`(st,bytes)`; `download(url,dest)`→`(st,path)` (PDF/XLSX/ảnh dùng `download`/`get_bytes`, KHÔNG `get`); `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
         "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
         "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`; "
         "`pager_info(html)->dict|None` (`page`,`pages:int|None`,`total:str|None`,`has_next:bool`; HTML phân trang: `get_many` qua `page=1..pages` hoặc theo `has_next`); "

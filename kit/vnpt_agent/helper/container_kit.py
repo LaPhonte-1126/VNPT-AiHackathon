@@ -1881,6 +1881,24 @@ class _SafeCookieRedirect(urllib.request.HTTPRedirectHandler):
         return new_req
 
 
+def _is_binary_response(content_type: str, raw: bytes) -> bool:
+    """True when the response is binary (PDF/zip/image/audio/video or known magic prefix)."""
+    ct = (content_type or "").lower()
+    if ct.startswith(
+        (
+            "application/pdf",
+            "application/octet-stream",
+            "application/zip",
+            "application/vnd.",
+            "image/",
+            "audio/",
+            "video/",
+        )
+    ):
+        return True
+    return raw.startswith((b"%PDF", b"PK\x03\x04", b"\x89PNG", b"\xff\xd8\xff"))
+
+
 class HttpSession:
     """Stateful HTTP client keeping CookieJar across login/CSRF/POST/PUT/PATCH/DELETE steps."""
 
@@ -2170,9 +2188,17 @@ class HttpSession:
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
             with self.opener.open(req, timeout=timeout) as resp:
-                txt = "" if m == "HEAD" else resp.read().decode("utf-8", "replace")
+                raw = resp.read() if m != "HEAD" else b""
+                txt = raw.decode("utf-8", "replace")
                 if m == "GET" and not parse_json:
-                    _note_pager(full_url, txt)
+                    if _is_binary_response(resp.headers.get("Content-Type", ""), raw):
+                        print(
+                            f"[vnpt_kit WARN] Binary GET response ({resp.headers.get('Content-Type','')}) for {full_url} "
+                            "decoded via utf-8-replace; use s.get_bytes(url) or s.download(url, dest) instead of s.get().",
+                            file=sys.stderr,
+                        )
+                    else:
+                        _note_pager(full_url, txt)
                 _record_mutation(m, full_url, resp.status, body, txt, pairs=pairs)
                 return resp.status, self._decode_body(txt, parse_json, url=full_url, status=resp.status)
         except urllib.error.HTTPError as e:
@@ -2213,6 +2239,63 @@ class HttpSession:
         timeout: int = 20,
     ) -> tuple[int, Any]:
         return self._send("GET", url, params=params, headers=headers, cookie=cookie, timeout=timeout, parse_json=True)
+
+    def get_bytes(
+        self,
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, bytes]:
+        """GET returning raw bytes (never UTF-8 decoded). On HTTPError return (e.code, e.read())."""
+        m = "GET"
+        resolved_url = self._resolve_url(url)
+        full_url = self._build_url(resolved_url, params)
+        hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie)
+        req = urllib.request.Request(full_url, headers=hdr, method=m)
+        try:
+            with self.opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+                _record_mutation(m, full_url, resp.status, None, f"bytes={len(raw)}", pairs=[])
+                return resp.status, raw
+        except urllib.error.HTTPError as e:
+            raw = e.read()
+            _record_mutation(m, full_url, e.code, None, f"bytes={len(raw)}", pairs=[])
+            return e.code, raw
+
+    def download(
+        self,
+        url: str,
+        dest: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        referer: str | None = None,
+        cookie: str | None = None,
+        timeout: int = 20,
+    ) -> tuple[int, str]:
+        """GET and save raw bytes atomically to `dest`; returns (status, dest) or (status, "")."""
+        status, raw = self.get_bytes(
+            url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout
+        )
+        if 200 <= status < 300:
+            d = os.path.dirname(os.path.abspath(dest))
+            os.makedirs(d, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(dir=d)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(raw)
+                os.replace(tmp_path, dest)
+            except Exception:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            return status, dest
+        print(f"[vnpt_kit WARN] download {url} -> status={status}; not writing {dest!r}", file=sys.stderr)
+        return status, ""
 
     def post_form(
         self,
