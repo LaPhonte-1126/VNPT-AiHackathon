@@ -2453,18 +2453,21 @@ def read_file(path: str, sheet: str | None = None) -> Any:
 
 
 _STATE_CACHE_DIR = "/tmp/work/cache"
+_STATE_TOP_KEYS = ("plan", "checklist")
 
 
 def _state_path(key: str) -> str:
     safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(key or "").strip()).strip("._") or "state"
-    return os.path.join(_STATE_CACHE_DIR, f"{safe_key}.json")
+    base = "/tmp/work" if safe_key in _STATE_TOP_KEYS else _STATE_CACHE_DIR
+    return os.path.join(base, f"{safe_key}.json")
 
 
 def save_state(key: str, obj: Any) -> str:
-    """Atomically write JSON state to `/tmp/work/cache/<safe_key>.json`."""
+    """Atomically write JSON state to its stable work or cache path."""
     dest = _state_path(key)
-    os.makedirs(_STATE_CACHE_DIR, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=_STATE_CACHE_DIR)
+    d = os.path.dirname(dest)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".state_", suffix=".tmp", dir=d)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(obj, f, ensure_ascii=False, indent=2)
@@ -2479,10 +2482,13 @@ def save_state(key: str, obj: Any) -> str:
 
 
 def load_state(key: str, default: Any = None) -> Any:
-    """Load JSON state from `/tmp/work/cache/<safe_key>.json`, returning `default` if missing."""
+    """Load JSON state, including the prior cache location for compatibility."""
     dest = _state_path(key)
     if not os.path.isfile(dest):
-        return default
+        legacy = os.path.join(_STATE_CACHE_DIR, os.path.basename(dest))
+        if not os.path.isfile(legacy):
+            return default
+        dest = legacy
     with open(dest, "r", encoding="utf-8") as f:
         return json.load(f)
 
@@ -2490,6 +2496,45 @@ def load_state(key: str, default: Any = None) -> Any:
 def load_session(path: str = "/app/.session", base_url: str = "") -> HttpSession:
     """Shortcut returning `HttpSession.from_session_file(path, base_url=base_url)`."""
     return HttpSession.from_session_file(path, base_url=base_url)
+
+
+def enum_of(rows, field):
+    return sorted({str(r.get(field)) for r in rows if isinstance(r, dict) and r.get(field) is not None})
+
+
+def assert_enum(rows, field, literal):
+    seen = enum_of(rows, field)
+    if str(literal) not in seen:
+        import difflib
+        raise ValueError(f"assert_enum: {literal!r} not in observed {field}={seen}; closest={difflib.get_close_matches(str(literal), seen, 1, 0.6)}")
+    return literal
+
+
+def _match(live, want):
+    return all(live.get(k) == v for k, v in want.items()) if isinstance(want, dict) and isinstance(live, dict) else live == want
+
+
+def save_plan(name, rows):
+    bad = [r for r in rows if not isinstance(r, dict) or "id" not in r or ("skip" not in r and ("baseline" not in r or "target" not in r))]
+    if bad:
+        raise ValueError(f"save_plan: each row needs id + (baseline,target | skip=reason): {bad[:2]}")
+    return save_state(name, rows)
+
+
+def apply_plan(name, write_fn, read_fn):
+    res = {"written": [], "skipped": [], "refused": [], "failed": []}
+    for r in load_state(name, []) or []:
+        live = None if r.get("skip") else read_fn(r)
+        if r.get("skip") or _match(live, r["target"]):
+            res["skipped"].append(r["id"])
+        elif not _match(live, r["baseline"]):
+            res["refused"].append((r["id"], live))
+        else:
+            write_fn(r)
+            res["written" if _match(read_fn(r), r["target"]) else "failed"].append(r["id"])
+    if res["refused"] or res["failed"]:
+        print("[vnpt_kit WARN] apply_plan refused/failed:", res["refused"][:5], res["failed"][:5], file=sys.stderr)
+    return res
 
 
 read_csv = read_table

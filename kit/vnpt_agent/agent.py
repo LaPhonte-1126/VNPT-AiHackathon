@@ -1876,6 +1876,7 @@ class VNPTBuilderAgent(BaseAgent):
             "if [ \"$__rc\" = \"137\" ]; then __rc=124; fi; "
             f"printf '\\n{sentinel}\\nRC=%s\\n' \"$__rc\"; "
             "find /app/output -type f -printf '%p (%sB)\\n' 2>/dev/null | sort | head -n 12 | sed 's/^/OUT=/'; "
+            "if [ \"$__rc\" != \"0\" ]; then find /tmp/work /tmp/work/cache -maxdepth 1 -name '*.json' -printf 'CACHE=%p (%sB)\\n' 2>/dev/null | sort | head -n 10; fi; "
             "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._check_out()' 2>/dev/null || true; "
             f"python3 -c {shlex.quote(mut_py)} 2>/dev/null || true; "
             "exit \"$__rc\""
@@ -1883,6 +1884,7 @@ class VNPTBuilderAgent(BaseAgent):
         rc, out, err = await self._exec(env, run_cmd, timeout_sec=tsec)
 
         out_files: list[str] = []
+        cache_files: list[str] = []
         new_mut_lines: list[str] = []
         regress_notes: list[str] = []
         parsed_total_lines: int | None = None
@@ -1894,6 +1896,8 @@ class VNPTBuilderAgent(BaseAgent):
             for ln in meta.splitlines():
                 if ln.startswith("OUT="):
                     out_files.append(ln[4:].strip())
+                elif ln.startswith("CACHE="):
+                    cache_files.append(ln[6:].strip())
                 elif ln.startswith("REGRESS="):
                     parts_r = ln[8:].strip().split("|")
                     if len(parts_r) == 4:
@@ -1972,7 +1976,14 @@ class VNPTBuilderAgent(BaseAgent):
         if receipt_block:
             tool_text += f"\n{receipt_block}"
         tool_text += _error_hint(combined)
+        if rc != 0 and eff_delta_2xx >= 1:
+            tool_text += (
+                f"\n[PARTIAL BATCH: {eff_delta_2xx} lượt ghi đã 2xx trước khi lỗi — nạp baseline/plan bằng `load_state`, "
+                "KHÔNG tính lại % trên giá trị live; chỉ ghi phần còn lại (ưu tiên `apply_plan`)]"
+            )
         if "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower():
+            if cache_files:
+                tool_text += "\nTỆP TRẠNG THÁI ĐANG CÓ: " + ", ".join(cache_files[:10]) + " (đọc bằng `load_state(key)`)"
             tool_text += ws_index.file_hint()
             tool_text += ws_index.suggest_similar_paths(combined)
 
@@ -3687,6 +3698,8 @@ class VNPTBuilderAgent(BaseAgent):
                                         "find /app/output -type f -printf 'F=%T@ %p\\n' 2>/dev/null | sort -rn | head -n 6; "
                                         "find /tmp -maxdepth 2 -type f -printf 'F=%T@ %p\\n' 2>/dev/null | sort -rn | head -n 8"
                                     )
+                                if is_fnf:
+                                    sync_parts.append("find /tmp/work /tmp/work/cache -maxdepth 1 -name '*.json' -printf 'F=%T@ %p\\n' 2>/dev/null")
                                 if check_mut_file:
                                     mut_bash_py = _build_writes_stat_py(mutations_line_count)
                                     sync_parts.append(f"python3 -c {shlex.quote(mut_bash_py)} 2>/dev/null || true")

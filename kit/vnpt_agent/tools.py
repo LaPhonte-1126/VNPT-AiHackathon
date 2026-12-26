@@ -342,7 +342,7 @@ def build_system_prompt(
         "5. **Hàm Python trong `/tmp/vnpt_kit.py`** (CHỈ gọi bên trong `exec_python`, KHÔNG phải tool trực tiếp — cấm gọi `read_pdf`/`read_xlsx_sheets` làm tool; thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
         "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`→`list[dict]`, `read_xlsx_sheets`→`dict[sheet->{headers,rows}]` (KHÔNG slice trực tiếp như list), `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
         "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `strip_vn_accents`, `match_vn_entity(text,cands)`, `detect_vn_encoding`, `auto_decode_vn(s)->(text,enc)`, `tcvn3_to_unicode`, `vni_to_unicode`.",
-        "   - Trạng thái: `save_state(key, obj)`, `load_state(key, default=None)`, `load_session(path='/app/.session')->HttpSession`.",
+        "   - Trạng thái: `save_state(key, obj)->str`, `load_state(key, default=None)->Any` (`plan`/`checklist` → `/tmp/work/<key>.json`), `save_plan(name, rows)->str` (`rows`: `list[dict(id, baseline, target)|dict(id, skip)]`), `apply_plan(name, write_fn, read_fn)->dict` (khóa `written/skipped/refused/failed`; bỏ qua nếu live==target, từ chối nếu live!=baseline), `enum_of(rows, field)->list[str]`, `assert_enum(rows, field, literal)->literal` (ValueError nếu không thuộc giá trị quan sát), `load_session(path='/app/.session')->HttpSession`.",
     ]
     if has_web_api:
         kit_lines.append(
@@ -356,7 +356,7 @@ def build_system_prompt(
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
         "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
         "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** ghim kế hoạch toàn bài ngắn gồm nguồn + quy tắc ngoại lệ, kênh ghi/queue `N` mục, sanity-check số học trước khi commit và read-back xác minh.\n"
-        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
+        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (`save_plan('plan', rows)` đóng băng baseline→target 1 lần, nhiều mục thêm `checklist` mặc định `\"pending\"`; điều kiện loại trừ viết thành `skip` trong plan và so trạng thái bằng `assert_enum`) → (3) ghi bằng `apply_plan` (không tính lại % trên giá trị live) + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
         "   - Với tác vụ sắp xếp tệp/log/audit: tuân đúng tên tệp đích trong yêu cầu (không tự thêm tiền tố nếu không được yêu cầu), quét đủ mọi định dạng (.pdf/.png/.xlsx/.csv/.txt/.docx/.xml) và phân tích trường có cấu trúc thay vì lọc chuỗi thô.",
     ]
