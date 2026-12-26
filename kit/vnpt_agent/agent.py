@@ -3460,11 +3460,25 @@ class VNPTBuilderAgent(BaseAgent):
                                 global_pdf_tripped=global_pdf_tripped,
                                 py_2xx_writes_out=_py_2xx_out,
                             )
-                            if _py_2xx_out and _py_2xx_out[0] > 0:
-                                mutations_2xx_count += _py_2xx_out[0]
+                            _py_2xx_delta = _py_2xx_out[0] if _py_2xx_out else 0
+                            if _py_2xx_delta > 0:
+                                mutations_2xx_count += _py_2xx_delta
                                 if _py_code_hash:
                                     py_write_2xx_hashes.add(_py_code_hash)
                                     py_idempotency_warned.discard(_py_code_hash)
+                            else:
+                                _py_new_writes = max(0, mutations_line_count - prev_mut_lines)
+                                if (
+                                    (_py_new_writes >= 2 and mutations_2xx_count == 0)
+                                    or _py_new_writes >= 3
+                                ):
+                                    tool_text += (
+                                        f"\nCẢNH BÁO GHI THẤT BẠI ({_py_new_writes} lượt ghi mới không đạt HTTP 2xx): "
+                                        "dừng đoán URL/payload; hãy `GET` trang quản trị/chi tiết rồi gọi `http_forms(html)` "
+                                        "và `discover_write_endpoints(html)` để lấy đúng endpoint, method và trường bắt buộc."
+                                    )
+                                    escalate_next = True
+                                    force_medium_next = True
                             if _py_pass_note:
                                 tool_text += _py_pass_note
                             exec_python_count += 1
@@ -4041,9 +4055,10 @@ class VNPTBuilderAgent(BaseAgent):
                                 if row_band_hits_g >= 4 and same_state_hits_g < 2 and pingpong_hits_g < 4:
                                     tool_text = (
                                         f"CHẶN LẶP DÒNG `y≈{cur_gui_xy[1]}` ({row_band_hits_g}/6 lượt gần nhất trượt ngang quanh cùng dòng ±10px). "
-                                        "Không đổi `x` mò trên dòng này nữa: (1) dùng `Ctrl+F` gõ mã phiếu/nút rồi `Enter`/`Tab`; "
+                                        f"Không click lại dải `y≈{cur_gui_xy[1]}±12px`: (1) dùng `Ctrl+F` gõ mã phiếu/nút rồi `Enter`/`Tab`; "
                                         "(2) hoặc cuộn nhẹ / chụp màn hình kiểm tra lại tọa độ `y` thật (thường lệch dòng). Cập nhật `key='plan'` trước khi thử hướng mới."
                                     )
+                                    force_medium_next = True
                                 else:
                                     tool_text = (
                                         f"CHẶN LẶP GUI: bạn đã click quanh {cur_gui_xy} (±15px) {max(same_state_hits_g, pingpong_hits_g)} lần "
@@ -4410,8 +4425,9 @@ class VNPTBuilderAgent(BaseAgent):
                             if row_band_hits_x >= 4 and same_state_hits_x < 2 and pingpong_hits_x < 4:
                                 tool_text = (
                                     f"CHẶN LẶP DÒNG X11 `y≈{cur_xy[1]}` ({row_band_hits_x}/6 lượt gần nhất trượt ngang quanh cùng dòng ±10px). "
-                                    "Không đổi `x` mò trên dòng này nữa — dùng `Ctrl+F`, `Tab`+`Enter`, `PageDown` hoặc kiểm tra lại tọa độ `y` thật."
+                                    f"Không click lại dải `y≈{cur_xy[1]}±12px` — dùng `Ctrl+F`, `Tab`+`Enter`, `PageDown` hoặc kiểm tra lại tọa độ `y` thật."
                                 )
+                                force_medium_next = True
                             else:
                                 tool_text = (
                                     f"CHẶN CLICK LẶP X11: ảnh không đổi hoặc lặp qua lại quanh {cur_xy or last_click_xy} (±15px, lặp={max(same_state_hits_x, pingpong_hits_x, unchanged_img_count)}). "

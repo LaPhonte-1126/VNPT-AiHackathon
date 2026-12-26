@@ -104,6 +104,8 @@ def _error_hint(combined: str) -> str:
         return f"\nGỢI Ý `vnpt_kit`: hàm có sẵn (tự sinh từ mã nguồn) gồm {_vnpt_kit_api_summary()}."
     if any(k in cl for k in ("status=501", "không có thao tác này", "không có tài nguyên này")):
         return "\nGỢI Ý API: endpoint vừa gọi không tồn tại/chưa hỗ trợ — dừng đoán đường dẫn REST; kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler trong JS trước khi ghi."
+    if "[vnpt_kit warn]" in cl and re.search(r"status(?:_code)?\s*[=:]\s*(?:400|404)\b", cl):
+        return "\nGỢI Ý HTTP 400/404: kiểm tra URL hành động và trường bắt buộc/CSRF trực tiếp từ HTML thật qua `http_forms(html)` hoặc `discover_write_endpoints(html)` thay vì đoán URL REST."
     return ""
 
 
