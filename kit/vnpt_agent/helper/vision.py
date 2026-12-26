@@ -100,14 +100,35 @@ async def extract_vision_batch(
                         continue
                     eff_end = min(eff_end, total_pg)
             scan_pages: list[int] = []
-            for pg_num in range(p_start, eff_end + 1):
-                rc_txt, out_txt, _ = await agent._exec(
-                    env,
-                    f"pdftotext -layout -f {pg_num} -l {pg_num} {shlex.quote(p)} - 2>/dev/null || true",
-                    timeout_sec=10,
-                )
-                clean_txt = (out_txt or "").strip()
-                if rc_txt == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
+            page_numbers = list(range(p_start, eff_end + 1))
+            page_text_py = (
+                "import json, subprocess\n"
+                f"p = {json.dumps(p, ensure_ascii=False)!r}\n"
+                f"pages = {page_numbers!r}\n"
+                "res = {}\n"
+                "for pg in pages:\n"
+                "  cp = subprocess.run(['pdftotext','-layout','-f',str(pg),'-l',str(pg),p,'-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)\n"
+                "  res[str(pg)] = {'rc': cp.returncode, 'text': cp.stdout.decode('utf-8','replace')}\n"
+                "print(json.dumps(res, ensure_ascii=False))\n"
+            )
+            rc_txt, out_txt, _ = await agent._exec(
+                env,
+                f"python3 -c {shlex.quote(page_text_py)}",
+                timeout_sec=15,
+            )
+            pdf_page_texts: dict[str, dict[str, Any]] = {}
+            if rc_txt == 0 and out_txt.strip():
+                try:
+                    parsed_pages = json.loads(out_txt.strip().splitlines()[-1])
+                    if isinstance(parsed_pages, dict):
+                        pdf_page_texts = parsed_pages
+                except ValueError:
+                    pass
+            for pg_num in page_numbers:
+                page_result = pdf_page_texts.get(str(pg_num), {})
+                clean_txt = str(page_result.get("text", "") or "").strip()
+                page_rc = int(page_result.get("rc", 1) or 0)
+                if page_rc == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
                     text_blocks.append(f"=== {p} (trang {pg_num}, pdftotext) ===\n{clean_txt}")
                 else:
                     scan_pages.append(pg_num)
@@ -164,7 +185,7 @@ async def extract_vision_batch(
     if prompt_extra:
         base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
 
-    sem = asyncio.Semaphore(2)
+    sem = asyncio.Semaphore(3)
     t_vis_start = time.monotonic()
 
     async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:

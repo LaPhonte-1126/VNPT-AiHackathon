@@ -60,6 +60,8 @@ from .helper import (
     RATE_LIMIT_BACKOFF_SEC,
     SCHEMA_CMD_KEYWORDS,
     STEP_WARN_AT,
+    TASK_DUMP_DEADLINE_SEC,
+    TASK_CLEANUP_DEADLINE_SEC,
     TASK_SOFT_BUDGET_SEC,
     TRANSCRIPT_PATH,
     VNPT_KIT_PY,
@@ -1238,6 +1240,8 @@ class VNPTBuilderAgent(BaseAgent):
         reasoning_effort: str = "low",
         force_tool: bool = False,
         pinned_indices: set[int] | None = None,
+        request_timeout: float | None = None,
+        deadline_ts: float | None = None,
     ) -> Any:
         working_messages = messages
         kwargs: dict[str, Any] = {
@@ -1257,7 +1261,10 @@ class VNPTBuilderAgent(BaseAgent):
         max_attempts = len(RATE_LIMIT_BACKOFF_SEC) + 1
         for attempt in range(max_attempts):
             try:
-                return await client.chat.completions.create(**kwargs)
+                create_kwargs = dict(kwargs)
+                if request_timeout is not None:
+                    create_kwargs["timeout"] = request_timeout
+                return await client.chat.completions.create(**create_kwargs)
             except BadRequestError as e:
                 msg = str(e).lower()
                 if ("context" in msg or "token" in msg or "length" in msg) and attempt < 2:
@@ -1287,7 +1294,10 @@ class VNPTBuilderAgent(BaseAgent):
                     delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
                 else:
                     delay = 1.5 * (2 ** min(attempt, 3))
-                await asyncio.sleep(delay + random.uniform(0.2, 1.0))
+                sleep_delay = delay + random.uniform(0.2, 1.0)
+                if deadline_ts is not None and time.monotonic() + sleep_delay >= deadline_ts:
+                    raise
+                await asyncio.sleep(sleep_delay)
             except APIStatusError as e:
                 last_exc = e
                 if e.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
@@ -1295,7 +1305,10 @@ class VNPTBuilderAgent(BaseAgent):
                         delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
                     else:
                         delay = 1.5 * (2 ** min(attempt, 3))
-                    await asyncio.sleep(delay + random.uniform(0.2, 1.0))
+                    sleep_delay = delay + random.uniform(0.2, 1.0)
+                    if deadline_ts is not None and time.monotonic() + sleep_delay >= deadline_ts:
+                        raise
+                    await asyncio.sleep(sleep_delay)
                     continue
                 raise
             except APIError as e:
@@ -2242,7 +2255,7 @@ class VNPTBuilderAgent(BaseAgent):
         _full_trace_path = (self.logs_dir / "trace_full.jsonl") if _full_trace_on else None
         if _full_trace_path is not None:
             _full_trace_path.parent.mkdir(parents=True, exist_ok=True)
-        client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
+        client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=0)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
         transcript_buf: list[str] = []
 
@@ -2615,7 +2628,7 @@ class VNPTBuilderAgent(BaseAgent):
                 step_t0 = time.monotonic()
                 elapsed = step_t0 - t0
                 if elapsed > TASK_SOFT_BUDGET_SEC:
-                    traj.add_step(source="system", message="Đạt ngưỡng thời gian mềm (540s), dừng an toàn.")
+                    traj.add_step(source="system", message=f"Đạt ngưỡng thời gian mềm ({TASK_SOFT_BUDGET_SEC}s), dừng an toàn.")
                     break
 
                 rem_sec_now = TASK_SOFT_BUDGET_SEC - elapsed
@@ -2623,12 +2636,20 @@ class VNPTBuilderAgent(BaseAgent):
                 finalize_mode = elapsed >= finalize_reserve_sec or step_idx >= (MAX_STEPS - 4)
                 if finalize_mode and not finalize_mode_sent:
                     finalize_mode_sent = True
+                    eff_mut_finalize = mutations_2xx_count or 0
+                    biz_write_nudge = ""
+                    if task_surface_type in ("biz_only",) and eff_mut_finalize == 0 and rem_sec_now >= 45.0:
+                        biz_write_nudge = (
+                            " Hiện CHƯA có ghi 2xx thành công: thực thi batch write ngay cho các mục đã xác minh "
+                            "(ưu tiên `post_many` hoặc 1 script `exec_python`), rồi read-back và gọi `finish`."
+                        )
                     messages.append({
                         "role": "user",
                         "content": (
                             f"[VÙNG CHỐT KẾT QUẢ — {int(elapsed)}s/{TASK_SOFT_BUDGET_SEC}s, bước {step_idx}/{MAX_STEPS}] "
                             "Dừng đọc phân trang hoặc khám phá mới. Chạy script ghi kết quả đã xác minh "
                             "(chỉ ghi `0`/`[]`/`{}` khi đã xác minh thật không có mục nào thỏa mãn), kiểm tra nhẹ (<=10s) rồi gọi `finish` ngay."
+                            f"{biz_write_nudge}"
                         ),
                     })
 
@@ -2724,10 +2745,11 @@ class VNPTBuilderAgent(BaseAgent):
                 if (
                     not biz_early_write_nudged
                     and not finalize_mode
-                    and (elapsed >= 220.0 or step_idx >= 18)
+                    and (elapsed >= TASK_SOFT_BUDGET_SEC * 0.38 or step_idx >= 15)
                 ):
                     if task_surface_type in ("biz_only", "pure_cli"):
-                        if mutations_line_count == 0 and bash_write_count == 0 and action_log.last_step("output") == 0:
+                        eff_mut_2xx = mutations_2xx_count or 0
+                        if eff_mut_2xx == 0 and bash_write_count == 0 and action_log.last_step("output") == 0:
                             biz_early_write_nudged = True
                             escalate_next = True
                             transient_parts.append(
@@ -2841,23 +2863,36 @@ class VNPTBuilderAgent(BaseAgent):
                 orig_model = active_model
                 fallback_from: str | None = None
                 _llm_t0 = time.monotonic()
+                _throttled_step = False
                 try:
-                    resp = await asyncio.wait_for(
-                        self._call_llm(
-                            client,
-                            active_model,
-                            send_messages,
-                            tools=step_tools,
-                            use_pro_effort=use_pro_effort,
-                            reasoning_effort=step_effort,
-                            force_tool=force_tool,
-                            pinned_indices=pinned_indices,
-                        ),
-                        timeout=llm_cap,
+                    resp = await self._call_llm(
+                        client,
+                        active_model,
+                        send_messages,
+                        tools=step_tools,
+                        use_pro_effort=use_pro_effort,
+                        reasoning_effort=step_effort,
+                        force_tool=force_tool,
+                        pinned_indices=pinned_indices,
+                        request_timeout=llm_cap,
+                        deadline_ts=t0 + TASK_SOFT_BUDGET_SEC,
                     )
                     _llm_dt = time.monotonic() - _llm_t0
                     latency_tracker.record_model(orig_model, _llm_dt)
                     _step_extra["llm_sec"] = round(_llm_dt, 2)
+                except (RateLimitError, APIStatusError) as e:
+                    is_rate_limit = isinstance(e, RateLimitError) or (
+                        isinstance(e, APIStatusError) and getattr(e, "status_code", None) == 429
+                    )
+                    if not is_rate_limit:
+                        raise
+                    _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
+                    traj.add_step(
+                        source="system",
+                        message=f"LLM 429 ở bước {step_idx}: dừng lượt này và chờ mốc phút kế tiếp; không fallback trong bucket RPM.",
+                    )
+                    _throttled_step = True
+                    continue
                 except asyncio.TimeoutError:
                     latency_tracker.record_model(orig_model, llm_cap, timed_out=True)
                     _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
@@ -2877,25 +2912,39 @@ class VNPTBuilderAgent(BaseAgent):
                             fb_timeout = min(fb_cap, max(12.0, (TASK_SOFT_BUDGET_SEC - 10.0) - elapsed_fb))
                             _fb_t0 = time.monotonic()
                             try:
-                                resp = await asyncio.wait_for(
-                                    self._call_llm(
-                                        client,
-                                        active_model,
-                                        send_messages,
-                                        tools=step_tools,
-                                        use_pro_effort=False,
-                                        reasoning_effort="low",
-                                        force_tool=force_tool,
-                                        pinned_indices=pinned_indices,
-                                    ),
-                                    timeout=fb_timeout,
+                                resp = await self._call_llm(
+                                    client,
+                                    active_model,
+                                    send_messages,
+                                    tools=step_tools,
+                                    use_pro_effort=False,
+                                    reasoning_effort="low",
+                                    force_tool=force_tool,
+                                    pinned_indices=pinned_indices,
+                                    request_timeout=fb_timeout,
+                                    deadline_ts=t0 + TASK_SOFT_BUDGET_SEC,
                                 )
                                 latency_tracker.record_model(active_model, time.monotonic() - _fb_t0)
                                 fallback_from = orig_model
                                 break
+                            except (RateLimitError, APIStatusError) as fb_e:
+                                is_fb_rate_limit = isinstance(fb_e, RateLimitError) or (
+                                    isinstance(fb_e, APIStatusError) and getattr(fb_e, "status_code", None) == 429
+                                )
+                                if not is_fb_rate_limit:
+                                    raise
+                                traj.add_step(
+                                    source="system",
+                                    message=f"LLM 429 ở fallback bước {step_idx}: dừng bucket RPM hiện tại.",
+                                )
+                                resp = None
+                                _throttled_step = True
+                                break
                             except asyncio.TimeoutError:
                                 latency_tracker.record_model(active_model, fb_timeout, timed_out=True)
                                 continue
+                    if _throttled_step:
+                        continue
                     if resp is None:
                         consecutive_llm_timeouts += 1
                         rem_retry = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
@@ -2967,28 +3016,71 @@ class VNPTBuilderAgent(BaseAgent):
                 should_finish = False
 
                 prefetched_reads: dict[str, tuple[str, list[tuple[str, str]], bool, int, int]] = {}
-                if len(raw_tcs) >= 2 and all(t.function.name == "read_file" for t in raw_tcs):
+                prefetched_vision: dict[str, tuple[str, bool, int, int]] = {}
+                if len(raw_tcs) >= 2:
                     read_jobs: list[tuple[str, dict[str, Any]]] = []
+                    vision_jobs: list[tuple[str, dict[str, Any]]] = []
+                    seen_batch_sigs: set[str] = set()
                     for t in raw_tcs:
+                        fn_name = t.function.name
+                        if fn_name not in ("read_file", "extract_vision"):
+                            continue
                         try:
                             pa = json.loads(t.function.arguments or "{}")
-                            if isinstance(pa, dict) and str(pa.get("path", "")).strip():
+                            if not isinstance(pa, dict):
+                                continue
+                            if fn_name == "read_file":
+                                if not str(pa.get("path", "")).strip():
+                                    continue
                                 sig = f"read_file:{json.dumps(pa, sort_keys=True, ensure_ascii=False)}"
-                                if recent_sigs.count(sig) < 2:
+                                if sig not in seen_batch_sigs and recent_sigs.count(sig) < 2:
+                                    seen_batch_sigs.add(sig)
                                     read_jobs.append((t.id, pa))
+                            else:
+                                paths = pa.get("paths")
+                                if not isinstance(paths, list) or not any(isinstance(p, str) and p.strip() for p in paths):
+                                    continue
+                                sig = f"extract_vision:{json.dumps(pa, sort_keys=True, ensure_ascii=False)}"
+                                if sig not in seen_batch_sigs and recent_sigs.count(sig) < 2:
+                                    seen_batch_sigs.add(sig)
+                                    vision_jobs.append((t.id, pa))
                         except json.JSONDecodeError:
                             pass
-                    if len(read_jobs) >= 2:
-                        rem_read = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                        res_list = await asyncio.gather(*(
-                            self._unified_read_file(
+                    prefetch_jobs: list[tuple[str, str, dict[str, Any]]] = []
+                    prefetch_jobs.extend((tid, "read_file", pa) for tid, pa in read_jobs)
+                    prefetch_jobs.extend((tid, "extract_vision", pa) for tid, pa in vision_jobs)
+                    if len(prefetch_jobs) >= 2:
+                        rem_prefetch = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
+
+                        async def _prefetch_read(pa: dict[str, Any]) -> tuple[str, list[tuple[str, str]], bool, int, int]:
+                            return await self._unified_read_file(
                                 environment, client, models["swift"], instruction, pa, failed_pdf_paths, summary_cache,
-                                remaining_sec=rem_read,
+                                remaining_sec=rem_prefetch,
                             )
-                            for _, pa in read_jobs
+
+                        async def _prefetch_vision(pa: dict[str, Any]) -> tuple[str, bool, int, int]:
+                            return await self._extract_vision(
+                                environment,
+                                client,
+                                models,
+                                pa,
+                                remaining_sec=rem_prefetch,
+                                vision_cache=vision_cache,
+                                ws_index=ws_index,
+                                ocr_file_index=ocr_file_index,
+                                reocr_counts=reocr_counts,
+                                read_file_cache=read_file_cache,
+                            )
+
+                        res_list = await asyncio.gather(*(
+                            _prefetch_read(pa) if fn_name == "read_file" else _prefetch_vision(pa)
+                            for _, fn_name, pa in prefetch_jobs
                         ))
-                        for (tid, _), rtuple in zip(read_jobs, res_list):
-                            prefetched_reads[tid] = rtuple
+                        for (tid, fn_name, _), rtuple in zip(prefetch_jobs, res_list):
+                            if fn_name == "read_file":
+                                prefetched_reads[tid] = rtuple  # type: ignore[assignment]
+                            else:
+                                prefetched_vision[tid] = rtuple  # type: ignore[assignment]
 
                 _turn_had_py = False
                 _turn_py_big_len = 0
@@ -3332,18 +3424,21 @@ class VNPTBuilderAgent(BaseAgent):
 
                     elif fn_name == "extract_vision":
                         rem_vis = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
-                        tool_text, ok_vis, vpt, vct = await self._extract_vision(
-                            environment,
-                            client,
-                            models,
-                            args,
-                            remaining_sec=rem_vis,
-                            vision_cache=vision_cache,
-                            ws_index=ws_index,
-                            ocr_file_index=ocr_file_index,
-                            reocr_counts=reocr_counts,
-                            read_file_cache=read_file_cache,
-                        )
+                        if tc.id in prefetched_vision:
+                            tool_text, ok_vis, vpt, vct = prefetched_vision[tc.id]
+                        else:
+                            tool_text, ok_vis, vpt, vct = await self._extract_vision(
+                                environment,
+                                client,
+                                models,
+                                args,
+                                remaining_sec=rem_vis,
+                                vision_cache=vision_cache,
+                                ws_index=ws_index,
+                                ocr_file_index=ocr_file_index,
+                                reocr_counts=reocr_counts,
+                                read_file_cache=read_file_cache,
+                            )
                         total_in += vpt
                         total_out += vct
                         n_paths = len(args.get("paths") or []) if isinstance(args.get("paths"), list) else 0
@@ -4766,7 +4861,8 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                             escalate_next = True
                             pro_cooldown = 2
-                            force_medium_next = True
+                            if rem_sec_now >= 120.0:
+                                force_medium_next = True
                     else:
                         tool_text = (
                             f"Công cụ `{fn_name}` không tồn tại. "
@@ -4980,7 +5076,7 @@ class VNPTBuilderAgent(BaseAgent):
                 if should_finish:
                     break
         finally:
-            _rem_total = 592.0 - (time.monotonic() - t0)
+            _rem_total = float(TASK_DUMP_DEADLINE_SEC) - (time.monotonic() - t0)
             if _full_trace_path is not None and _rem_total >= 6.0:
                 try:
                     _wd = self.logs_dir / "work_dump"
@@ -5000,7 +5096,7 @@ class VNPTBuilderAgent(BaseAgent):
                         (_wd / "work_dump.json").write_text(json.dumps(_dobj, ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception:
                     pass
-            _rem_cleanup = 594.0 - (time.monotonic() - t0)
+            _rem_cleanup = float(TASK_CLEANUP_DEADLINE_SEC) - (time.monotonic() - t0)
             if _rem_cleanup >= 4.0:
                 try:
                     await self._cleanup_bg_jobs(environment, bg_jobs, timeout_sec=max(2, min(8, int(_rem_cleanup - 2))))

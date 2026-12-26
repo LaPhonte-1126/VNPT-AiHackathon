@@ -78,10 +78,16 @@ def _prepare_clean_codex_home(base_dir: pathlib.Path, tag: str) -> pathlib.Path:
     """Create a per-trial writable CODEX_HOME outside system temp with auth.json only (no hooks)."""
     clean_home = base_dir / "_codex_homes" / tag
     clean_home.mkdir(parents=True, exist_ok=True)
-    src_auth = pathlib.Path.home() / ".codex" / "auth.json"
+    env_home = os.environ.get("CODEX_HOME", "").strip()
+    candidates: list[pathlib.Path] = []
+    if env_home:
+        candidates.append(pathlib.Path(env_home) / "auth.json")
+    candidates.append(pathlib.Path.home() / ".codex" / "auth.json")
     dst_auth = clean_home / "auth.json"
-    if src_auth.is_file():
-        shutil.copy2(src_auth, dst_auth)
+    for src_auth in candidates:
+        if src_auth.is_file():
+            shutil.copy2(src_auth, dst_auth)
+            break
     return clean_home
 
 

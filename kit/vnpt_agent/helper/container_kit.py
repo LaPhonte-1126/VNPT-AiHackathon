@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -35,6 +36,7 @@ from typing import Any
 
 LAST_RECALC_ERRORS: list[str] = []
 MUTATION_LOG_PATH = "/tmp/work/writes.jsonl"
+_MUTATION_LOG_LOCK = threading.Lock()
 _XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#SPILL!", "#CALC!", "#NULL!")
 _CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
 
@@ -1267,7 +1269,7 @@ class _FormExtractor(HTMLParser):
 
 
 def http_forms(html_text: str) -> list[dict[str, Any]]:
-    """Extract all HTML forms (action, method, enctype, fields including select/textarea/checked/button)."""
+    """Return list[dict], each containing action, method, enctype, and fields for an HTML form."""
     p = _FormExtractor()
     p.feed(html_text or "")
     p.close()
@@ -1416,8 +1418,9 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
         log_dir = os.path.dirname(MUTATION_LOG_PATH)
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
-        with open(MUTATION_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        with _MUTATION_LOG_LOCK:
+            with open(MUTATION_LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except OSError:
         pass
 
@@ -1427,6 +1430,22 @@ class CookieDict(dict):
 
     def get_dict(self) -> dict[str, str]:
         return dict(self)
+
+
+class _SafeCookieRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+        if new_req is not None:
+            old_u = urllib.parse.urlsplit(req.full_url)
+            new_u = urllib.parse.urlsplit(new_req.full_url)
+            if (
+                old_u.scheme.lower() != new_u.scheme.lower()
+                or old_u.netloc.lower() != new_u.netloc.lower()
+                or old_u.path != new_u.path
+            ):
+                new_req.headers.pop("Cookie", None)
+                new_req.unredirected_hdrs.pop("Cookie", None)
+        return new_req
 
 
 class HttpSession:
@@ -1964,21 +1983,6 @@ class HttpSession:
         ]
         workers = max(1, min(int(max_workers or 6), 12, len(req_specs)))
 
-        class _SafeCookieRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
-                new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
-                if new_req is not None:
-                    old_u = urllib.parse.urlsplit(req.full_url)
-                    new_u = urllib.parse.urlsplit(new_req.full_url)
-                    if (
-                        old_u.scheme.lower() != new_u.scheme.lower()
-                        or old_u.netloc.lower() != new_u.netloc.lower()
-                        or old_u.path != new_u.path
-                    ):
-                        new_req.headers.pop("Cookie", None)
-                        new_req.unredirected_hdrs.pop("Cookie", None)
-                return new_req
-
         opener = urllib.request.build_opener(_SafeCookieRedirect())
 
         def _fetch_one(spec: tuple[str, dict[str, str]]) -> tuple[int, str]:
@@ -1995,6 +1999,84 @@ class HttpSession:
 
         with ThreadPoolExecutor(max_workers=workers) as ex:
             return list(ex.map(_fetch_one, req_specs))
+
+    def post_many(
+        self,
+        requests_spec: list[dict[str, Any]],
+        max_workers: int = 4,
+        timeout: int = 20,
+        headers: dict[str, str] | None = None,
+    ) -> list[tuple[int, str]]:
+        """Send ordered concurrent POST/PUT/PATCH/DELETE requests and log every result."""
+        if not requests_spec:
+            return []
+        from concurrent.futures import ThreadPoolExecutor
+
+        req_specs: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+        for spec in requests_spec:
+            method = str(spec.get("method") or "POST").upper()
+            if method not in ("POST", "PUT", "PATCH", "DELETE"):
+                raise ValueError(f"Unsupported post_many method: {method}")
+            target = self._build_url(self._resolve_url(str(spec["url"])), spec.get("params"))
+            body: bytes | None = None
+            content_type: str | None = None
+            if spec.get("json") is not None:
+                body = json.dumps(spec["json"], ensure_ascii=False).encode("utf-8")
+                content_type = "application/json"
+            elif spec.get("data") is not None:
+                body = urllib.parse.urlencode(spec["data"], doseq=True).encode("utf-8")
+                content_type = "application/x-www-form-urlencoded"
+            extra_headers = dict(headers or {})
+            extra_headers.update(spec.get("headers") or {})
+            req_headers = self._build_headers(
+                target,
+                extra=extra_headers,
+                referer=spec.get("referer"),
+                cookie=spec.get("cookie"),
+                content_type=content_type,
+            )
+            req_specs.append((method, target, body, req_headers))
+
+        workers = max(1, min(int(max_workers or 4), 8, len(req_specs)))
+        opener = urllib.request.build_opener(_SafeCookieRedirect())
+
+        def _send_one(
+            spec: tuple[str, str, bytes | None, dict[str, str]],
+        ) -> tuple[tuple[int, str], urllib.request.Request, list[str]]:
+            method, target, body, req_headers = spec
+            req = urllib.request.Request(target, data=body, headers=req_headers, method=method)
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    status = int(getattr(resp, "status", 200))
+                    text = resp.read().decode("utf-8", errors="replace")
+                    _record_mutation(method, target, status, body, text)
+                    return (status, text), req, list(resp.headers.get_all("Set-Cookie", []))
+            except urllib.error.HTTPError as e:
+                text = e.read().decode("utf-8", errors="replace") if getattr(e, "fp", None) else str(e)
+                _record_mutation(method, target, int(e.code), body, text)
+                return (int(e.code), text), req, list(e.headers.get_all("Set-Cookie", []))
+            except Exception as e:
+                _record_mutation(method, target, 0, body, repr(e))
+                return (0, f"[ERR] {e}"), req, []
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            completed = list(ex.map(_send_one, req_specs))
+        import email.message
+
+        class _CookieResponse:
+            def __init__(self, headers: email.message.Message) -> None:
+                self._headers = headers
+
+            def info(self) -> email.message.Message:
+                return self._headers
+
+        for (_, request, cookie_headers) in completed:
+            if cookie_headers:
+                response_headers = email.message.Message()
+                for value in cookie_headers:
+                    response_headers.add_header("Set-Cookie", value)
+                self.cj.extract_cookies(_CookieResponse(response_headers), request)
+        return [result for result, _, _ in completed]
 
     def get_all_pages(
         self,

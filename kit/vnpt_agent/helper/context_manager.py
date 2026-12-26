@@ -15,6 +15,12 @@ from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shri
 # VNPT gateway measured knee: <12K tokens p50=5.33s vs 12-20K p50=11.39s.
 TARGET_PROMPT_TOKENS = max(6_000, int(os.environ.get("VNPT_TARGET_PROMPT_TOKENS", "11000") or "11000"))
 _SAVED_PATH_RE = re.compile(r"(/tmp/work/(?:outputs|ocr|jobs)/[A-Za-z0-9._-]+)")
+_RECEIPT_SAVED_PATH_RE = re.compile(r"(/tmp/work/[A-Za-z0-9._/-]+)")
+_RECEIPT_SIGNAL_RE = re.compile(
+    r"\b(?:HTTP|status|20\d|40\d|50\d|total|count|pages|rows|keys|fields|csrf|error|traceback|"
+    r"exception|assert|saved|written|ok=|db|ids?|schema)\b",
+    re.I,
+)
 _EXIT_CODE_RE = re.compile(r"^exit_code=(-?\d+)")
 _ERR_EXIT_RE = re.compile(r"\b(?:exit_code|rc)\s*=\s*-?[1-9]\d*\b", re.I)
 _ERR_HTTP_RE = re.compile(
@@ -169,7 +175,7 @@ def _extract_target_from_args(tool_name: str, raw_args: str) -> str:
     return tool_name
 
 
-def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gist: int = 120) -> str:
+def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gist: int = 260) -> str:
     """Turn a bulky historical tool message into a structured compact receipt."""
     text = (content or "").strip()
     target = _extract_target_from_args(tool_name, raw_args)
@@ -179,16 +185,43 @@ def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gis
         status = "OK" if m_rc.group(1) == "0" else f"ERR(rc={m_rc.group(1)})"
     elif any(tok in text[:180].lower() for tok in ("lỗi", "error", "traceback", "chặn", "exception")):
         status = "ERR"
-    saved_m = _SAVED_PATH_RE.search(text)
+    saved_m = _RECEIPT_SAVED_PATH_RE.search(text)
     saved = f" | saved={saved_m.group(1)}" if saved_m else ""
-    first_lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("exit_code=")]
-    if status.startswith("ERR") and first_lines:
-        gist = first_lines[-1][:max_gist]
-    elif tool_name in ("exec_python", "run_bash") and first_lines:
-        # Prefer final printed line (totals/status/summary) over verbose headers.
-        gist = first_lines[-1][:max_gist]
-    elif first_lines:
-        gist = first_lines[0][:max_gist]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("exit_code=")]
+    if tool_name in ("exec_python", "run_bash") and lines:
+        final_line = lines[-1]
+        signal_lines = [ln for ln in lines if _RECEIPT_SIGNAL_RE.search(ln) and ln != final_line]
+        error_line = next(
+            (ln for ln in reversed(lines) if _ERR_HTTP_RE.search(ln) or _ERR_EXC_RE.search(ln)),
+            None,
+        )
+        if error_line:
+            signal_lines = [ln for ln in signal_lines if ln != error_line]
+            signal_lines.append(f"[LỖI GIỮ LẠI]: {error_line}")
+        gist_lines = signal_lines[-2:] + [final_line]
+        # Keep the newest high-signal lines and the final result within the compact receipt budget.
+        unique_lines = list(dict.fromkeys(gist_lines))
+        cap = max(0, int(max_gist))
+        separators = 3 * max(0, len(unique_lines) - 1)
+        available = max(0, cap - separators)
+        widths = [available // len(unique_lines)] * len(unique_lines)
+        for i in range(available % len(unique_lines)):
+            widths[i] += 1
+        clipped = []
+        for i, (line, width) in enumerate(zip(unique_lines, widths)):
+            if len(line) <= width:
+                clipped.append(line)
+            elif i == len(unique_lines) - 1 and width > 6:
+                head = (width - 3) // 2
+                tail = width - 3 - head
+                clipped.append(f"{line[:head]}...{line[-tail:]}")
+            else:
+                clipped.append(line[:width])
+        gist = " | ".join(clipped)[:cap]
+    elif status.startswith("ERR") and lines:
+        gist = lines[-1][:max_gist]
+    elif lines:
+        gist = lines[0][:max_gist]
     else:
         gist = ""
     parts = [tool_name or "tool"]

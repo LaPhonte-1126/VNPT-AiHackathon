@@ -346,18 +346,19 @@ def build_system_prompt(
     ]
     if has_web_api:
         kit_lines.append(
-            "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
+            "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), `extract_tables(html)` (dòng là `dict`), "
             "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
-            "`get_many(urls, max_workers=6)` tải song song nhiều trang; "
+            "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
             "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
         )
     parts = [
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
         "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
         "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** gom đủ nguồn rồi ghim 1 lần (hàng đợi `N` mục + chuỗi mẫu + điều kiện xong). Đọc nguồn xong ghim `key='policy'` 1 lần, không đọc lại.\n"
-        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
+        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
+        "   - Với tác vụ sắp xếp tệp/log/audit: tuân đúng tên tệp đích trong yêu cầu (không tự thêm tiền tố nếu không được yêu cầu), quét đủ mọi định dạng (.pdf/.png/.xlsx/.csv/.txt/.docx/.xml) và phân tích trường có cấu trúc thay vì lọc chuỗi thô.",
     ]
     if has_docs_or_images:
         parts.append(
