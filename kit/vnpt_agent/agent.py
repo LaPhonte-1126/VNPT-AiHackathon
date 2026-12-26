@@ -2920,14 +2920,14 @@ class VNPTBuilderAgent(BaseAgent):
                     medium_turn_cap=medium_turn_cap,
                     medium_finalize_done=medium_finalize_done,
                 )
-                if step_effort == "xhigh":
-                    xhigh_turns_used += 1
-                elif step_effort == "medium":
-                    medium_turns_used += 1
-                    if finalize_mode:
-                        medium_finalize_done = True
                 if active_model == models["pro"]:
                     pro_turns_used += 1
+                    if step_effort == "xhigh":
+                        xhigh_turns_used += 1
+                    elif step_effort == "medium":
+                        medium_turns_used += 1
+                        if finalize_mode:
+                            medium_finalize_done = True
                 _step_extra["route"] = _route_reason
                 _step_extra["effort"] = step_effort
                 _step_extra["pro_used"] = pro_turns_used
@@ -2936,8 +2936,8 @@ class VNPTBuilderAgent(BaseAgent):
                 _step_extra["est_prompt_chars"] = _sent_prompt_chars
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
-                if step_effort == "xhigh":
-                    llm_cap = min(max(llm_cap, 75.0), max(20.0, rem_sec_now - 30.0))
+                if step_effort == "xhigh" and rem_sec_now >= 60.0:
+                    llm_cap = min(max(llm_cap, 75.0), rem_sec_now - 30.0)
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
                     budget_ln = _format_budget_line(
@@ -5145,36 +5145,52 @@ class VNPTBuilderAgent(BaseAgent):
                     last_turn_image_msgs = 0
 
                 if transcript_buf and not should_finish:
-                    chunk: list[str] = []
-                    chunk_len = 0
-                    batches: list[str] = []
-                    for ln in transcript_buf:
-                        if chunk and chunk_len + len(ln) + 1 > 10000:
-                            batches.append("\n".join(chunk))
-                            chunk = []
-                            chunk_len = 0
-                        chunk.append(ln)
-                        chunk_len += len(ln) + 1
-                    if chunk:
-                        batches.append("\n".join(chunk))
-                    for b_idx, payload in enumerate(batches):
-                        prefix = "mkdir -p /tmp/work && " if b_idx == 0 else ""
-                        quoted = shlex.quote(payload)
-                        if len(quoted) <= 6000:
-                            await self._exec(
-                                environment,
-                                f"{prefix}printf '%s\\n' {quoted} >> {TRANSCRIPT_PATH}",
-                                timeout_sec=10,
-                            )
-                        else:
-                            tmp_tr = "/tmp/work/.tr_append.tmp"
-                            await self._upload_text(environment, tmp_tr, payload + "\n")
-                            await self._exec(
-                                environment,
-                                f"{prefix}cat {shlex.quote(tmp_tr)} >> {TRANSCRIPT_PATH} && rm -f {shlex.quote(tmp_tr)}",
-                                timeout_sec=15,
-                            )
-                    transcript_buf.clear()
+                    rem_tr = float(TASK_SOFT_BUDGET_SEC) - (time.monotonic() - t0)
+                    if rem_tr >= 15.0:
+                        chunk: list[str] = []
+                        chunk_len = 0
+                        batches: list[list[str]] = []
+                        for ln in transcript_buf:
+                            if chunk and chunk_len + len(ln) + 1 > 10000:
+                                batches.append(chunk)
+                                chunk = []
+                                chunk_len = 0
+                            chunk.append(ln)
+                            chunk_len += len(ln) + 1
+                        if chunk:
+                            batches.append(chunk)
+                        flushed_lines = 0
+                        try:
+                            for b_idx, chunk_lines in enumerate(batches):
+                                rem_b = float(TASK_SOFT_BUDGET_SEC) - (time.monotonic() - t0)
+                                if rem_b < 15.0:
+                                    break
+                                tr_tsec = max(3, min(15, int(rem_b - 5)))
+                                payload = "\n".join(chunk_lines)
+                                prefix = "mkdir -p /tmp/work && " if b_idx == 0 else ""
+                                quoted = shlex.quote(payload)
+                                if len(quoted) <= 6000:
+                                    rc_tr, _, _ = await self._exec(
+                                        environment,
+                                        f"{prefix}printf '%s\\n' {quoted} >> {TRANSCRIPT_PATH}",
+                                        timeout_sec=min(10, tr_tsec),
+                                    )
+                                else:
+                                    tmp_tr = "/tmp/work/.tr_append.tmp"
+                                    qtmp = shlex.quote(tmp_tr)
+                                    await self._upload_text(environment, tmp_tr, payload + "\n")
+                                    rc_tr, _, _ = await self._exec(
+                                        environment,
+                                        f"{prefix}cat {qtmp} >> {TRANSCRIPT_PATH}; _rc=$?; rm -f {qtmp}; exit $_rc",
+                                        timeout_sec=tr_tsec,
+                                    )
+                                if rc_tr != 0:
+                                    break
+                                flushed_lines += len(chunk_lines)
+                        except (RuntimeError, OSError):
+                            pass
+                        if flushed_lines:
+                            del transcript_buf[:flushed_lines]
 
                 if should_finish:
                     break

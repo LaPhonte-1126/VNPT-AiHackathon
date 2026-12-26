@@ -272,7 +272,10 @@ def select_turn_decision(
     gui_first_screen: bool = False,
     gui_large_diff: bool = False,
     prompt_chars: int = 0,
-    flash_ctx_threshold_chars: int = 28000,
+    # Calibrated from empirical p50=20.3K–20.8K chars (ref_pro_100 n=2604, b0014 n=728):
+    # ~52–58% of routine turns (>=20K) go to v-flash (60M/day = 40%), remainder to v-swift
+    # (50M/day = 33.3%), alongside ~25–28% strategic/hard turns on v-pro (40M/day = 26.7%).
+    flash_ctx_threshold_chars: int = 20000,
     has_effort_budget: bool = True,
     force_medium_next: bool = False,
     pro_turns_used: int = 0,
@@ -333,28 +336,29 @@ def select_turn_decision(
         or is_gui_hard
         or (finalize_mode and not medium_finalize_done and remaining_sec >= 90.0)
     )
-    if (
-        has_effort_budget
-        and remaining_sec >= 180.0
-        and xhigh_turns_used < xhigh_turn_cap
-        and proactive_xhigh
-    ):
-        effort = "xhigh"
-    elif (
-        has_effort_budget
-        and medium_turns_used < medium_turn_cap
-        and (hard_escalate or proactive_medium)
-    ):
-        effort = "medium"
-    else:
-        effort = "low"
+
+    def _pick_pro_effort() -> str:
+        if (
+            has_effort_budget
+            and remaining_sec >= 180.0
+            and xhigh_turns_used < xhigh_turn_cap
+            and proactive_xhigh
+        ):
+            return "xhigh"
+        if (
+            has_effort_budget
+            and medium_turns_used < medium_turn_cap
+            and (hard_escalate or proactive_medium)
+        ):
+            return "medium"
+        return "low"
 
     if mode == "pro":
-        return models["pro"], True, False, effort, "mode_pro"
+        return models["pro"], True, False, _pick_pro_effort(), "mode_pro"
 
     if mode == "swift":
         if escalate_next or consecutive_errors >= 2:
-            return models["pro"], True, False, effort, "swift_escalate"
+            return models["pro"], True, False, _pick_pro_effort(), "swift_escalate"
         return models["swift"], False, False, "low", "mode_swift"
 
     pro_reason = ""
@@ -383,7 +387,7 @@ def select_turn_decision(
         if lp.endswith(".py"):
             pro_reason = "py_fix"
     elif (
-        step_idx == 1
+        is_initial_plan
         and pro_turns_used < pro_turn_cap
         and remaining_sec >= 75.0
     ):
@@ -394,8 +398,8 @@ def select_turn_decision(
         and pro_turns_used < pro_turn_cap
         and remaining_sec >= 75.0
     ):
-        # Bounded semantic checkpoint: synthesize strategy/script with v-pro (effort=low)
-        # immediately after pinning rules/plan, subject to cap & deadline guard.
+        # Bounded semantic checkpoint: synthesize strategy/script with v-pro immediately
+        # after pinning rules/plan, subject to cap & deadline guard.
         pro_reason = "pro_post_plan"
     elif (
         finalize_mode
@@ -405,7 +409,7 @@ def select_turn_decision(
         pro_reason = "pro_finalize"
 
     if pro_reason:
-        return models["pro"], True, False, effort, pro_reason
+        return models["pro"], True, False, _pick_pro_effort(), pro_reason
 
     flash_model = models.get("flash") or ""
     if flash_model and prompt_chars >= flash_ctx_threshold_chars:
@@ -432,7 +436,7 @@ def select_turn_model(
     gui_first_screen: bool = False,
     gui_large_diff: bool = False,
     prompt_chars: int = 0,
-    flash_ctx_threshold_chars: int = 44000,
+    flash_ctx_threshold_chars: int = 20000,
 ) -> tuple[str, bool, bool]:
     """Backward-compatible 3-tuple wrapper around `select_turn_decision`."""
     m, use_pro, force_tool, _, _ = select_turn_decision(
