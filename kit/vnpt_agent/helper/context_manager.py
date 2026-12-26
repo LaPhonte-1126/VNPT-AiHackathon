@@ -109,6 +109,16 @@ class ContextBudget:
         self.last_rollup_count: int = 0
         self.last_compacted_chars: int = 0
 
+    @property
+    def chars_per_token(self) -> float:
+        return self.sent_cpt
+
+    @chars_per_token.setter
+    def chars_per_token(self, value: float) -> None:
+        v = float(value)
+        self.sent_cpt = v
+        self.raw_cpt = v
+
     def record_turn(self, sent_chars: int, prompt_tokens: int, raw_chars: int | None = None) -> None:
         """Record actual API usage and payload sizes in their own bases."""
         pt = int(prompt_tokens or 0)
@@ -124,6 +134,8 @@ class ContextBudget:
             self.sent_cpt = 0.6 * self.sent_cpt + 0.4 * ratio
         if raw_chars is not None and int(raw_chars) > 0:
             self.last_raw_chars = int(raw_chars)
+            if sc > 0 and self.last_raw_chars == sc:
+                self.raw_cpt = 0.6 * self.raw_cpt + 0.4 * max(1.8, min(6.0, sc / float(pt)))
 
     def update_usage(self, prompt_tokens: int, messages_chars: int = 0, raw_chars: int | None = None) -> None:
         """Backward-compatible alias for `record_turn`."""
@@ -133,7 +145,10 @@ class ContextBudget:
     def estimate_tokens_for_chars(self, chars: int, *, basis: str = "sent") -> int:
         c = max(0, int(chars or 0))
         if basis == "raw":
-            return max(0, int(c / max(1.8, self.raw_cpt)))
+            rcpt = max(1.8, self.raw_cpt)
+            if self.last_prompt_tokens > 0 and self.last_raw_chars > 0 and self.last_raw_chars == self.last_sent_chars:
+                return max(0, self.last_prompt_tokens + int((c - self.last_raw_chars) / rcpt))
+            return max(0, int(c / rcpt))
         cpt = max(1.8, self.sent_cpt)
         if self.last_prompt_tokens > 0 and self.last_sent_chars > 0:
             est = self.last_prompt_tokens + int((c - self.last_sent_chars) / cpt)
@@ -579,8 +594,26 @@ def compact_with_budget(
         idx for idx, msg in enumerate(messages)
         if msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") in protected_ids
     )
+    # Protect the newest compact `/tmp/work/ocr/*` read_file outputs (<=2,000c each, <=6,000c total)
+    # from both early receipt eviction and pressure compaction so small OCR reads don't loop.
+    protected_ocr_indices: set[int] = set()
+    _ocr_budget_used = 0
+    for idx in range(len(messages) - 1, 1, -1):
+        if idx in immutable or idx in pinned or idx in noise:
+            continue
+        msg = messages[idx]
+        if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
+            continue
+        content = msg["content"]
+        tid = str(msg.get("tool_call_id") or "")
+        tname, rargs = tc_lookup.get(tid, ("", ""))
+        if _is_small_ocr_read(tname, rargs, content, max_chars=2000):
+            if _ocr_budget_used + len(content) <= 6000:
+                protected_ocr_indices.add(idx)
+                _ocr_budget_used += len(content)
+
     for idx, msg in enumerate(messages):
-        if msg.get("role") != "tool" or idx in pinned or idx in immutable:
+        if msg.get("role") != "tool" or idx in pinned or idx in immutable or idx in protected_ocr_indices:
             continue
         content = msg.get("content")
         if not isinstance(content, str) or len(content) <= 1200:
@@ -610,7 +643,7 @@ def compact_with_budget(
     #   - 1 turn old (prev_asst_idx): shrink if succeeded (non-empty, not failed); keep failed script readable.
     #   - latest turn (asst_turns[-1]): always keep readable.
     for idx in asst_turns[:-1]:
-        if idx in immutable or idx in protected_indices:
+        if idx in immutable:
             continue
         is_prev_turn = idx == prev_asst_idx
         for tc in messages[idx].get("tool_calls") or []:
@@ -672,7 +705,7 @@ def compact_with_budget(
     # while keeping the latest turn and the immediately preceding failed script readable.
     recent_end = max(cutoff, _latest_turn_start(messages))
     for idx in range(cutoff, recent_end):
-        if idx in immutable or idx in protected_indices:
+        if idx in immutable:
             continue
         msg = messages[idx]
         role = msg.get("role")
@@ -706,26 +739,8 @@ def compact_with_budget(
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
 
-    # Protect the newest compact `/tmp/work/ocr/*` read_file outputs (<=2,000c each, <=6,000c total)
-    # from early receipt eviction so small OCR reads don't trigger cascading re-read loops.
-    protected_ocr_indices: set[int] = set()
-    _ocr_budget_used = 0
-    for idx in range(cutoff - 1, 1, -1):
-        if idx in immutable or idx in pinned or idx in noise:
-            continue
-        msg = messages[idx]
-        if msg.get("role") != "tool" or not isinstance(msg.get("content"), str):
-            continue
-        content = msg["content"]
-        tid = str(msg.get("tool_call_id") or "")
-        tname, rargs = tc_lookup.get(tid, ("", ""))
-        if _is_small_ocr_read(tname, rargs, content, max_chars=2000):
-            if _ocr_budget_used + len(content) <= 6000:
-                protected_ocr_indices.add(idx)
-                _ocr_budget_used += len(content)
-
     for idx in range(2, cutoff):
-        if idx in immutable or idx in protected_indices:
+        if idx in immutable:
             continue
         msg = messages[idx]
         role = msg.get("role")
