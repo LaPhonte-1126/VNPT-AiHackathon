@@ -37,8 +37,8 @@ def skill_web_api() -> str:
         "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
         "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
         "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`; "
-        "`pager_info(html)->dict|None` (`page`,`pages`,`total:str`; HTML phân trang: `get_many` qua `page=1..pages`); "
-        "ghi gần-trùng lần 2xx trước bị `NEAR_DUPLICATE_SKIP` (HTTP 409) trừ khi `allow_duplicate=True`). "
+        "`pager_info(html)->dict|None` (`page`,`pages:int|None`,`total:str|None`,`has_next:bool`; HTML phân trang: `get_many` qua `page=1..pages` hoặc theo `has_next`); "
+        "ghi trùng/rất-gần-trùng (`diff==0` hoặc overlap `>=90%` với `>=6` trường) bị `IDEMPOTENT_SKIP`/`NEAR_DUPLICATE_SKIP` trừ khi `allow_duplicate=True`). "
         "Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
     )
 
