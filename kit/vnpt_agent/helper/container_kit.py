@@ -1489,10 +1489,44 @@ _PAGER_RE = re.compile(r"(?:trang|page)\s*(\d+)\s*(?:/|of|trên)\s*(\d+)", re.I)
 _PAGER_SINGLE_RE = re.compile(r"(?:trang|page)\s*(\d+)\b", re.I)
 _TOTAL_RE = re.compile(r"(\d[\d.,]*)\s*(?:dòng|bản ghi|kết quả|rows|results|items|records)", re.I)
 _PAGE_QS = ("page", "trang", "p", "offset", "start", "per", "per_page", "limit")
+_PAGER_ENTITY_FILTER_QS = frozenset(("ma", "id", "sku", "q", "search", "code", "keyword"))
 _PAGER_SEEN: dict = {}
 _PAGER_WARNED_PATHS: set[str] = set()
 _PAGER_UNHANDLED_EXCEPTION = False
 _PAGER_STATE_PATH = "/tmp/work/pager_seen.json"
+
+
+def _pager_completion_key(path: str, query: list[tuple[str, str]]) -> str:
+    stable = sorted((k, v) for k, v in query if k.lower() not in _PAGER_ENTITY_FILTER_QS)
+    return path + "?" + urllib.parse.urlencode(stable)
+
+
+def _pager_saved_entry(key: str, state: Any) -> dict | None:
+    if not isinstance(state, dict):
+        return None
+    pages = state.get("pages")
+    seen = state.get("seen")
+    if not isinstance(pages, int) or isinstance(pages, bool) or not isinstance(seen, list):
+        return None
+    path = state.get("path")
+    if not isinstance(path, str):
+        path = key.split("?", 1)[0]
+    completion_key = state.get("completion_key")
+    if not isinstance(completion_key, str):
+        saved_query = urllib.parse.parse_qsl(key.split("?", 1)[1] if "?" in key else "")
+        completion_key = _pager_completion_key(path, saved_query)
+    complete = bool(state.get("complete", state.get("root_done", False)))
+    return {
+        "path": path,
+        "completion_key": completion_key,
+        "pages": pages,
+        "total": state.get("total"),
+        "has_next": bool(state.get("has_next")),
+        "seen": {page for page in seen if isinstance(page, int) and not isinstance(page, bool)},
+        "warned": bool(state.get("warned")),
+        "complete": complete,
+        "root_done": complete,
+    }
 
 
 def _pager_load_state() -> None:
@@ -1504,20 +1538,12 @@ def _pager_load_state() -> None:
     if not isinstance(saved, dict):
         return
     for key, state in saved.items():
-        if not isinstance(key, str) or not isinstance(state, dict):
+        if not isinstance(key, str):
             continue
-        seen = state.get("seen", [])
-        if not isinstance(seen, list):
+        parsed = _pager_saved_entry(key, state)
+        if parsed is None:
             continue
-        _PAGER_SEEN[key] = {
-            "path": str(state.get("path", key.split("?", 1)[0])),
-            "pages": int(state.get("pages", 0) or 0),
-            "total": state.get("total"),
-            "has_next": bool(state.get("has_next")),
-            "seen": {int(page) for page in seen if str(page).isdigit()},
-            "warned": bool(state.get("warned")),
-            "root_done": bool(state.get("root_done")),
-        }
+        _PAGER_SEEN[key] = parsed
         if _PAGER_SEEN[key]["warned"]:
             _PAGER_WARNED_PATHS.add(key)
 
@@ -1526,9 +1552,36 @@ def _pager_save_state() -> None:
     try:
         os.makedirs(os.path.dirname(_PAGER_STATE_PATH), exist_ok=True)
         payload = {
-            key: {**state, "seen": sorted(state["seen"])}
+            key: {
+                **state,
+                "seen": sorted(state["seen"]),
+                "complete": bool(state.get("complete", state.get("root_done"))),
+            }
             for key, state in _PAGER_SEEN.items()
         }
+        try:
+            with open(_PAGER_STATE_PATH, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError, TypeError):
+            saved = {}
+        if isinstance(saved, dict):
+            for key, raw_state in saved.items():
+                if not isinstance(key, str):
+                    continue
+                disk = _pager_saved_entry(key, raw_state)
+                if disk is None:
+                    continue
+                current = payload.get(key)
+                if current is None:
+                    payload[key] = {**disk, "seen": sorted(disk["seen"])}
+                    continue
+                current["pages"] = max(current["pages"], disk["pages"])
+                current["seen"] = sorted(set(current["seen"]) | disk["seen"])
+                current["warned"] = bool(current.get("warned") or disk["warned"])
+                current["complete"] = bool(current.get("complete") or disk["complete"])
+                current["root_done"] = current["complete"]
+                current["total"] = current.get("total") or disk["total"]
+                current["has_next"] = bool(current.get("has_next") or disk["has_next"])
         fd, temp_path = tempfile.mkstemp(prefix="pager_seen_", suffix=".tmp", dir=os.path.dirname(_PAGER_STATE_PATH))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -1614,16 +1667,19 @@ def _note_pager(url, html_text):
         sp = urllib.parse.urlsplit(url)
         qs = sorted((k, v) for k, v in urllib.parse.parse_qsl(sp.query) if k.lower() not in _PAGE_QS)
         key = sp.path + "?" + urllib.parse.urlencode(qs)
-        st = _PAGER_SEEN.setdefault(key, {"path": sp.path, "pages": 0, "total": None, "has_next": False, "seen": set(), "warned": False, "root_done": False})
+        st = _PAGER_SEEN.setdefault(key, {"path": sp.path, "completion_key": _pager_completion_key(sp.path, qs), "pages": 0, "total": None, "has_next": False, "seen": set(), "warned": False, "complete": False, "root_done": False})
         st.setdefault("path", sp.path)
+        st.setdefault("completion_key", _pager_completion_key(sp.path, qs))
         st.setdefault("warned", False)
         st.setdefault("root_done", False)
+        st.setdefault("complete", st["root_done"])
         if info["pages"] is not None:
             st["pages"] = max(st["pages"], info["pages"])
         st["total"] = info["total"] or st["total"]
         st["has_next"] = info["has_next"]
         st["seen"].add(info["page"])
         if st["pages"] and len(st["seen"]) >= st["pages"]:
+            st["complete"] = True
             st["root_done"] = True
         _pager_save_state()
 
@@ -1634,12 +1690,13 @@ def _warn_pager():
     for key, st in _PAGER_SEEN.items():
         pages = st["pages"]
         incomplete = len(st["seen"]) < pages if pages else st["has_next"]
-        same_path_done = any(
-            other.get("path") == st.get("path") and other.get("pages") == pages
+        same_scope_done = any(
+            other.get("completion_key") == st.get("completion_key") and other.get("pages") == pages
             and other.get("pages") and len(other["seen"]) >= other["pages"]
+            and other.get("complete", other.get("root_done"))
             for other in _PAGER_SEEN.values()
         )
-        if incomplete and not st.get("root_done") and not same_path_done and not st.get("warned") and key not in _PAGER_WARNED_PATHS:
+        if incomplete and not st.get("complete", st.get("root_done")) and not same_scope_done and not st.get("warned") and key not in _PAGER_WARNED_PATHS:
             current = max(st["seen"], default=0)
             total_pages = str(pages) if pages else "?"
             print(f"[PAGINATION INCOMPLETE] {key}: mới tải trang {current}/{total_pages} (khai báo {st['total'] or '?'} dòng) - lặp đủ mọi trang (`get_many`) rồi mới kết luận thiếu dữ liệu.", file=sys.stderr)
@@ -2821,6 +2878,7 @@ def apply_plan(name, write_fn, read_fn):
             res["read_failed"].append((r["id"], f"read_fn returned {type(live).__name__}, expected dict"))
         elif r.get("skip") or _match(live, r["target"]):
             res["skipped"].append(r["id"])
+        # An explicit baseline=None means the resource is expected to be absent.
         elif not _match(live, r["baseline"]):
             res["refused"].append((r["id"], live))
         else:
