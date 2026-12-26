@@ -86,6 +86,10 @@ def _error_hint(combined: str) -> str:
         if tip:
             return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
     cl = (combined or "").lower()
+    if "415" in cl and ("status=415" in cl or "unsupported media type" in cl or "chỉ nhận thân request dạng json" in cl or "application/json" in cl):
+        return "\nGỢI Ý HTTP 415: hãy dùng `post_json`/`put_json`/`patch_json` để gửi JSON với `Content-Type: application/json`, không dùng `post_form`/`data=`."
+    if "keyerror" in cl and ("csv.dictreader" in cl or re.search(r"dict_keys\(\[['\"][^'\"]*[;\t][^'\"]*['\"]\]\)", cl)):
+        return "\nGỢI Ý CSV: dùng `vnpt_kit.read_table(path)` để tự nhận dấu phân cách `;`/tab/`,` và mã hóa tiếng Việt."
     if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
         return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
     if "syntaxerror" in cl and 'file "<string>"' in cl:

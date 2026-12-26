@@ -1276,6 +1276,48 @@ def http_forms(html_text: str) -> list[dict[str, Any]]:
     return p.forms
 
 
+def discover_write_endpoints(text: str) -> list[dict[str, str]]:
+    """Find likely mutation endpoints in forms and nearby JavaScript request code."""
+    source = text or ""
+    found: list[dict[str, str]] = []
+    for form in http_forms(source):
+        fields = form.get("fields", [])
+        names = [str(field.get("name", "")).strip() for field in fields if isinstance(field, dict)]
+        found.append({
+            "method": str(form.get("method") or "GET").upper(),
+            "path": str(form.get("action") or "").strip(),
+            "source": "form",
+            "fields": ",".join(name for name in names if name),
+        })
+
+    call_re = re.compile(r"\b(?:fetch|api)\s*\(\s*(['\"])([^'\"\r\n]{1,500})\1\s*,?([^)]{0,700})\)", re.IGNORECASE)
+    method_re = re.compile(r"(?:\bmethod\s*:\s*['\"]?|\bMETHOD\s*=\s*['\"]?|['\"])(POST|PUT|PATCH|DELETE)\b", re.IGNORECASE)
+    for match in call_re.finditer(source):
+        method_match = method_re.search(match.group(3))
+        if method_match:
+            found.append({"method": method_match.group(1).upper(), "path": match.group(2).strip(), "source": "js"})
+
+    literal_re = re.compile(r"(['\"])(/[^'\"\r\n]{1,500})\1")
+    for match in literal_re.finditer(source):
+        start, end = max(0, match.start() - 180), min(len(source), match.end() + 180)
+        nearby = source[start:end]
+        method_match = method_re.search(nearby)
+        if method_match:
+            found.append({"method": method_match.group(1).upper(), "path": match.group(2).strip(), "source": "js"})
+
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for item in found:
+        key = (item["method"].upper(), item["path"])
+        if key in seen or not key[1]:
+            continue
+        seen.add(key)
+        out.append(item)
+        if len(out) >= 50:
+            break
+    return out
+
+
 def _parse_span_attr(val: str | None) -> int:
     try:
         n = int((val or "1").strip())
@@ -1957,6 +1999,11 @@ class HttpSession:
     def http_forms(html_text: str) -> list[dict[str, Any]]:
         """Delegate to module-level http_forms(html_text)."""
         return http_forms(html_text)
+
+    @staticmethod
+    def discover_write_endpoints(text: str) -> list[dict[str, str]]:
+        """Delegate to module-level discover_write_endpoints(text)."""
+        return discover_write_endpoints(text)
 
     @staticmethod
     def extract_tables(html_text: str) -> list[list[dict[str, str]]]:

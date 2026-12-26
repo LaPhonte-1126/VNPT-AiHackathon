@@ -2165,6 +2165,64 @@ class VNPTBuilderAgent(BaseAgent):
             )
             return False, tool_text, False, finish_audit_bounces
         eff_mut_2xx = mutations_line_count if mutations_2xx_count is None else mutations_2xx_count
+        write_audit = None
+        needs_write_audit = (
+            remaining_sec >= 20.0
+            and eff_mut_2xx == 0
+            and not getattr(self, "_last_write_finish_warned", False)
+        )
+        needs_ocr_audit = remaining_sec >= 40.0 and not getattr(self, "_last_ocr_finish_warned", False)
+        if needs_write_audit or needs_ocr_audit:
+            audit_py = (
+                "import json, os\n"
+                "result={'failed':0,'ok2':0,'statuses':{},'answer_unknown':False,'ocr_txt_count':0}\n"
+                "p='/tmp/work/writes.jsonl'\n"
+                "if os.path.isfile(p):\n"
+                "  for line in open(p,encoding='utf-8',errors='replace'):\n"
+                "    try: row=json.loads(line)\n"
+                "    except (ValueError,TypeError): continue\n"
+                "    if not isinstance(row,dict): continue\n"
+                "    status=row.get('status'); key=str(status) if status is not None else 'unknown'\n"
+                "    result['statuses'][key]=result['statuses'].get(key,0)+1\n"
+                "    if row.get('ok') is False: result['failed']+=1\n"
+                "    if isinstance(status,int) and 200<=status<300: result['ok2']+=1\n"
+                "p='/app/output/answer.json'\n"
+                "if os.path.isfile(p):\n"
+                "  try:\n"
+                "    data=json.load(open(p,encoding='utf-8'))\n"
+                "    def has_unknown(value):\n"
+                "      if isinstance(value,dict): return any(str(k).lower() in ('null','unknown') or has_unknown(v) for k,v in value.items())\n"
+                "      if isinstance(value,list): return any(has_unknown(v) for v in value)\n"
+                "      return isinstance(value,str) and value.lower() in ('null','unknown')\n"
+                "    result['answer_unknown']=has_unknown(data)\n"
+                "  except (ValueError,OSError): pass\n"
+                "d='/tmp/work/ocr'\n"
+                "if os.path.isdir(d): result['ocr_txt_count']=sum(1 for n in os.listdir(d) if n.lower().endswith('.txt') and os.path.isfile(os.path.join(d,n)))\n"
+                "print(json.dumps(result))\n"
+            )
+            audit_rc, audit_out, _ = await self._exec(env, f"python3 -c {shlex.quote(audit_py)}", timeout_sec=8)
+            if audit_rc == 0:
+                try:
+                    write_audit = json.loads(audit_out.strip().splitlines()[-1])
+                except (ValueError, IndexError):
+                    write_audit = None
+        if needs_write_audit and isinstance(write_audit, dict) and write_audit.get("failed", 0) >= 1 and write_audit.get("ok2", 0) == 0:
+            self._last_write_finish_warned = True
+            status_counts = write_audit.get("statuses", {})
+            count_text = ", ".join(f"{status}: {count}" for status, count in sorted(status_counts.items())) or "không rõ"
+            detail = (
+                "Có ghi thất bại và chưa có HTTP 2xx; hãy dùng `post_json`/`put_json`/`patch_json` nếu status là 415, "
+                "hoặc gọi `discover_write_endpoints`/`http_forms` để tìm endpoint ghi thật nếu gặp 501/404/405."
+            )
+            return False, f"CẢNH BÁO GHI DỮ LIỆU TRƯỚC KHI FINISH (từ chối mềm 1 lần): status counts: {count_text}. {detail}", False, finish_audit_bounces
+        if (
+            needs_ocr_audit
+            and isinstance(write_audit, dict)
+            and write_audit.get("answer_unknown")
+            and write_audit.get("ocr_txt_count", 0) >= 1
+        ):
+            self._last_ocr_finish_warned = True
+            return False, "CẢNH BÁO OCR TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy đối chiếu lại các giá trị `null`/`unknown` trong `answer.json` với văn bản OCR ở `/tmp/work/ocr/*.txt`.", False, finish_audit_bounces
         if (
             surface_type in ("x11", "http_gui", "gui_api")
             and gui_write_count == 0

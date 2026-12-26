@@ -346,7 +346,7 @@ def build_system_prompt(
     ]
     if has_web_api:
         kit_lines.append(
-            "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), `extract_tables(html)` (dòng là `dict`), "
+            "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), `discover_write_endpoints(js_or_html)->list[dict]`, `extract_tables(html)` (dòng là `dict`), "
             "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
             "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
@@ -374,7 +374,7 @@ def build_system_prompt(
     if has_parallel:
         ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
     if has_web_api:
-        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra form HTML (`http_forms`) hoặc handler JS; timeout ghi thì `GET` kiểm tra trước.")
+        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler JS; HTTP 415 cần `post_json`/`put_json`/`patch_json` gửi JSON; timeout ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
         ops.append("- Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt). Bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết.")
