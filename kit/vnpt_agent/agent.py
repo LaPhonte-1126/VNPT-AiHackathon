@@ -33,6 +33,7 @@ from openai import (
     APIConnectionError,
     APIError,
     APIStatusError,
+    APITimeoutError,
     AsyncOpenAI,
     BadRequestError,
     InternalServerError,
@@ -1289,6 +1290,8 @@ class VNPTBuilderAgent(BaseAgent):
                     last_exc = e
                     continue
                 raise
+            except APITimeoutError:
+                raise
             except (RateLimitError, InternalServerError, APIConnectionError) as e:
                 last_exc = e
                 if isinstance(e, InternalServerError) and "cannot identify image" in str(e).lower():
@@ -1391,7 +1394,7 @@ class VNPTBuilderAgent(BaseAgent):
                         int(getattr(usage, "prompt_tokens", 0) or 0),
                         int(getattr(usage, "completion_tokens", 0) or 0),
                     )
-                except asyncio.TimeoutError as e:
+                except (asyncio.TimeoutError, APITimeoutError) as e:
                     last_exc = e
                     break
                 except (RateLimitError, InternalServerError, APIConnectionError) as e:
@@ -2994,7 +2997,7 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                     _throttled_step = True
                     continue
-                except asyncio.TimeoutError:
+                except (asyncio.TimeoutError, APITimeoutError):
                     latency_tracker.record_model(orig_model, llm_cap, timed_out=True)
                     _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
                     _step_extra["timed_out"] = True
@@ -3041,7 +3044,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 resp = None
                                 _throttled_step = True
                                 break
-                            except asyncio.TimeoutError:
+                            except (asyncio.TimeoutError, APITimeoutError):
                                 latency_tracker.record_model(active_model, fb_timeout, timed_out=True)
                                 continue
                     if _throttled_step:
