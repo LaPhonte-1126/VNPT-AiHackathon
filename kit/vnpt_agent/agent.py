@@ -169,6 +169,7 @@ from .helper import (
     stitch_scroll_frames,
 )
 from .helper.context_manager import prompt_role_chars
+from .helper.guards import check_missing_python_imports
 from .helper.skills import detect_runtime_skills
 from .tools import TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
@@ -214,6 +215,24 @@ def _instruction_implies_system_write(instruction: str) -> bool:
             continue
         return True
     return False
+
+
+def _incomplete_plan_msg(plan_states: dict[str, dict[str, Any]] | None) -> str | None:
+    """Describe actionable plans that still have pending or failed work."""
+    if not plan_states:
+        return None
+    items = []
+    for key, state in plan_states.items():
+        actionable = int(state.get("actionable", 0) or 0)
+        pending = int(state.get("pending", 0) or 0)
+        failed = int(state.get("failed", 0) or 0)
+        if actionable > 0 and (pending > 0 or failed > 0):
+            ids = state.get("pending_ids") or []
+            items.append(
+                f"{key}: done_verified={int(state.get('done_verified', 0) or 0)}/{actionable}, "
+                f"pending={pending}, failed={failed}, pending_ids={list(ids)}"
+            )
+    return "Kế hoạch còn mục cần xử lý: " + "; ".join(items) + ". Hoàn tất hoặc cập nhật trạng thái rồi mới chốt." if items else None
 
 
 def _build_writes_stat_py(since_line: int) -> str:
@@ -302,8 +321,17 @@ def _is_output_write_call(
 
 
 def _is_answer_json_write_call(fn_name: str, args: dict[str, Any]) -> bool:
-    """Backward-compatible wrapper delegating to `_is_output_write_call`."""
-    return _is_output_write_call(fn_name, args)
+    """Return True when a tool call is specifically writing answer.json."""
+    if fn_name in ("write_file", "edit_file"):
+        path = str(args.get("path") or "").replace("\\", "/").lower()
+        return path == "answer.json" or path.endswith("/answer.json")
+    if fn_name == "exec_python":
+        blob = str(args.get("code") or args.get("script") or "").lower()
+    elif fn_name == "run_bash":
+        blob = str(args.get("command") or "").lower()
+    else:
+        return False
+    return "answer.json" in blob and _is_output_write_call(fn_name, args)
 
 
 def _classify_output_issues(out_check: str) -> tuple[list[str], list[str]]:
@@ -1861,6 +1889,16 @@ class VNPTBuilderAgent(BaseAgent):
         """
         code = str(args.get("code") or "")
         save_as = str(args.get("save_as") or "/tmp/solve.py").strip() or "/tmp/solve.py"
+        py_blk = _check_python_guards(code, failed_pdf_paths or set(), global_pdf_tripped)
+        if py_blk:
+            ws_index.record_action(step_idx, "exec_python blocked (guard)")
+            return py_blk, False, True, cmd_counter, mutations_line_count
+        import_blk = check_missing_python_imports(code, ws_index.missing_packages)
+        if import_blk:
+            ws_index.record_action(step_idx, "exec_python blocked (missing import)")
+            for missing_module in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", import_blk.split(". ", 1)[0]):
+                ws_index.record_dead_probe(f"missing_import:{missing_module}", "không có trong container")
+            return import_blk, False, True, cmd_counter, mutations_line_count
         if await self._is_protected_in_container(env, save_as):
             return (
                 f"CHẶN GHI TỆP GỐC (g.gate): `{save_as}` nằm trong thư mục dữ liệu gốc được bảo vệ.",
@@ -1869,10 +1907,6 @@ class VNPTBuilderAgent(BaseAgent):
                 cmd_counter,
                 mutations_line_count,
             )
-        py_blk = _check_python_guards(code, failed_pdf_paths or set(), global_pdf_tripped)
-        if py_blk:
-            ws_index.record_action(step_idx, "exec_python blocked (guard)")
-            return py_blk, False, True, cmd_counter, mutations_line_count
         syn_path = save_as if save_as.lower().endswith(".py") else f"{save_as}.py"
         syn_err = _check_py_syntax(syn_path, code)
         if syn_err:
@@ -1900,6 +1934,7 @@ class VNPTBuilderAgent(BaseAgent):
             "if [ \"$__rc\" != \"0\" ]; then find /tmp/work /tmp/work/cache -maxdepth 1 -name '*.json' -printf 'CACHE=%p (%sB)\\n' 2>/dev/null | sort | head -n 10; fi; "
             "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._check_out()' 2>/dev/null || true; "
             f"python3 -c {shlex.quote(mut_py)} 2>/dev/null || true; "
+            "python3 -c 'import json, vnpt_kit; _vnpt_plans=vnpt_kit.plan_summary(\"/tmp/work\"); print(\"PLANS=\"+json.dumps(_vnpt_plans,ensure_ascii=False,separators=(\",\",\":\")))' 2>/dev/null || echo 'PLANS=[]'; "
             "exit \"$__rc\""
         )
         rc, out, err = await self._exec(env, run_cmd, timeout_sec=tsec)
@@ -1938,10 +1973,19 @@ class VNPTBuilderAgent(BaseAgent):
                     ml = ln[4:].strip()
                     if ml:
                         new_mut_lines.append(ml)
+                elif ln.startswith("PLANS="):
+                    try:
+                        plans = json.loads(ln[6:].strip())
+                    except (TypeError, ValueError):
+                        plans = None
+                    if isinstance(plans, list):
+                        ws_index.update_plan_states(plans)
 
         if out_files:
             real_out_paths = [x.split(" (", 1)[0].strip() for x in out_files if x.strip()]
             ws_index.sync_real_files(real_out_paths, step_idx)
+            for path in real_out_paths:
+                ws_index.record_output_file(path, f"written b{step_idx}")
 
         new_mut_count = mutations_line_count
         if parsed_total_lines is not None and parsed_total_lines > new_mut_count:
@@ -2169,6 +2213,7 @@ class VNPTBuilderAgent(BaseAgent):
         bash_write_count: int = 0,
         mutations_line_count: int = 0,
         mutations_2xx_count: int | None = None,
+        plan_states: dict[str, dict[str, Any]] | None = None,
         gui_zero_write_warned: bool = False,
         biz_zero_write_warned: bool = False,
     ) -> tuple[bool, str, bool, int]:
@@ -2180,6 +2225,9 @@ class VNPTBuilderAgent(BaseAgent):
         self._last_stale_answer_warned_for_mut = stale_answer_warned_for_mut
         self._last_gui_zero_write_warned = bool(gui_zero_write_warned)
         self._last_biz_zero_write_warned = bool(biz_zero_write_warned)
+        incomplete = _incomplete_plan_msg(plan_states)
+        if not finalize_mode and remaining_sec >= 45.0 and finish_audit_bounces < 2 and incomplete:
+            return False, incomplete, False, finish_audit_bounces + 1
         still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
         now_hashes = await self._snapshot_hashes(env)
         changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
@@ -2598,9 +2646,11 @@ class VNPTBuilderAgent(BaseAgent):
         pinned_indices: set[int] = set()
         immutable_indices: set[int] = set()
         noise_indices: set[int] = set()
+        superseded_indices: set[int] = set()
         pinned_facts: list[str] = []
         pinned_key_to_idx: dict[str, int] = {}
         ws_index = WorkspaceIndex(env_hint=env_hint, app_files=probe_files)
+        ws_index.set_missing_packages(dossier.get("missing_packages") or [])
         for _bh in blocked_http_hosts:
             ws_index.record_blocked_host(_bh)
         traj.add_step(source="user", message=instruction)
@@ -2682,6 +2732,7 @@ class VNPTBuilderAgent(BaseAgent):
         medium_turn_cap = 8
         medium_finalize_done = False
         finish_audit_bounces = 0
+        plan_bounce_sig = ""
         gui_zero_write_warned = False
         biz_zero_write_warned = False
         last_turn_image_msgs = 0
@@ -2871,6 +2922,7 @@ class VNPTBuilderAgent(BaseAgent):
                     immutable_indices=immutable_indices,
                     pinned_indices=pinned_indices,
                     noise_indices=noise_indices,
+                    superseded_indices=superseded_indices,
                     keep_images=1,
                     protect_last_image_msgs=last_turn_image_msgs,
                 )
@@ -2989,6 +3041,37 @@ class VNPTBuilderAgent(BaseAgent):
                         force_by_pressure=True,
                     )
                     send_messages = _attach_index_block(view_messages, transient_block)
+                if _full_trace_path is not None:
+                    manifest = []
+                    receipt_markers = ("[biên lai:", "[tool output cũ đã rút gọn", "[tổng hợp ", "[đã gộp]")
+                    for idx, item in enumerate(view_messages[:60]):
+                        content = item.get("content")
+                        if isinstance(content, str):
+                            content_text = content
+                        elif isinstance(content, list):
+                            content_text = "".join(str(part.get("text") or "") for part in content if isinstance(part, dict))
+                        else:
+                            content_text = ""
+                        tool_calls = item.get("tool_calls") or []
+                        tname = ""
+                        if tool_calls and isinstance(tool_calls[0], dict):
+                            fn = tool_calls[0].get("function") or {}
+                            tname = str(fn.get("name") or "")
+                        manifest.append({
+                            "i": idx,
+                            "r": str(item.get("role") or "")[:4],
+                            "t": tname,
+                            "len": len(content_text),
+                            "cmp": any(marker in content_text.lower() for marker in receipt_markers),
+                        })
+                    _step_extra["sent_context"] = {
+                        "n_msgs": len(send_messages),
+                        "windowed": bool(view_messages is not messages),
+                        "dropped_msgs": max(0, len(messages) - len(view_messages)),
+                        "transient_chars": len(transient_block),
+                        "state_block": idx_block[:2000],
+                        "msg_manifest": manifest,
+                    }
                 last_sent_view_ids = {id(m) for m in view_messages}
                 last_sent_tool_ids = {
                     str(m.get("tool_call_id"))
@@ -3382,16 +3465,34 @@ class VNPTBuilderAgent(BaseAgent):
                     immutable_this = False
                     noise_this = False
 
-                    if fn_name == "pin_fact":
+                    _plan_block = None
+                    _plan_msg = _incomplete_plan_msg(ws_index.plan_states)
+                    _plan_sig = json.dumps(ws_index.plan_states, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                    if (
+                        fn_name in ("write_file", "edit_file", "exec_python", "run_bash")
+                        and _is_answer_json_write_call(fn_name, args)
+                        and not finalize_mode
+                        and rem_sec_now >= 45.0
+                        and _plan_msg
+                        and plan_bounce_sig != _plan_sig
+                    ):
+                        _plan_block = _plan_msg
+                        plan_bounce_sig = _plan_sig
+                        ws_index.record_action(step_idx, "answer.json write soft-blocked (incomplete plan)")
+                    if _plan_block:
+                        tool_text = _plan_block
+                        noise_this = True
+                    elif fn_name == "pin_fact":
                         pkey = str(args.get("key", "") or "").strip().lower()
                         if bool(args.get("delete")):
                             if pkey and pkey in pinned_key_to_idx:
                                 old_idx = pinned_key_to_idx.pop(pkey)
                                 immutable_indices.discard(old_idx)
                                 noise_indices.add(old_idx)
+                                superseded_indices.add(old_idx)
                                 if 0 <= old_idx < len(messages):
                                     messages[old_idx]["content"] = f"[pin_fact cho key='{pkey}' đã bị xóa]"
-                                ws_index.pin_keys = [k for k in ws_index.pin_keys if k != pkey]
+                                ws_index.remove_pin_key(pkey)
                                 tool_text = f"Đã xóa pin_fact key='{pkey}'."
                                 ws_index.record_action(step_idx, f"pin_fact del '{pkey}' => OK")
                             else:
@@ -3406,10 +3507,11 @@ class VNPTBuilderAgent(BaseAgent):
                                     old_idx = pinned_key_to_idx[pkey]
                                     immutable_indices.discard(old_idx)
                                     noise_indices.add(old_idx)
+                                    superseded_indices.add(old_idx)
                                     if 0 <= old_idx < len(messages):
                                         messages[old_idx]["content"] = f"[pin_fact cũ cho key='{pkey}' đã được thay thế]"
                                 pinned_facts.append(fact)
-                                ws_index.record_pin_key(pkey)
+                                ws_index.record_pin_key(pkey, summary=_result_gist(fact, 140))
                                 progress_tracker.mark_progress()
                                 last_progress_step = step_idx
                                 fact_low = fact.lower()
@@ -3923,6 +4025,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 await self._upload_text(environment, p, content)
                                 nbytes = len(content.encode("utf-8"))
                                 ws_index.record_file(p, f"{nbytes}B, bước {step_idx}")
+                                ws_index.record_output_file(p, f"written b{step_idx}")
                                 ws_index.record_action(step_idx, f"write_file {p} ({nbytes}B)")
                                 if _is_out_wf:
                                     progress_tracker.mark_progress()
@@ -4007,6 +4110,7 @@ class VNPTBuilderAgent(BaseAgent):
                             )
                             if ok:
                                 ws_index.record_file(p, f"đã sửa bước {step_idx}")
+                                ws_index.record_output_file(p, f"written b{step_idx}")
                                 ws_index.record_action(step_idx, f"edit_file {p} -> OK")
                                 if _is_out_ef:
                                     progress_tracker.mark_progress()
@@ -5097,6 +5201,7 @@ class VNPTBuilderAgent(BaseAgent):
                             bash_write_count=bash_write_count,
                             mutations_line_count=mutations_line_count,
                             mutations_2xx_count=mutations_2xx_count,
+                            plan_states=ws_index.plan_states,
                             gui_zero_write_warned=gui_zero_write_warned,
                             biz_zero_write_warned=biz_zero_write_warned,
                         )
@@ -5157,6 +5262,13 @@ class VNPTBuilderAgent(BaseAgent):
                     str(t.get("tool_call_id") or ""): str(t.get("function_name") or "")
                     for t in traj_tcs
                 }
+                _tc_args_map = {
+                    str(t.get("tool_call_id") or ""): (
+                        t.get("arguments") if isinstance(t.get("arguments"), str)
+                        else json.dumps(t.get("arguments") or {}, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    for t in traj_tcs
+                }
                 for _mi in range(_turn_msg_start, len(messages)):
                     _mm = messages[_mi]
                     if _mm.get("role") != "tool" or not isinstance(_mm.get("content"), str):
@@ -5174,6 +5286,9 @@ class VNPTBuilderAgent(BaseAgent):
                     )
                     if _is_err_msg:
                         record_recent_error_sigs(recent_error_sigs, _m_fn, _m_txt, max_entries=4)
+                    ws_index.ingest_tool_output(
+                        step_idx, _m_fn, _tc_args_map.get(str(_mm.get("tool_call_id") or ""), ""), _m_txt
+                    )
 
                 _turn_total_sec = time.monotonic() - step_t0
                 _step_extra["tool_sec"] = round(max(0.0, _turn_total_sec - float(_step_extra.get("llm_sec") or 0.0)), 2)

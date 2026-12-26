@@ -12,8 +12,8 @@ ENV_PROBE_CMD = (
     "import collections, glob, importlib.util, json, os, shutil, socket, subprocess, time, zipfile, xml.etree.ElementTree as ET\n"
     "cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if shutil.which(c)]\n"
     "no_cmds = [c for c in ('tesseract','pdftotext','pdftoppm','libreoffice','convert','xdotool','jq') if not shutil.which(c)]\n"
-    "pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz') if importlib.util.find_spec(p)]\n"
-    "no_pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz') if not importlib.util.find_spec(p)]\n"
+    "pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz','bs4','lxml','httpx','aiohttp','pdfplumber','docx','yaml','numpy','scipy','cv2','pytesseract') if importlib.util.find_spec(p)]\n"
+    "no_pkgs = [p for p in ('openpyxl','PIL','pypdf','pandas','requests','fitz','bs4','lxml','httpx','aiohttp','pdfplumber','docx','yaml','numpy','scipy','cv2','pytesseract') if not importlib.util.find_spec(p)]\n"
     "surf = []\n"
     "if os.path.exists('/app/.session'): surf.append('session=/app/.session')\n"
     "if os.path.exists('/app/.gui_token'): surf.append('gui_api=/app/.gui_token')\n"
@@ -302,9 +302,13 @@ def extract_probe_dossier(raw: str) -> dict[str, Any]:
     images = [p for p in files if p.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
     x11_display = ""
     img_count = len(images)
+    kv: dict[str, str] = {}
     if "___VNPT_ENV___" in raw:
         _, probe_part = raw.split("___VNPT_ENV___", 1)
         for line in probe_part.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
             if line.startswith("SURF="):
                 m = re.search(r"x11=([^,\s]+)", line)
                 if m:
@@ -323,6 +327,7 @@ def extract_probe_dossier(raw: str) -> dict[str, Any]:
         "files": files,
         "images": images,
         "img_count": img_count,
+        "missing_packages": [p.strip() for p in kv.get("PKG_NO", "").split(",") if p.strip() and p.strip() != "none"],
         "schema": _extract_probe_schema(raw),
         "api_map": _extract_probe_api_map(raw),
     }
