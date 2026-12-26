@@ -433,7 +433,8 @@ def _shrink_code_arg_stub(raw_args: str, cap: int = 200) -> str:
         if isinstance(val, str) and val:
             code_key = key
             code_first = next((ln.strip() for ln in val.splitlines() if ln.strip()), "")[:90]
-            code_suffix = f" ...[rút gọn {len(val)} ký tự]"
+            body_pad = "\n    pass" if (key == "code" and code_first.rstrip().endswith(":")) else ""
+            code_suffix = f"{body_pad}\n# [rút gọn {len(val)} ký tự]"
             stub[key] = f"{code_first}{code_suffix}"
             break
     if not stub:

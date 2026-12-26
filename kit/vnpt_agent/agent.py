@@ -1256,6 +1256,14 @@ class VNPTBuilderAgent(BaseAgent):
         }
         if use_pro_effort and "pro" in model.lower():
             kwargs["reasoning_effort"] = reasoning_effort
+        elif "flash" in model.lower():
+            if os.environ.get("VNPT_FLASH_THINKING", "1").strip().lower() not in ("0", "false", "no"):
+                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+                kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
+        elif "swift" in model.lower():
+            if os.environ.get("VNPT_SWIFT_THINKING", "0").strip().lower() in ("1", "true", "yes"):
+                kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": True}}
+                kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
 
         last_exc: Exception | None = None
         max_attempts = len(RATE_LIMIT_BACKOFF_SEC) + 1
@@ -3224,6 +3232,8 @@ class VNPTBuilderAgent(BaseAgent):
                         tool_text = f"CHẶN LẶP LỆNH: `{fn_name}` với tham số giống hệt đã gọi >=3 lần. Hãy đổi hướng."
                         consecutive_errors += 1
                         escalate_next = True
+                        force_medium_next = True
+                        pro_cooldown = max(pro_cooldown, 2)
                         traj_obs.append({"content": tool_text})
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                         noise_indices.add(len(messages) - 1)
