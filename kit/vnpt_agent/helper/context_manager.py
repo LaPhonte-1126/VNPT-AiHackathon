@@ -289,10 +289,12 @@ _BASH_WRITE_RE = re.compile(
 )
 _BASH_READONLY_COMMANDS = frozenset({"cat", "cut", "file", "find", "grep", "head", "ls", "pdftotext", "rg", "sed", "sort", "stat", "tail", "uniq", "wc"})
 _BASH_UNSAFE_READ_RE = re.compile(r"(?:`|\$\(|\b-(?:exec|delete|ok)\b|\bsort\b[^;&|]*\s-o(?:\s|$))", re.I)
+# Explicit file/heading/path cues only: bare `giá`/`record(s)`/`price(s)`/`rule(s)` in generic HTML/JS/list dumps
+# must NOT mark a whole tool output authoritative (was 32% of early-receipt candidates).
 _AUTHORITATIVE_SOURCE_RE = re.compile(
-    r"(?:/app/files/|(?:policy|policies|rule|rules|record|records|price|pricing|prices|"
+    r"(?:/app/files/|/tmp/work/ocr/|(?<![A-Za-z])(?:polic(?:y|ies)|pricing[_\s-]*rule)(?![A-Za-z])|"
     r"ch[ií]nh\s*s[aá]ch|quy\s*(?:ch[eế]|đ[iị]nh)|đ[oơ]n\s*gi[aá]|b[aả]ng\s*gi[aá]|"
-    r"m[uứ]c\s*gi[aá]|gi[aá]\s*b[aá]n|danh\s*m[uụ]c|gi[aá]))",
+    r"th[oô]ng\s*b[aá]o\s*gi[aá]|m[aãạ]\s*l[ýy]\s*do|ngo[aạ]i\s*l[eệ])",
     re.I,
 )
 _HTTP_STATUS_RE = re.compile(r"(?:\bHTTP(?:/[\d.]+)?\s+|\bstatus(?:_code)?\s*[:=]\s*|\bstatus_code\s*=\s*)(2\d\d|[1-5]\d\d)\b", re.I)
@@ -325,6 +327,60 @@ def _bash_is_read_only(raw_args: str) -> bool:
 
 def _is_authoritative_source(tname: str, raw_args: str, content: str) -> bool:
     return bool(_AUTHORITATIVE_SOURCE_RE.search(raw_args) or _AUTHORITATIVE_SOURCE_RE.search(content[:12000]))
+
+
+# Error/guard markers that must never be early-compacted (any tool), even when `exit_code=0`.
+_EARLY_PROTECT_RE = re.compile(
+    r"(?:\[vnpt_kit WARN\]|\[PAGINATION INCOMPLETE\]|\[PARTIAL BATCH|IDEMPOTENT_SKIP|NEAR_DUPLICATE_SKIP|"
+    r"read_failed|\brefused\b|\bTraceback\b|\bBLOCKER\b)",
+    re.I,
+)
+_EARLY_EXEC_BLOCK_RE = re.compile(r"(?:\bwarn(?:ing)?\b|cảnh\s*báo|\bpinned\b|\bimmutable\b)", re.I)
+_EXEC_MUTATION_RE = re.compile(
+    r"(?:\b(?:post|put|patch|delete)_\w+|\b(?:post|put|patch|delete)\s*\(|\.(?:post|put|patch|delete)\b|"
+    r"\b(?:apply_plan|save_plan|save_state|update_xlsx\w*|recalc_xlsx)\b|\bwrite_\w+|\bedit_\w+|\.write\w*\s*\(|"
+    r"\bopen\s*\([^,()]*,\s*['\"][^'\"]*[wax+]|\bmode\s*=\s*['\"][^'\"]*[wax+]|\.(?:to_csv|to_excel|save)\s*\(|writes\.jsonl|"
+    r"method\s*=\s*['\"](?:POST|PUT|PATCH|DELETE)|\bos\.(?:remove|unlink|rename|replace)\b|\bshutil\.)",
+    re.I,
+)
+
+
+def _exec_code_text(raw_args: str) -> str:
+    try:
+        parsed = json.loads(raw_args) if raw_args else {}
+    except (ValueError, TypeError):
+        return raw_args or ""
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    return code if isinstance(code, str) else (raw_args or "")
+
+
+def _exec_python_early_ok(raw_args: str, content: str) -> bool:
+    """Strictly read-only, successful (`exit_code=0`), warning/error-free exec_python output."""
+    m_rc = _EXIT_CODE_RE.match(content.lstrip())
+    if not m_rc or m_rc.group(1) != "0":
+        return False
+    if _EARLY_PROTECT_RE.search(content) or _EARLY_EXEC_BLOCK_RE.search(content) or _ERR_EXIT_RE.search(content):
+        return False
+    if _ERR_HTTP_RE.search(content) or _ERR_EXC_RE.search(content):
+        return False
+    return not _EXEC_MUTATION_RE.search(_exec_code_text(raw_args))
+
+
+def _format_exec_early_receipt(content: str, *, cap: int = 260) -> str:
+    """<=cap chars: tool, OK, original length, `saved=` path (if any) and the last 2 non-empty output lines."""
+    text = content.strip()
+    saved_m = _RECEIPT_SAVED_PATH_RE.search(text)
+    saved = f" | saved={saved_m.group(1)}" if saved_m else ""
+    head = f"[biên lai: exec_python | OK | len={len(text)}{saved}] "
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("exit_code=")][-2:]
+    room = max(0, cap - len(head) - 3 * max(0, len(lines) - 1))
+    clipped: list[str] = []
+    for i, ln in enumerate(lines):
+        w = room // (len(lines) - i)
+        ln = ln if len(ln) <= w else (ln[: max(0, w - 1)] + "…" if w > 1 else ln[:w])
+        clipped.append(ln)
+        room -= len(ln)
+    return (head + " | ".join(clipped)).rstrip()[:cap]
 _RECEIPT_HEADER_RE = re.compile(r"^\[biên lai:\s*([^\]]+)\]")
 _RECEIPT_MUTATION_RE = re.compile(
     r"(?:\b(?:post|put|patch|delete)_(?:json|form)\b|\bwrite_(?:file|json|csv|xlsx)\b|"
@@ -662,10 +718,10 @@ def compact_with_budget(
         if tid in protected_ids:
             _bump(rstats, "candidates", "skip_newest")
             continue
-        if tname not in ("read_file", "run_bash", "http_get"):
+        if tname not in ("read_file", "run_bash", "http_get", "exec_python"):
             _bump(rstats, "candidates", "skip_tool")
             continue
-        if _is_failed_tool_response(content):
+        if _is_failed_tool_response(content) or _EARLY_PROTECT_RE.search(content):
             _bump(rstats, "candidates", "skip_failed")
             continue
         if _is_authoritative_source(tname, rargs, content):
@@ -683,10 +739,14 @@ def compact_with_budget(
             if not status_m or not 200 <= int(status_m.group(1)) < 300:
                 _bump(rstats, "candidates", "skip_failed")
                 continue
+        elif tname == "exec_python":
+            if not _exec_python_early_ok(rargs, content):
+                _bump(rstats, "candidates", "skip_failed" if _is_failed_tool_response(content) else "skip_tool")
+                continue
         elif content.lstrip().startswith(("Lỗi ", "Lỗi:", "Không thể đọc", "Không đọc được")):
             _bump(rstats, "candidates", "skip_failed")
             continue
-        new_content = format_typed_receipt(tname, rargs, content)
+        new_content = _format_exec_early_receipt(content) if tname == "exec_python" else format_typed_receipt(tname, rargs, content)
         _bump(rstats, "candidates")
         if len(new_content) < len(content):
             msg["content"] = new_content

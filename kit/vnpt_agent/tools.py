@@ -6,16 +6,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "exec_python",
-            "description": (
-                "Chạy Python trong container (`/tmp` đã ở `sys.path` cho `vnpt_kit`, tự kiểm cú pháp trước khi chạy). "
-                "Thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy` — dùng `vnpt_kit.*`. Chạy thẳng `code`, không qua `write_file`."
-            ),
+            "description": "Chạy Python với `vnpt_kit`.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "code": {"type": "string", "description": "Mã nguồn Python hoàn chỉnh cần thực thi."},
-                    "save_as": {"type": "string", "default": "/tmp/solve.py", "description": "Đường dẫn lưu script trong container."},
-                    "timeout_sec": {"type": "integer", "default": 45, "description": "Thời gian chờ tối đa (giây)."},
+                    "code": {"type": "string", "description": "Mã nguồn."},
+                    "save_as": {"type": "string", "default": "/tmp/solve.py", "description": "Tệp tạm."},
+                    "timeout_sec": {"type": "integer", "default": 45, "description": "Giây."},
                 },
                 "required": ["code"],
             },
@@ -25,23 +22,20 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "extract_vision",
-            "description": (
-                "Trích xuất chữ Việt, số, ngày và bảng Markdown từ nhiều ảnh/PDF scan SONG SONG trong 1 lượt "
-                "(lưu văn bản bền vững vào `/tmp/work/ocr/*.txt`; tra cứu nguồn bằng `/tmp/work/ocr/index.json` hoặc `vnpt_kit.ocr_index()`)."
-            ),
+            "description": "OCR ảnh/PDF; lưu `/tmp/work/ocr/`.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "paths": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Danh sách đường dẫn ảnh (.png/.jpg/.jpeg/.webp/.gif) hoặc PDF trong container.",
+                        "description": "Ảnh/PDF cần OCR.",
                     },
-                    "prompt": {"type": "string", "description": "Mô tả các trường, con số hoặc bảng cần trích xuất chính xác."},
-                    "page_start": {"type": "integer", "default": 1, "description": "Trang PDF bắt đầu."},
-                    "page_end": {"type": "integer", "default": 8, "description": "Trang PDF kết thúc."},
-                    "high_precision": {"type": "boolean", "default": False, "description": "True chỉ khi có dấu/chữ ký/chữ viết tay khó (mặc định False: v-swift trước, tự nâng v-pro nếu mờ)."},
-                    "force_reocr": {"type": "boolean", "default": False, "description": "True chỉ khi bản trước báo [mờ]/thiếu chữ (tối đa 1 lần/ảnh)."},
+                    "prompt": {"type": "string", "description": "Mục cần trích."},
+                    "page_start": {"type": "integer", "default": 1, "description": "Trang đầu."},
+                    "page_end": {"type": "integer", "default": 8, "description": "Trang cuối."},
+                    "high_precision": {"type": "boolean", "default": False, "description": "True khi dấu/chữ khó."},
+                    "force_reocr": {"type": "boolean", "default": False, "description": "True để OCR lại."},
                 },
                 "required": ["paths"],
             },
@@ -51,11 +45,11 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_bash",
-            "description": "Chạy bash trong container (cwd=/app). Output >8000 ký tự lưu tại `/tmp/work/outputs/cmd_*.txt`.",
+            "description": "Chạy bash tại `/app`.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Lệnh bash cần thực thi."},
+                    "command": {"type": "string", "description": "Lệnh bash."},
                     "timeout_sec": {"type": "integer", "default": 60},
                 },
                 "required": ["command"],
@@ -66,22 +60,20 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": (
-                "Đọc tệp text/JSON/CSV/XML/DOCX/XLSX/PDF/ảnh. Hỗ trợ `query`, `sheet`, `page_start`/`page_end`, `summarize=true`."
-            ),
+            "description": "Đọc tệp, PDF và ảnh.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Đường dẫn tệp trong container."},
-                    "start_line": {"type": "integer", "description": "Dòng bắt đầu (text/CSV/Excel), mặc định 1."},
-                    "max_lines": {"type": "integer", "description": "Số dòng tối đa mỗi lần đọc (tối đa 800), mặc định 400."},
-                    "sheet": {"type": "string", "description": "Tên sheet (dành cho Excel)."},
-                    "page_start": {"type": "integer", "description": "Trang PDF bắt đầu, mặc định 1."},
-                    "page_end": {"type": "integer", "description": "Trang PDF kết thúc, mặc định 5."},
-                    "query": {"type": "string", "description": "Từ khóa/mã cần tìm chính xác trong tệp kèm ngữ cảnh."},
+                    "path": {"type": "string", "description": "Tệp cần đọc."},
+                    "start_line": {"type": "integer", "description": "Dòng đầu."},
+                    "max_lines": {"type": "integer", "description": "Tối đa 800."},
+                    "sheet": {"type": "string", "description": "Sheet."},
+                    "page_start": {"type": "integer", "description": "Trang đầu."},
+                    "page_end": {"type": "integer", "description": "Trang cuối."},
+                    "query": {"type": "string", "description": "Từ khóa."},
                     "summarize": {
                         "type": "boolean",
-                        "description": "True để rút trích ý/quy định quan trọng bằng LLM thay vì đổ toàn bộ văn bản dài.",
+                        "description": "Tóm tắt bằng LLM.",
                     },
                 },
                 "required": ["path"],
@@ -92,13 +84,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Ghi UTF-8 vào tệp dữ liệu/đầu ra (`/app/output/*`). Script Python cần chạy ngay thì gọi `exec_python`.",
+            "description": "Ghi UTF-8 vào output.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string"},
-                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ngắn (tối đa 20s) chạy ngay sau khi ghi nếu không lỗi cú pháp."},
+                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ≤20s."},
                 },
                 "required": ["path", "content"],
             },
@@ -108,19 +100,16 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "edit_file",
-            "description": (
-                "Sửa 1 hoặc nhiều đoạn duy nhất trong tệp bằng tìm-thay chính xác (`target`/`replacement` hoặc `edits=[{target,replacement}]`). "
-                "Tùy chọn `verify_cmd`."
-            ),
+            "description": "Tìm-thay văn bản.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Đường dẫn tệp cần sửa trong container."},
-                    "target": {"type": "string", "description": "Đoạn văn bản gốc cần thay (khi sửa 1 chỗ)."},
-                    "replacement": {"type": "string", "description": "Đoạn văn bản mới thay thế (khi sửa 1 chỗ)."},
+                    "path": {"type": "string", "description": "Tệp cần sửa."},
+                    "target": {"type": "string", "description": "Đoạn gốc."},
+                    "replacement": {"type": "string", "description": "Đoạn mới."},
                     "edits": {
                         "type": "array",
-                        "description": "Danh sách cặp sửa tuần tự để áp dụng cùng lúc (atomically).",
+                        "description": "Các cặp tìm-thay.",
                         "items": {
                             "type": "object",
                             "properties": {
@@ -130,7 +119,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                             "required": ["target", "replacement"],
                         },
                     },
-                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ngắn (tối đa 20s) chạy ngay sau khi sửa nếu không lỗi cú pháp."},
+                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ≤20s."},
                 },
                 "required": ["path"],
             },
@@ -140,7 +129,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "view_image",
-            "description": "Xem 1 ảnh (không PDF). Tùy chọn `crop={x,y,w,h}` 1:1 soi dấu/số nhỏ. Nhiều ảnh ưu tiên `extract_vision`.",
+            "description": "Xem ảnh, crop 1:1.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -148,7 +137,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "max_dim": {"type": "integer", "default": 1280},
                     "crop": {
                         "type": "object",
-                        "description": "Tùy chọn cắt vùng 1:1 từ ảnh gốc PNG: {'x': int, 'y': int, 'w': int, 'h': int}.",
+                        "description": "Vùng x,y,w,h.",
                         "properties": {
                             "x": {"type": "integer"},
                             "y": {"type": "integer"},
@@ -166,12 +155,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "gui_desktop",
-            "description": (
-                "Desktop HTTP `http://gui.local:8000` (ảnh 1280x720 + lưới + `S#->S#`). "
-                "Đơn lẻ dùng `\"action\"`; gom >=2 bước dùng mảng `\"actions\"` (không chuỗi, không kèm `wait`/`screenshot` cuối). "
-                "Trong `\"actions\"` BẮT BUỘC dùng `\"type\"` (không `\"action\"`); "
-                "`scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"`, `wait` dùng `\"seconds\"`."
-            ),
+            "description": "Desktop: action đơn, actions nhiều bước dùng type; scroll chỉ x,y,dy, không dx.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -181,13 +165,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     },
                     "actions": {
                         "type": "array",
-                        "description": "Danh sách bước tuần tự (vd: [{'type':'click','x':100,'y':200},{'type':'type','text':'abc'},{'type':'key','keys':['Return']}]).",
+                        "description": "Danh sách bước.",
                         "items": {"type": "object"},
                     },
                     "x": {"type": "integer"},
                     "y": {"type": "integer"},
-                    "to_x": {"type": "integer", "description": "Tọa độ đích X cho `drag` (cũng tự nhận `end_x`)."},
-                    "to_y": {"type": "integer", "description": "Tọa độ đích Y cho `drag` (cũng tự nhận `end_y`)."},
+                    "to_x": {"type": "integer", "description": "X đích drag."},
+                    "to_y": {"type": "integer", "description": "Y đích drag."},
                     "end_x": {"type": "integer"},
                     "end_y": {"type": "integer"},
                     "button": {"type": "string", "default": "left"},
@@ -195,7 +179,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "key": {"type": "string"},
                     "keys": {"type": "array", "items": {"type": "string"}},
                     "dy": {"type": "integer", "default": 0},
-                    "max_scrolls": {"type": "integer", "default": 3, "description": "Số lần cuộn tối đa cho `scroll_stitch` (1..4)."},
+                    "max_scrolls": {"type": "integer", "default": 3, "description": "Cuộn tối đa 1..4."},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },
@@ -206,10 +190,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "x11_gui",
-            "description": (
-                "Màn hình X11 `DISPLAY=:99` (ảnh có lưới + `S#->S#`). Đơn lẻ dùng `action`, gom >=2 bước dùng `actions=[{'action':...}]` "
-                "(tự chụp ảnh cuối). Cấm `pkill Xvfb` / xóa `/tmp/.X99-lock`."
-            ),
+            "description": "X11 `DISPLAY=:99`; actions dùng action; cấm dừng Xvfb/xóa lock.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -219,7 +200,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     },
                     "actions": {
                         "type": "array",
-                        "description": "Danh sách bước tuần tự (vd: [{'action':'click','x':100,'y':200},{'action':'type','text':'abc'},{'action':'key','key':'Return'}]).",
+                        "description": "Danh sách bước.",
                         "items": {"type": "object"},
                     },
                     "x": {"type": "integer"},
@@ -228,7 +209,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
                     "key": {"type": "string"},
                     "scroll_dir": {"type": "string", "enum": ["up", "down"], "default": "down"},
                     "scroll_clicks": {"type": "integer", "default": 3},
-                    "max_scrolls": {"type": "integer", "default": 3, "description": "Số lần cuộn tối đa cho `scroll_stitch` (1..4)."},
+                    "max_scrolls": {"type": "integer", "default": 3, "description": "Cuộn tối đa 1..4."},
                     "seconds": {"type": "number", "default": 0.5},
                     "take_screenshot": {"type": "boolean", "default": True},
                 },
@@ -239,13 +220,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "pin_fact",
-            "description": "Ghim ngắn (<=1200 ký tự) quy tắc/trạng thái giữ qua nén. Cùng `key` ghi đè; `delete=true` để xóa.",
+            "description": "Ghim quy tắc qua nén.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "fact": {"type": "string", "description": "Nội dung quy tắc/sự kiện cần ghim."},
-                    "key": {"type": "string", "description": "Khóa tùy chọn (vd: plan, policy, gui_state, encoding, schema) để ghi đè hoặc xóa bản ghi cũ cùng khóa."},
-                    "delete": {"type": "boolean", "description": "True để xóa hẳn bản ghi theo `key`."},
+                    "fact": {"type": "string", "description": "Nội dung ghim."},
+                    "key": {"type": "string", "description": "Khóa ghi đè/xóa."},
+                    "delete": {"type": "boolean", "description": "Xóa khóa."},
                 },
                 "required": [],
             },
@@ -255,14 +236,14 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "run_parallel",
-            "description": "Chạy song song 2–4 lệnh bash độc lập (tự giới hạn CPU/RAM). Log dài lưu `/tmp/work/outputs/cmd_*.txt`.",
+            "description": "Chạy 2–4 lệnh bash song song.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "commands": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Danh sách 2–4 lệnh bash độc lập cần chạy song song.",
+                        "description": "2–4 lệnh bash.",
                     },
                     "timeout_sec": {"type": "integer", "default": 45},
                 },
@@ -274,13 +255,13 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "start_job",
-            "description": "Chạy nền 1 lệnh nặng (`setsid`). Log lưu `/tmp/work/jobs/j*.out`, tự báo khi xong.",
+            "description": "Chạy một lệnh nền.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Lệnh bash/python cần chạy nền."},
-                    "label": {"type": "string", "description": "Nhãn ngắn mô tả công việc."},
-                    "mem_mb_est": {"type": "integer", "default": 256, "description": "RAM ước tính cần (MB)."},
+                    "command": {"type": "string", "description": "Lệnh nền."},
+                    "label": {"type": "string", "description": "Nhãn."},
+                    "mem_mb_est": {"type": "integer", "default": 256, "description": "RAM MB."},
                 },
                 "required": ["command"],
             },
@@ -290,7 +271,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "check_jobs",
-            "description": "Xem trạng thái và 20 dòng cuối log của tác vụ nền (`/tmp/work/jobs/j*.out`).",
+            "description": "Trạng thái job.",
             "parameters": {
                 "type": "object",
                 "properties": {},
@@ -301,11 +282,11 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "kill_job",
-            "description": "Dừng tác vụ nền theo `job_id` (vd: `j1`) kèm tiến trình con.",
+            "description": "Dừng job.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "job_id": {"type": "string", "description": "Mã tác vụ nền cần dừng (vd: j1)."},
+                    "job_id": {"type": "string", "description": "Mã job."},
                 },
                 "required": ["job_id"],
             },
@@ -315,7 +296,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
         "type": "function",
         "function": {
             "name": "finish",
-            "description": "Kết thúc tác vụ sau khi harness kiểm tra SHA-256 dữ liệu gốc và định dạng `/app/output`.",
+            "description": "Kết thúc sau kiểm tra.",
             "parameters": {
                 "type": "object",
                 "properties": {
