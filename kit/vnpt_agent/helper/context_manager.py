@@ -340,7 +340,9 @@ _EXEC_MUTATION_RE = re.compile(
     r"(?:\b(?:post|put|patch|delete)_\w+|\b(?:post|put|patch|delete)\s*\(|\.(?:post|put|patch|delete)\b|"
     r"\b(?:apply_plan|save_plan|save_state|update_xlsx\w*|recalc_xlsx)\b|\bwrite_\w+|\bedit_\w+|\.write\w*\s*\(|"
     r"\bopen\s*\([^,()]*,\s*['\"][^'\"]*[wax+]|\bmode\s*=\s*['\"][^'\"]*[wax+]|\.(?:to_csv|to_excel|save)\s*\(|writes\.jsonl|"
-    r"method\s*=\s*['\"](?:POST|PUT|PATCH|DELETE)|\bos\.(?:remove|unlink|rename|replace)\b|\bshutil\.)",
+    r"method\s*=\s*['\"](?:POST|PUT|PATCH|DELETE)|\b(?:urlopen|Request)\s*\([^)]*\bdata\s*=|"
+    r"\bRequest\s*\(|\burlopen\s*\([^,)]+,(?!\s*(?:timeout|context|cafile|capath|cadefault)\s*=)|"
+    r"\badd_data\s*\(|\bget_method\s*=|\bos\.(?:remove|unlink|rename|replace)\b|\bshutil\.)",
     re.I,
 )
 
