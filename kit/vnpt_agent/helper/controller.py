@@ -278,6 +278,11 @@ def select_turn_decision(
     pro_turns_used: int = 0,
     pro_turn_cap: int = 8,
     remaining_sec: float = 540.0,
+    step_idx: int = 0,
+    plan_pinned: bool = False,
+    medium_turns_used: int = 0,
+    medium_turn_cap: int = 8,
+    medium_finalize_done: bool = False,
 ) -> tuple[str, bool, bool, str, str]:
     """Single source of truth for per-turn model AND reasoning effort selection.
 
@@ -298,7 +303,17 @@ def select_turn_decision(
         mode = "balanced"
 
     hard_escalate = bool(escalate_next or consecutive_errors >= 2 or unproductive_loop or force_medium_next)
-    effort = "medium" if (has_effort_budget and hard_escalate) else "low"
+    proactive_medium = bool(
+        (step_idx == 1 or (step_idx == 2 and not plan_pinned))
+        or (
+            last_tool_name == "pin_fact"
+            and str((last_tool_args or {}).get("key") or "").strip().lower() in ("plan", "policy")
+        )
+        or (finalize_mode and not medium_finalize_done and remaining_sec >= 90.0)
+    )
+    effort = "medium" if has_effort_budget and hard_escalate else "low"
+    if effort == "low" and has_effort_budget and medium_turns_used < medium_turn_cap and proactive_medium:
+        effort = "medium"
 
     if mode == "pro":
         return models["pro"], True, False, effort, "mode_pro"
@@ -333,6 +348,12 @@ def select_turn_decision(
         lp = str((last_tool_args or {}).get("path", "")).lower()
         if lp.endswith(".py"):
             pro_reason = "py_fix"
+    elif (
+        step_idx == 1
+        and pro_turns_used < pro_turn_cap
+        and remaining_sec >= 75.0
+    ):
+        pro_reason = "pro_initial_plan"
     elif (
         last_tool_name == "pin_fact"
         and str((last_tool_args or {}).get("key") or "").strip().lower() in ("plan", "policy")

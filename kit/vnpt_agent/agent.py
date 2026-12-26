@@ -2581,6 +2581,9 @@ class VNPTBuilderAgent(BaseAgent):
         pro_cooldown = 0
         pro_turns_used = 0
         pro_turn_cap = max(0, int(os.environ.get("VNPT_PRO_TURN_CAP", "8") or "8"))
+        medium_turns_used = 0
+        medium_turn_cap = 8
+        medium_finalize_done = False
         finish_audit_bounces = 0
         gui_zero_write_warned = False
         biz_zero_write_warned = False
@@ -2804,12 +2807,14 @@ class VNPTBuilderAgent(BaseAgent):
                 if ws_index.ledger and len(messages) > 6:
                     tail_ledger = "\n".join(f"- {ln}" for ln in ws_index.ledger[-14:])[:1300]
                     transient_parts.append(f"[Tóm tắt đã làm => kết quả gần nhất]:\n{tail_ledger}")
-                if step_idx >= 4 and "plan" not in ws_index.pin_keys and not plan_nudge_sent and not finalize_mode:
+                if step_idx >= 2 and "plan" not in ws_index.pin_keys and not plan_nudge_sent and not finalize_mode:
                     plan_nudge_sent = True
                     transient_parts.append(
-                        "[CHIẾN LƯỢC ĐẦU BÀI]: Chưa có `key='plan'`. Gọi `pin_fact(key='plan', ...)` 1 lần gồm 4 phần: "
-                        "`Mục tiêu:` đầu ra/điều kiện xong | `Nguồn:` đọc gom song song 1 lượt rồi ghim `policy` (1 lần) | "
-                        "`Hàng đợi & Chuỗi lặp:` 1 script `exec_python` (CLI/API) hoặc liệt kê `[m1, m2, ...]` + chuỗi mẫu `actions=[...]` >=2 thao tác thật (GUI, bỏ `wait`/`screenshot` cuối) | `Chốt:` read-back thật."
+                        "[CHIẾN LƯỢC ĐẦU BÀI]: Chưa có `key='plan'`. Ghim 1 kế hoạch ngắn gồm 4 phần: "
+                        "`Mục tiêu & điều kiện xong:` đủ file `/app/output/*`, thay đổi DB/UI và kiểm chứng cuối | "
+                        "`Nguồn & ngoại lệ:` đọc gom song song 1 lượt rồi ghim `key='policy'` (điều kiện biên, ngày, ngưỡng, làm tròn) | "
+                        "`Kế hoạch thực thi toàn bài:` kênh ghi thật, hàng đợi `N` mục, logic/công thức và sanity-check đơn vị/giá trị bất thường trước khi ghi | "
+                        "`Chốt:` read-back thật trên app/API/file rồi mới ghi output/`finish`."
                     )
                 if (
                     not biz_early_write_nudged
@@ -2905,12 +2910,22 @@ class VNPTBuilderAgent(BaseAgent):
                     pro_turns_used=pro_turns_used,
                     pro_turn_cap=pro_turn_cap,
                     remaining_sec=rem_sec_now,
+                    step_idx=step_idx,
+                    plan_pinned=("plan" in ws_index.pin_keys),
+                    medium_turns_used=medium_turns_used,
+                    medium_turn_cap=medium_turn_cap,
+                    medium_finalize_done=medium_finalize_done,
                 )
+                if step_effort == "medium":
+                    medium_turns_used += 1
+                    if finalize_mode:
+                        medium_finalize_done = True
                 if active_model == models["pro"]:
                     pro_turns_used += 1
                 _step_extra["route"] = _route_reason
                 _step_extra["effort"] = step_effort
                 _step_extra["pro_used"] = pro_turns_used
+                _step_extra["medium_used"] = medium_turns_used
                 _step_extra["est_prompt_chars"] = _sent_prompt_chars
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)

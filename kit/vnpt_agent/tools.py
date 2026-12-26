@@ -355,7 +355,7 @@ def build_system_prompt(
     parts = [
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
         "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
-        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** gom đủ nguồn rồi ghim 1 lần (hàng đợi `N` mục + chuỗi mẫu + điều kiện xong). Đọc nguồn xong ghim `key='policy'` 1 lần, không đọc lại.\n"
+        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** ghim kế hoạch toàn bài ngắn gồm nguồn + quy tắc ngoại lệ, kênh ghi/queue `N` mục, sanity-check số học trước khi commit và read-back xác minh.\n"
         "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
         "   - Với tác vụ sắp xếp tệp/log/audit: tuân đúng tên tệp đích trong yêu cầu (không tự thêm tiền tố nếu không được yêu cầu), quét đủ mọi định dạng (.pdf/.png/.xlsx/.csv/.txt/.docx/.xml) và phân tích trường có cấu trúc thay vì lọc chuỗi thô.",
