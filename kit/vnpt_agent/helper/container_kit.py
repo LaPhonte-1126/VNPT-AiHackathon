@@ -574,7 +574,12 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
             max_row = 0
             max_col = 0
             for row_el in ws_root.iter(f"{ns_m}row"):
-                rnum = int(row_el.attrib["r"]) if row_el.attrib.get("r") else max_row + 1
+                row_r = row_el.attrib.get("r")
+                if row_r:
+                    rnum = int(row_r)
+                else:
+                    c_digits = next((m.group(1) for c_el in row_el.findall(f"{ns_m}c") if (m := re.search(r"(\d+)$", c_el.attrib.get("r", "")))), None)
+                    rnum = int(c_digits) if c_digits else max_row + 1
                 if rnum > max_row:
                     max_row = rnum
                 for c_el in row_el.findall(f"{ns_m}c"):
