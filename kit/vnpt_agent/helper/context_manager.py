@@ -725,6 +725,9 @@ def compact_with_budget(
     for idx, msg in enumerate(messages):
         if msg.get("role") != "tool" or idx in pinned or idx in immutable:
             continue
+        if idx in protected_recent_indices and idx not in superseded and idx not in noise:
+            _bump(rstats, "candidates", "skip_newest")
+            continue
         if idx in protected_ocr_indices:
             _bump(rstats, "candidates", "skip_ocr")
             continue
@@ -867,13 +870,13 @@ def compact_with_budget(
                         compacted_chars += len(old_arg) - len(new_arg)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
-            if idx not in immutable and (idx in superseded or idx in noise) and not content.startswith(_RECEIPT_PREFIXES):
+            if idx not in immutable and idx not in pinned and (idx in superseded or idx in noise) and not content.startswith(_RECEIPT_PREFIXES):
                 tid = str(msg.get("tool_call_id") or "")
                 tname, rargs = tc_lookup.get(tid, ("", ""))
                 receipt_cap = 380 if _has_structural_discovery(content) else 260
                 msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)
                 compacted_chars += max(0, len(content) - len(msg["content"]))
-            elif idx not in immutable and len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
+            elif idx not in immutable and idx not in pinned and len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
                 new_content = _compact_recent_tool_output(content, preview_cap=eff_recent_preview_cap)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
@@ -906,7 +909,7 @@ def compact_with_budget(
             content = msg["content"]
             tid = str(msg.get("tool_call_id") or "")
             tname, rargs = tc_lookup.get(tid, ("", ""))
-            if idx in superseded or idx in noise:
+            if idx not in pinned and (idx in superseded or idx in noise):
                 if not content.startswith(_RECEIPT_PREFIXES):
                     receipt_cap = 380 if _has_structural_discovery(content) else 260
                     msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)

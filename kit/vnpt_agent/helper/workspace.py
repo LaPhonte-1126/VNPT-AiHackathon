@@ -77,16 +77,12 @@ class WorkspaceIndex:
         if not key or not value:
             return
         self.schemas[key] = value
-        while len(self.schemas) > 16:
-            self.schemas.pop(next(iter(self.schemas)))
 
     def record_dead_probe(self, signature: str, hint: str = "") -> None:
         key = re.sub(r"\s+", " ", (signature or "").strip())[:120]
         if not key:
             return
         self.dead_probes[key] = re.sub(r"\s+", " ", (hint or "").strip())[:120]
-        while len(self.dead_probes) > 12:
-            self.dead_probes.pop(next(iter(self.dead_probes)))
 
     def record_pin_key(self, key: str, summary: str = "") -> None:
         k = key.strip().lower() or "(mặc định)"
@@ -117,22 +113,37 @@ class WorkspaceIndex:
 
     def ingest_tool_output(self, step_idx: int, tool_name: str, raw_args: str, output: str) -> None:
         text = output or ""
+        error_payload = bool(
+            re.search(r"(?im)^\s*exit_code=(?!0\b)-?\d+\b", text)
+            or re.search(r"(?im)^\s*HTTP(?:/\d+(?:\.\d+)?)?\s+[45]\d{2}\b", text)
+            or re.search(r"(?i)['\"]?status(?:_code)?['\"]?\s*[:=]\s*['\"]?[45]\d\d\b", text)
+            or re.search(r"(?i)['\"](?:error|errors|exception)['\"]\s*:", text)
+            or re.search(r"(?im)^\s*(?:traceback|exception|error)\s*[:(]", text)
+        )
         # Form tags are a stable cross-tool signal, independent of tool naming.
-        for form in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", text, re.I | re.S):
-            attrs, body = form
-            am = re.search(r"\baction\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
-            mm = re.search(r"\bmethod\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
-            fields = list(dict.fromkeys(re.findall(r"\bname\s*=\s*['\"]([^'\"]+)", body, re.I)))
-            self.record_endpoint(mm.group(1) if mm else "GET", am.group(1) if am else "/", fields=fields, step_idx=step_idx, source=tool_name)
-        for match in re.finditer(r"\b(POST|PUT|PATCH|DELETE)\s+(https?://[^\s\])},;]+|/[^\s\])},;]+).*?\bHTTP\s+(200|201|204)\b", text, re.I):
-            self.record_endpoint(match.group(1), match.group(2), status=int(match.group(3)), step_idx=step_idx, source=tool_name)
+        if not error_payload:
+            for form in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", text, re.I | re.S):
+                attrs, body = form
+                am = re.search(r"\baction\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+                mm = re.search(r"\bmethod\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+                fields = list(dict.fromkeys(re.findall(r"\bname\s*=\s*['\"]([^'\"]+)", body, re.I)))
+                self.record_endpoint(mm.group(1) if mm else "GET", am.group(1) if am else "/", fields=fields, step_idx=step_idx, source=tool_name)
+            for match in re.finditer(r"\b(POST|PUT|PATCH|DELETE)\s+(https?://[^\s\])},;]+|/[^\s\])},;]+).*?\bHTTP\s+(2\d\d)\b", text, re.I):
+                self.record_endpoint(match.group(1), match.group(2), status=int(match.group(3)), step_idx=step_idx, source=tool_name)
         tool_key = (tool_name or "").lower()
-        if "discover_write_endpoints" in tool_key or "http_forms" in tool_key:
+        if not error_payload and ("discover_write_endpoints" in tool_key or "http_forms" in tool_key):
             for match in re.finditer(r"\b(POST|PUT|PATCH|DELETE|GET)\s+((?:https?://|/)[^\s,;)}]+)(?:[^\n]{0,120}?\bfields?\s*[:=]\s*([^\n]+))?", text, re.I):
                 fields = [x.strip(" `[]'") for x in re.split(r"[,|\s]+", match.group(3) or "") if x.strip(" `[]'")]
                 self.record_endpoint(match.group(1), match.group(2), fields=fields, step_idx=step_idx, source=tool_name)
-        for match in re.finditer(r"\bHTTP\s+(404|405)\b[^\n]{0,180}?((?:https?://|/)[^\s\])},;]+)", text, re.I):
-            self.record_dead_probe(f"HTTP {match.group(1)} {match.group(2)}", "Do not repeat this failed path/method")
+        for line in text.splitlines():
+            status_line = re.match(r"\s*HTTP(?:/\d+(?:\.\d+)?)?\s+(404|405)\b[^\n]*", line, re.I)
+            request_error = re.match(r"\s*(?:exit_code=-?[1-9]\d*|(?:ERROR|FAILED|PROBE)\b).*?\b(404|405)\b.*?((?:https?://|/)[^\s\])},;]+)", line, re.I)
+            match = status_line or request_error
+            if match:
+                path_source = re.sub(r"^\s*HTTP/\d+(?:\.\d+)?\s+\d{3}\b", "", line, flags=re.I)
+                path = re.search(r"(?:https?://|/)[^\s\])},;]+", path_source)
+                if path:
+                    self.record_dead_probe(f"HTTP {match.group(1)} {path.group(0)}", "Do not repeat this failed path/method")
         for match in re.finditer(r"KeyError:\s*['\"]([^'\"]+)", text):
             self.record_dead_probe(f"KeyError: {match.group(1)}", "Field is absent")
         for match in re.finditer(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)", text):
@@ -158,23 +169,30 @@ class WorkspaceIndex:
         if isinstance(parsed, (dict, list)):
             root_keys = list(parsed)[:20] if isinstance(parsed, dict) else sorted({str(k) for row in parsed[:20] if isinstance(row, dict) for k in row})
             self.record_schema(tool_name or "json", "keys=" + ",".join(str(k) for k in root_keys))
-            queue: list[Any] = [parsed]
-            for _ in range(3):
-                nested: list[Any] = []
-                for value in queue:
-                    if isinstance(value, dict):
-                        method = value.get("method") or value.get("http_method")
-                        endpoint = value.get("action") or value.get("url") or value.get("endpoint") or value.get("path")
-                        if method and endpoint:
-                            raw_fields = value.get("fields") or value.get("inputs") or []
-                            if isinstance(raw_fields, dict):
-                                raw_fields = list(raw_fields)
-                            fields = [str(x.get("name") or x) if isinstance(x, dict) else str(x) for x in raw_fields] if isinstance(raw_fields, list) else []
-                            self.record_endpoint(str(method), str(endpoint), fields=fields, step_idx=step_idx, source=tool_name)
-                        nested.extend(x for x in value.values() if isinstance(x, (dict, list)))
-                    elif isinstance(value, list):
-                        nested.extend(x for x in value[:20] if isinstance(x, (dict, list)))
-                queue = nested[:60]
+            queue: list[tuple[Any, int]] = [(parsed, 0)]
+            if not error_payload:
+                for _ in range(3):
+                    nested: list[tuple[Any, int]] = []
+                    for value, inherited_status in queue:
+                        if isinstance(value, dict):
+                            method = value.get("method") or value.get("http_method")
+                            endpoint = value.get("action") or value.get("url") or value.get("endpoint") or value.get("path")
+                            status = value.get("status") or value.get("status_code") or 0
+                            try:
+                                status = int(status) or inherited_status
+                            except (TypeError, ValueError):
+                                status = inherited_status
+                            if method and endpoint and status < 400:
+                                raw_fields = value.get("fields") or value.get("inputs") or []
+                                if isinstance(raw_fields, dict):
+                                    raw_fields = list(raw_fields)
+                                fields = [str(x.get("name") or x) if isinstance(x, dict) else str(x) for x in raw_fields] if isinstance(raw_fields, list) else []
+                                verified_status = status if 200 <= status < 300 else 0
+                                self.record_endpoint(str(method), str(endpoint), status=verified_status, fields=fields, step_idx=step_idx, source=tool_name)
+                            nested.extend((x, status) for x in value.values() if isinstance(x, (dict, list)))
+                        elif isinstance(value, list):
+                            nested.extend((x, inherited_status) for x in value[:20] if isinstance(x, (dict, list)))
+                    queue = nested[:60]
 
     def record_ocr_file(self, src_path: str, saved_path: str) -> None:
         base = src_path.rsplit("/", 1)[-1] or src_path
@@ -347,12 +365,20 @@ class WorkspaceIndex:
         pins = [f"{k}: {self.pin_summaries[k]}" if self.pin_summaries.get(k) else k for k in self.pin_keys]
         if pins:
             core.append("- Pin: " + "; ".join(pins))
-        if self.verified_endpoints:
+        verified = {key: value for key, value in self.verified_endpoints.items() if 200 <= int(value.get("status", 0) or 0) < 300}
+        discovered = {key: value for key, value in self.verified_endpoints.items() if key not in verified}
+        if verified:
             endpoints = "; ".join(
                 f"{key} ({value.get('status', 0)}; fields={','.join(value.get('fields', []))}; n={value.get('count', 1)})"
-                for key, value in self.verified_endpoints.items()
+                for key, value in verified.items()
             )
             core.append("- Endpoint đã xác minh: " + endpoints)
+        if discovered:
+            endpoints = "; ".join(
+                f"{key} (status={value.get('status', 0)}; fields={','.join(value.get('fields', []))})"
+                for key, value in discovered.items()
+            )
+            core.append("- Endpoint đã phát hiện, chưa xác minh: " + endpoints)
         for label, values in (("Schema", self.schemas), ("Output", self.output_files), ("Probe lỗi", self.dead_probes)):
             if values:
                 core.append(f"- {label}: " + "; ".join(f"{k}: {v}" if v else k for k, v in values.items()))

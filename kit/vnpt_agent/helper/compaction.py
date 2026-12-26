@@ -75,8 +75,12 @@ def summarize_structured_output(text: str, *, cap: int = 3600, saved_path: str =
         return text
     cap = max(1, int(cap))
     lines = text.splitlines()
-    prefix = lines[0] + "\n" if lines and re.match(r"^exit_code=", lines[0]) else ""
-    body = text[len(prefix):]
+    exit_match = re.search(r"(?m)^exit_code=.*$", text)
+    prefix = exit_match.group(0) + "\n" if exit_match else ""
+    body = text
+    if exit_match:
+        body = text[:exit_match.start()] + text[exit_match.end():]
+        body = body.lstrip("\r\n")
     pointer = f"\nsource={saved_path}" if saved_path else ""
     summary = ""
     candidate = body.strip()
@@ -94,7 +98,11 @@ def summarize_structured_output(text: str, *, cap: int = 3600, saved_path: str =
                 nested = []
                 for root in objects:
                     if isinstance(root, dict):
-                        pagination.update({k: root[k] for k in ("total", "count", "page", "pages", "limit", "offset", "next", "has_more", "total_pages") if k in root})
+                        pagination.update({k: root[k] for k in (
+                            "total", "count", "page", "pages", "limit", "per_page", "offset",
+                            "next", "next_cursor", "cursor", "previous", "prev", "has_more",
+                            "has_next", "total_pages",
+                        ) if k in root})
                         nested.extend(v for v in root.values() if isinstance(v, (dict, list)))
                     elif isinstance(root, list):
                         nested.extend(v for v in root[:20] if isinstance(v, (dict, list)))
@@ -124,7 +132,9 @@ def summarize_structured_output(text: str, *, cap: int = 3600, saved_path: str =
         for attrs, inner in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", body, re.I | re.S):
             method = re.search(r"\bmethod\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
             action = re.search(r"\baction\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
-            names = re.findall(r"\bname\s*=\s*['\"]([^'\"]+)", inner, re.I)
+            names = [quoted or bare for quoted, bare in re.findall(
+                r"\bname\s*=\s*(?:['\"]([^'\"]+)['\"]|([^\s/>]+))", inner, re.I
+            )]
             forms.append({"method": method.group(1) if method else "GET", "action": action.group(1) if action else "", "fields": list(dict.fromkeys(names))})
         forms = list({json.dumps(item, ensure_ascii=False, sort_keys=True): item for item in forms}.values())[:12]
         headers = [re.sub(r"<[^>]+>", "", unescape(x)).strip() for x in re.findall(r"<th\b[^>]*>(.*?)</th\s*>", body, re.I | re.S)]
@@ -143,13 +153,11 @@ def summarize_structured_output(text: str, *, cap: int = 3600, saved_path: str =
     if not summary:
         high = list(dict.fromkeys(ln.strip()[:240] for ln in lines if ln.strip() and IMPORTANT_LINE_RE.search(ln)))
         summary = "\n".join([*high[:10], _head_tail(body, max(200, cap // 2))])
-    out = prefix + summary + pointer
-    if len(out) > cap:
-        # Keep the exit code and pointer intact while clipping only the summary body.
-        reserve = len(prefix) + len(pointer) + 24
-        room = max(0, cap - reserve)
-        out = prefix + summary[:room] + "\n...[summary clipped]..." + pointer
-    return out[:cap]
+    room = max(0, cap - len(prefix) - len(pointer))
+    if len(summary) > room:
+        marker = "...[summary clipped]..."
+        summary = summary[:max(0, room - len(marker))] + (marker if room >= len(marker) else "")
+    return prefix + summary + pointer
 
 
 def _head_tail(text: str, cap: int, head_ratio: float = 0.45) -> str:
