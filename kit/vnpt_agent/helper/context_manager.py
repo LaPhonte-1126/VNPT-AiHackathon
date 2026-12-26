@@ -292,7 +292,7 @@ _BASH_UNSAFE_READ_RE = re.compile(r"(?:`|\$\(|\b-(?:exec|delete|ok)\b|\bsort\b[^
 # Explicit file/heading/path cues only: bare `giá`/`record(s)`/`price(s)`/`rule(s)` in generic HTML/JS/list dumps
 # must NOT mark a whole tool output authoritative (was 32% of early-receipt candidates).
 _AUTHORITATIVE_SOURCE_RE = re.compile(
-    r"(?:/app/files/|/tmp/work/ocr/|(?<![A-Za-z])(?:polic(?:y|ies)|pricing[_\s-]*rule)(?![A-Za-z])|"
+    r"(?:/app/files/|(?<![A-Za-z])(?:polic(?:y|ies)|pricing[_\s-]*rule)(?![A-Za-z])|"
     r"ch[ií]nh\s*s[aá]ch|quy\s*(?:ch[eế]|đ[iị]nh)|đ[oơ]n\s*gi[aá]|b[aả]ng\s*gi[aá]|"
     r"th[oô]ng\s*b[aá]o\s*gi[aá]|m[aãạ]\s*l[ýy]\s*do|ngo[aạ]i\s*l[eệ])",
     re.I,
