@@ -172,6 +172,17 @@ from .tools import TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
 
 
+def _exec_python_has_readback(code: str, stdout: str) -> bool:
+    """Recognize a read-back that occurs after a successful API write in one script."""
+    text = str(code or "")
+    write_calls = list(re.finditer(r"\.(?:post|put|patch|delete)\s*\(", text, flags=re.I))
+    write_calls.extend(re.finditer(r"urllib\.request\.urlopen\s*\(", text, flags=re.I))
+    write_end = max((m.end() for m in write_calls), default=-1)
+    if write_end >= 0 and re.search(r"\.get\s*\(|urllib\.request\.urlopen\s*\(", text[write_end:], flags=re.I):
+        return True
+    return bool(re.search(r"\b200\b[\s\S]*?read[-_ ]?back", str(stdout or ""), flags=re.I))
+
+
 _WRITE_INTENT_RE = re.compile(
     r"\b(?:duyệt|từ chối|cập nhật|điều chỉnh|tạo\s+(?:phiếu|đơn|mới|lịch|tài khoản)|"
     r"nhập\s+kho|xuất\s+kho|hủy\s+đơn|đổi\s+đơn|gửi\s+(?:thư|email|mail|thông báo|yêu cầu)|"
@@ -3507,6 +3518,9 @@ class VNPTBuilderAgent(BaseAgent):
                                 py_2xx_writes_out=_py_2xx_out,
                             )
                             _py_2xx_delta = _py_2xx_out[0] if _py_2xx_out else 0
+                            _py_has_readback = _py_2xx_delta > 0 and _exec_python_has_readback(
+                                str(args.get("code") or ""), tool_text
+                            )
                             if _py_2xx_delta > 0:
                                 mutations_2xx_count += _py_2xx_delta
                                 if _py_code_hash:
@@ -3561,6 +3575,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 recent_err_outs.clear()
                                 if _mut_inc > 0:
                                     action_log.record(step_idx, fn_name, "write", target="api")
+                                    if _py_has_readback:
+                                        action_log.record(step_idx, fn_name, "read", target="api")
                                 if _is_out_py:
                                     if _mut_inc > 0 or _turn_out_digest != last_non_gui_out_sig:
                                         progress_tracker.mark_progress()

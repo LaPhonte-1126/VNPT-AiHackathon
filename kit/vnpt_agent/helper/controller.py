@@ -412,7 +412,12 @@ def select_turn_decision(
         return models["pro"], True, False, _pick_pro_effort(), pro_reason
 
     flash_model = models.get("flash") or ""
-    if flash_model and prompt_chars >= flash_ctx_threshold_chars:
+    if (
+        flash_model
+        and prompt_chars >= flash_ctx_threshold_chars
+        and last_tool_name in (None, "read_file", "run_bash", "extract_vision")
+    ):
+        # b0016 routed exec_python through v-flash: d1 exact_both fell 5/8->2/8 and tokens rose 21.6%.
         # v-flash uses enable_thinking=False with tool_choice="required" in tool-calling loops to prevent 8K reasoning loops.
         return flash_model, False, True, "low", "flash_long_ctx"
 

@@ -1509,6 +1509,32 @@ def _record_mutation(method: str, url: str, status: int, body_bytes: bytes | Non
         pass
 
 
+def _has_prior_2xx_write(
+    method: str, url: str, payload_hash: str, path: str = "/tmp/work/writes.jsonl"
+) -> bool:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                status = entry.get("status") if isinstance(entry, dict) else None
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("method") == method.upper()
+                    and entry.get("url") == url
+                    and entry.get("payload_hash") == payload_hash
+                    and entry.get("ok") is True
+                    and isinstance(status, int)
+                    and 200 <= status < 300
+                ):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
 class CookieDict(dict):
     """Plain dict subclass supporting requests.CookieJar `.get_dict()` compatibility."""
 
@@ -1796,10 +1822,16 @@ class HttpSession:
         cookie: str | None = None,
         timeout: int = 20,
         parse_json: bool = False,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         m = method.upper()
         resolved_url = self._resolve_url(url)
         full_url = self._build_url(resolved_url, params)
+        if m in ("POST", "PUT", "PATCH", "DELETE") and body and not allow_duplicate:
+            payload_hash = hashlib.sha256(body).hexdigest()[:16]
+            if _has_prior_2xx_write(m, full_url, payload_hash):
+                print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already 2xx)", file=sys.stderr)
+                return 200, '{"idempotent_skip": true}'
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
@@ -1855,6 +1887,7 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         timeout: int = 20,
         cookie: str | None = None,
+        allow_duplicate: bool = False,
     ) -> tuple[int, str]:
         body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
         return self._send(
@@ -1867,6 +1900,7 @@ class HttpSession:
             referer=referer,
             cookie=cookie,
             timeout=timeout,
+            allow_duplicate=allow_duplicate,
         )
 
     def post_json(
@@ -1878,6 +1912,7 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return self._send(
@@ -1891,6 +1926,7 @@ class HttpSession:
             cookie=cookie,
             timeout=timeout,
             parse_json=True,
+            allow_duplicate=allow_duplicate,
         )
 
     def post(
@@ -1903,11 +1939,12 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         """Dispatch POST like requests.Session.post (json -> post_json, data -> post_form)."""
         if json is not None:
-            return self.post_json(url, json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
-        return self.post_form(url, data or {}, referer=referer, headers=headers, params=params, timeout=timeout, cookie=cookie)
+            return self.post_json(url, json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self.post_form(url, data or {}, referer=referer, headers=headers, params=params, timeout=timeout, cookie=cookie, allow_duplicate=allow_duplicate)
 
     def _mutate_dispatch(
         self,
@@ -1920,6 +1957,7 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         if json_payload is not None:
             body = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
@@ -1934,6 +1972,7 @@ class HttpSession:
                 cookie=cookie,
                 timeout=timeout,
                 parse_json=True,
+                allow_duplicate=allow_duplicate,
             )
         if data is not None:
             body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
@@ -1947,8 +1986,9 @@ class HttpSession:
                 referer=referer,
                 cookie=cookie,
                 timeout=timeout,
+                allow_duplicate=allow_duplicate,
             )
-        return self._send(method, url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout)
+        return self._send(method, url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def put(
         self,
@@ -1960,8 +2000,9 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("PUT", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self._mutate_dispatch("PUT", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def put_json(
         self,
@@ -1972,8 +2013,9 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self.put(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self.put(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def patch(
         self,
@@ -1985,8 +2027,9 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("PATCH", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self._mutate_dispatch("PATCH", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def patch_json(
         self,
@@ -1997,8 +2040,9 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self.patch(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self.patch(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def delete(
         self,
@@ -2010,8 +2054,9 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("DELETE", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout)
+        return self._mutate_dispatch("DELETE", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def delete_json(
         self,
@@ -2022,6 +2067,7 @@ class HttpSession:
         params: dict[str, Any] | None = None,
         cookie: str | None = None,
         timeout: int = 20,
+        allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         return self._send(
@@ -2035,6 +2081,7 @@ class HttpSession:
             cookie=cookie,
             timeout=timeout,
             parse_json=True,
+            allow_duplicate=allow_duplicate,
         )
 
     @staticmethod
@@ -2095,6 +2142,7 @@ class HttpSession:
         max_workers: int = 4,
         timeout: int = 20,
         headers: dict[str, str] | None = None,
+        allow_duplicate: bool = False,
     ) -> list[tuple[int, str]]:
         """Send ordered concurrent POST/PUT/PATCH/DELETE requests and log every result."""
         if not requests_spec:
@@ -2133,6 +2181,12 @@ class HttpSession:
             spec: tuple[str, str, bytes | None, dict[str, str]],
         ) -> tuple[tuple[int, str], urllib.request.Request, list[str]]:
             method, target, body, req_headers = spec
+            if body and not allow_duplicate:
+                payload_hash = hashlib.sha256(body).hexdigest()[:16]
+                if _has_prior_2xx_write(method, target, payload_hash):
+                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already 2xx)", file=sys.stderr)
+                    req = urllib.request.Request(target, headers=req_headers, method=method)
+                    return (200, '{"idempotent_skip": true}'), req, []
             req = urllib.request.Request(target, data=body, headers=req_headers, method=method)
             try:
                 with opener.open(req, timeout=timeout) as resp:
@@ -2148,8 +2202,18 @@ class HttpSession:
                 _record_mutation(method, target, 0, body, repr(e))
                 return (0, f"[ERR] {e}"), req, []
 
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            completed = list(ex.map(_send_one, req_specs))
+        first = _send_one(req_specs[0])
+        first_status = first[0][0]
+        if first_status in (404, 405, 415, 501):
+            print(
+                f"[vnpt_kit WARN] post_many fail-fast: first item returned status={first_status} on {req_specs[0][1]}; "
+                f"stopping remaining {len(req_specs) - 1} items",
+                file=sys.stderr,
+            )
+            completed = [first]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                completed = [first, *list(ex.map(_send_one, req_specs[1:]))]
         import email.message
 
         class _CookieResponse:
