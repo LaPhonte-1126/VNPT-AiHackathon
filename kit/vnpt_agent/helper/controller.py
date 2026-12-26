@@ -280,6 +280,8 @@ def select_turn_decision(
     remaining_sec: float = 540.0,
     step_idx: int = 0,
     plan_pinned: bool = False,
+    xhigh_turns_used: int = 0,
+    xhigh_turn_cap: int = 2,
     medium_turns_used: int = 0,
     medium_turn_cap: int = 8,
     medium_finalize_done: bool = False,
@@ -289,33 +291,63 @@ def select_turn_decision(
     Returns `(model_id, use_pro_effort, force_tool, reasoning_effort, reason)`.
     Policy (API v1.2 §3.8: 200K TPM / 20 RPM shared, split 6:5:4 =>
     v-flash 60M/day 80K TPM 128K ctx, v-swift 50M/day 66.7K TPM 64K ctx,
-    v-pro 40M/day 53.3K TPM 64K ctx):
-    - `v-swift`: routine discovery, deterministic scripts, follow-up GUI actions on known layouts.
-    - `v-flash`: proactively selected when sent prompt reaches `flash_ctx_threshold_chars` (28K chars,
-      reachable below the 11K latency knee) to utilize the largest daily/TPM quota.
-    - `v-pro`: reactive escalation (errors, loops, visual detail, GUI screens/transitions, py_fix)
-      plus bounded, deadline-aware semantic checkpoints (`pro_post_plan`, `pro_finalize`) capped by
-      `pro_turn_cap` and `remaining_sec` to protect both the 40M/day cap and the 540s task deadline.
+    v-pro 40M/day 53.3K TPM 64K ctx; supported efforts on v-pro: low, medium, xhigh):
+    - `v-pro` + `xhigh` (capped by `xhigh_turn_cap`, `remaining_sec >= 180s`): long-term upfront
+      planning (`step_idx == 1` or `2` without plan) and initial `plan`/`policy` synthesis.
+    - `v-pro` + `medium` (capped by `medium_turn_cap`): hard steps (errors, loops, `py_fix`,
+      visual detail, GUI transitions, subsequent `plan`/`policy` synthesis, first `finalize_mode`).
+    - `v-pro` + `low`: routine live GUI screenshot decisions and cooldown turns.
+    - `v-flash` + `low`: long-context turns (`prompt_chars >= flash_ctx_threshold_chars`).
+    - `v-swift` + `low`: routine mechanical execution once the plan is established.
     """
     _ = finalize_mode
     mode = (route_mode or "balanced").strip().lower()
     if mode not in ("pro", "balanced", "swift"):
         mode = "balanced"
 
-    hard_escalate = bool(escalate_next or consecutive_errors >= 2 or unproductive_loop or force_medium_next)
-    proactive_medium = bool(
-        (step_idx == 1 or (step_idx == 2 and not plan_pinned))
+    is_plan_synthesis = (
+        last_tool_name == "pin_fact"
+        and str((last_tool_args or {}).get("key") or "").strip().lower() in ("plan", "policy")
+    )
+    is_initial_plan = step_idx == 1 or (step_idx == 2 and not plan_pinned)
+    is_py_fix = bool(
+        last_tool_name in ("edit_file", "write_file")
+        and consecutive_errors >= 1
+        and str((last_tool_args or {}).get("path", "")).lower().endswith(".py")
+    )
+    is_gui_hard = bool(
+        (saw_image_next and visual_detail_needed)
         or (
-            last_tool_name == "pin_fact"
-            and str((last_tool_args or {}).get("key") or "").strip().lower() in ("plan", "policy")
+            is_gui_surface
+            and last_tool_name is not None
+            and last_tool_name != "extract_vision"
+            and (gui_first_screen or gui_large_diff)
         )
+    )
+    hard_escalate = bool(escalate_next or consecutive_errors >= 2 or unproductive_loop or force_medium_next)
+    proactive_xhigh = bool(is_initial_plan or is_plan_synthesis)
+    proactive_medium = bool(
+        is_initial_plan
+        or is_plan_synthesis
+        or is_py_fix
+        or is_gui_hard
         or (finalize_mode and not medium_finalize_done and remaining_sec >= 90.0)
     )
-    effort = (
-        "medium"
-        if (has_effort_budget and medium_turns_used < medium_turn_cap and (hard_escalate or proactive_medium))
-        else "low"
-    )
+    if (
+        has_effort_budget
+        and remaining_sec >= 180.0
+        and xhigh_turns_used < xhigh_turn_cap
+        and proactive_xhigh
+    ):
+        effort = "xhigh"
+    elif (
+        has_effort_budget
+        and medium_turns_used < medium_turn_cap
+        and (hard_escalate or proactive_medium)
+    ):
+        effort = "medium"
+    else:
+        effort = "low"
 
     if mode == "pro":
         return models["pro"], True, False, effort, "mode_pro"

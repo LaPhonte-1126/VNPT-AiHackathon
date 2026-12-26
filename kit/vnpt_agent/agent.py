@@ -2581,6 +2581,8 @@ class VNPTBuilderAgent(BaseAgent):
         pro_cooldown = 0
         pro_turns_used = 0
         pro_turn_cap = max(0, int(os.environ.get("VNPT_PRO_TURN_CAP", "8") or "8"))
+        xhigh_turns_used = 0
+        xhigh_turn_cap = 2
         medium_turns_used = 0
         medium_turn_cap = 8
         medium_finalize_done = False
@@ -2912,11 +2914,15 @@ class VNPTBuilderAgent(BaseAgent):
                     remaining_sec=rem_sec_now,
                     step_idx=step_idx,
                     plan_pinned=("plan" in ws_index.pin_keys),
+                    xhigh_turns_used=xhigh_turns_used,
+                    xhigh_turn_cap=xhigh_turn_cap,
                     medium_turns_used=medium_turns_used,
                     medium_turn_cap=medium_turn_cap,
                     medium_finalize_done=medium_finalize_done,
                 )
-                if step_effort == "medium":
+                if step_effort == "xhigh":
+                    xhigh_turns_used += 1
+                elif step_effort == "medium":
                     medium_turns_used += 1
                     if finalize_mode:
                         medium_finalize_done = True
@@ -2925,10 +2931,13 @@ class VNPTBuilderAgent(BaseAgent):
                 _step_extra["route"] = _route_reason
                 _step_extra["effort"] = step_effort
                 _step_extra["pro_used"] = pro_turns_used
+                _step_extra["xhigh_used"] = xhigh_turns_used
                 _step_extra["medium_used"] = medium_turns_used
                 _step_extra["est_prompt_chars"] = _sent_prompt_chars
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
+                if step_effort == "xhigh":
+                    llm_cap = min(max(llm_cap, 75.0), max(20.0, rem_sec_now - 30.0))
                 is_gui_surface = bool(has_gui_api or has_x11)
                 if send_messages and send_messages[-1].get("role") == "user":
                     budget_ln = _format_budget_line(
@@ -5140,7 +5149,7 @@ class VNPTBuilderAgent(BaseAgent):
                     chunk_len = 0
                     batches: list[str] = []
                     for ln in transcript_buf:
-                        if chunk and chunk_len + len(ln) + 1 > 32000:
+                        if chunk and chunk_len + len(ln) + 1 > 10000:
                             batches.append("\n".join(chunk))
                             chunk = []
                             chunk_len = 0
@@ -5150,11 +5159,21 @@ class VNPTBuilderAgent(BaseAgent):
                         batches.append("\n".join(chunk))
                     for b_idx, payload in enumerate(batches):
                         prefix = "mkdir -p /tmp/work && " if b_idx == 0 else ""
-                        await self._exec(
-                            environment,
-                            f"{prefix}printf '%s\\n' {shlex.quote(payload)} >> {TRANSCRIPT_PATH}",
-                            timeout_sec=8,
-                        )
+                        quoted = shlex.quote(payload)
+                        if len(quoted) <= 6000:
+                            await self._exec(
+                                environment,
+                                f"{prefix}printf '%s\\n' {quoted} >> {TRANSCRIPT_PATH}",
+                                timeout_sec=10,
+                            )
+                        else:
+                            tmp_tr = "/tmp/work/.tr_append.tmp"
+                            await self._upload_text(environment, tmp_tr, payload + "\n")
+                            await self._exec(
+                                environment,
+                                f"{prefix}cat {shlex.quote(tmp_tr)} >> {TRANSCRIPT_PATH} && rm -f {shlex.quote(tmp_tr)}",
+                                timeout_sec=15,
+                            )
                     transcript_buf.clear()
 
                 if should_finish:
