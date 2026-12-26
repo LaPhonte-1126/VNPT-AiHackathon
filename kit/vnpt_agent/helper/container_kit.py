@@ -570,10 +570,11 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
             ws_root = ET.fromstring(zf.read(target))
             cells: dict[str, Any] = {}
             formulas: dict[str, str] = {}
+            merged_cells = [el.attrib["ref"] for el in ws_root.iter(f"{ns_m}mergeCell") if "ref" in el.attrib]
             max_row = 0
             max_col = 0
             for row_el in ws_root.iter(f"{ns_m}row"):
-                rnum = int(row_el.attrib.get("r", 0) or 0)
+                rnum = int(row_el.attrib["r"]) if row_el.attrib.get("r") else max_row + 1
                 if rnum > max_row:
                     max_row = rnum
                 for c_el in row_el.findall(f"{ns_m}c"):
@@ -608,7 +609,7 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
                             except ValueError:
                                 val = v_el.text
                     cells[ref] = val
-            out[sname] = {"max_row": max_row, "max_col": max_col, "cells": cells, "formulas": formulas}
+            out[sname] = {"max_row": max_row, "max_col": max_col, "cells": cells, "formulas": formulas, "merged_cells": merged_cells}
     return out
 
 

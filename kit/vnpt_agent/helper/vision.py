@@ -212,7 +212,8 @@ async def extract_vision_batch(
         "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
         "và trình bày mọi bảng biểu thành bảng Markdown chuẩn. "
         "QUAN TRỌNG: Đọc theo đúng hình nét trên ảnh — KHÔNG tự sửa dấu thanh hoặc chuẩn hóa tên riêng ít gặp sang từ/tên phổ biến hơn; "
-        "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán."
+        "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán. "
+        "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán."
     )
     if prompt_extra:
         base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"

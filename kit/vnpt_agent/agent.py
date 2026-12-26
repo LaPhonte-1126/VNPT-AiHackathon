@@ -2214,7 +2214,8 @@ class VNPTBuilderAgent(BaseAgent):
                 "      if isinstance(value,list): return any(has_unknown(v) for v in value)\n"
                 "      return isinstance(value,str) and value.lower() in ('null','unknown')\n"
                 "    def empty(value):\n"
-                "      if value is None or isinstance(value,str): return not value\n"
+                "      if value is None: return True\n"
+                "      if isinstance(value,str): return not value.strip()\n"
                 "      if isinstance(value,(dict,list)): return not value or all(empty(v) for v in (value.values() if isinstance(value,dict) else value))\n"
                 "      return False\n"
                 "    result['answer_unknown']=has_unknown(data)\n"
@@ -2260,10 +2261,11 @@ class VNPTBuilderAgent(BaseAgent):
             needs_ocr_audit
             and isinstance(write_audit, dict)
             and write_audit.get("answer_unknown")
-            and write_audit.get("ocr_txt_count", 0) >= 1
         ):
             self._last_ocr_finish_warned = True
-            return False, "CẢNH BÁO OCR TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy đối chiếu lại các giá trị `null`/`unknown` trong `answer.json` với văn bản OCR ở `/tmp/work/ocr/*.txt`.", False, finish_audit_bounces
+            if write_audit.get("ocr_txt_count", 0) >= 1:
+                return False, "CẢNH BÁO OCR TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy đối chiếu lại các giá trị `null`/`unknown` trong `answer.json` với văn bản OCR ở `/tmp/work/ocr/*.txt`.", False, finish_audit_bounces
+            return False, "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy kiểm tra các trường log/bảng/dữ liệu nguồn tạo ra khóa hoặc giá trị literal `null`/`unknown` trong `answer.json`.", False, finish_audit_bounces
         if (
             surface_type in ("x11", "http_gui", "gui_api")
             and gui_write_count == 0
