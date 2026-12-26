@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import atexit
 import csv
+import glob
 import datetime as _dt
 import hashlib
 import http.cookiejar
@@ -37,6 +38,8 @@ from typing import Any
 
 LAST_RECALC_ERRORS: list[str] = []
 MUTATION_LOG_PATH = "/tmp/work/writes.jsonl"
+_ACTIVE_PLAN_CTX = {"plan_key": "", "item_id": ""}
+_PLAN_WORK_DIR = "/tmp/work"
 _MUTATION_LOG_LOCK = threading.Lock()
 _XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#SPILL!", "#CALC!", "#NULL!")
 _CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
@@ -1718,7 +1721,7 @@ sys.excepthook = _pager_excepthook
 atexit.register(_warn_pager)
 
 
-def _record_mutation(
+def _log_write(
     method: str, url: str, status: int, body_bytes: bytes | None, resp_text: str, pairs: list | None = None
 ) -> None:
     m = method.upper()
@@ -1736,6 +1739,10 @@ def _record_mutation(
         "err_preview": "" if ok else re.sub(r"\s+", " ", (resp_text or "")).strip()[:200],
         "response_preview": re.sub(r"\s+", " ", (resp_text or "")).strip()[:120] if ok else "",
     }
+    if _ACTIVE_PLAN_CTX.get("plan_key"):
+        rec["plan_key"] = _ACTIVE_PLAN_CTX["plan_key"]
+    if _ACTIVE_PLAN_CTX.get("item_id"):
+        rec["item_id"] = _ACTIVE_PLAN_CTX["item_id"]
     try:
         log_dir = os.path.dirname(MUTATION_LOG_PATH)
         if log_dir:
@@ -1743,8 +1750,11 @@ def _record_mutation(
         with _MUTATION_LOG_LOCK:
             with open(MUTATION_LOG_PATH, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError:
-        pass
+    except Exception as exc:
+        print(f"[vnpt_kit WARN] writes.jsonl: {exc}", file=sys.stderr)
+
+
+_record_mutation = _log_write
 
 
 def _looks_uncommitted_200(body_text: str, content_type: str = "") -> bool:
@@ -2855,48 +2865,176 @@ def _match(live, want):
 
 
 def save_plan(name, rows):
-    bad = [r for r in rows if not isinstance(r, dict) or "id" not in r or ("skip" not in r and ("baseline" not in r or "target" not in r))]
+    bad = [r for r in rows if not isinstance(r, dict) or "id" not in r or ("skip" not in r and r.get("action") != "skip" and ("baseline" not in r or "target" not in r))]
     if bad:
         raise ValueError(f"save_plan: each row needs id + (baseline,target | skip=reason): {bad[:2]}")
-    return save_state(name, rows)
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip()).strip("._") or "state"
+    items = []
+    for row in rows:
+        item = dict(row)
+        if "status" not in item:
+            item["status"] = "skip" if item.get("skip") or item.get("action") == "skip" else "pending"
+        items.append(item)
+    path = os.path.join(_PLAN_WORK_DIR, safe_key + ".json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    _plan_progress_save(path, {"_vnpt_plan": True, "key": safe_key, "items": items})
+    return path
 
 
-def apply_plan(name, write_fn, read_fn):
+def _plan_progress_save(path, plan):
+    d = os.path.dirname(path)
+    fd, tmp_path = tempfile.mkstemp(prefix=".plan_", suffix=".tmp", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(plan, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def apply_plan(name, write_fn, read_fn=None):
+    global _ACTIVE_PLAN_CTX
     res = {"written": [], "skipped": [], "refused": [], "failed": [], "read_failed": []}
-    for r in load_state(name, []) or []:
-        if r.get("skip"):
-            live = None
-        else:
-            try:
-                live = read_fn(r)
-            except Exception as exc:
-                res["read_failed"].append((r["id"], f"{type(exc).__name__}: {exc}"))
-                continue
-        if not r.get("skip") and live is None and r.get("baseline") is not None:
-            res["read_failed"].append((r["id"], "read_fn returned None; unpack (status, data) from get_json/get helpers"))
-        elif not r.get("skip") and live is not None and not isinstance(live, dict):
-            res["read_failed"].append((r["id"], f"read_fn returned {type(live).__name__}, expected dict"))
-        elif r.get("skip") or _match(live, r["target"]):
-            res["skipped"].append(r["id"])
-        # An explicit baseline=None means the resource is expected to be absent.
-        elif not _match(live, r["baseline"]):
-            res["refused"].append((r["id"], live))
-        else:
-            write_fn(r)
-            try:
-                after = read_fn(r)
-            except Exception as exc:
-                res["read_failed"].append((r["id"], f"{type(exc).__name__}: {exc}"))
-                continue
-            if after is not None and not isinstance(after, dict):
-                res["read_failed"].append((r["id"], f"read_fn returned {type(after).__name__}, expected dict"))
-            elif after is None and r["target"] is not None:
-                res["read_failed"].append((r["id"], "read_fn returned None after write"))
+    safe_key = re.sub(r"[^A-Za-z0-9._-]+", "_", str(name or "").strip()).strip("._") or "state"
+    path = os.path.join(_PLAN_WORK_DIR, safe_key + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            plan = json.load(f)
+    except FileNotFoundError:
+        plan = []
+    wrapped = isinstance(plan, dict) and isinstance(plan.get("items"), list)
+    items = plan["items"] if wrapped else plan
+    if not isinstance(items, list):
+        items = []
+    if wrapped:
+        plan.setdefault("_vnpt_plan", True)
+        plan.setdefault("key", safe_key)
+    total = len(items)
+    for r in items:
+        if not isinstance(r, dict):
+            continue
+        item_id = str(r.get("id", r.get("sku", r.get("code", ""))))
+        status, readback_ok, error = "failed", None, "invalid plan item"
+        failure_stage = "write"
+        prior_ctx = dict(_ACTIVE_PLAN_CTX)
+        _ACTIVE_PLAN_CTX.update({"plan_key": safe_key, "item_id": item_id})
+        try:
+            if "id" not in r:
+                res["failed"].append(None)
+                status, error = "failed", "plan item missing id"
+            elif r.get("skip") or r.get("action") == "skip":
+                res["skipped"].append(r.get("id"))
+                status, error = "skipped", ""
             else:
-                res["written" if _match(after, r["target"]) else "failed"].append(r["id"])
+                live = None
+                if read_fn is not None:
+                    failure_stage = "read"
+                    try:
+                        live = read_fn(r)
+                    except Exception as exc:
+                        raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+                    if live is None and r.get("baseline") is not None:
+                        raise RuntimeError("read_fn returned None before write")
+                    if live is not None and not isinstance(live, dict):
+                        raise RuntimeError(f"read_fn returned {type(live).__name__}, expected dict")
+                    if _match(live, r.get("target")):
+                        res["skipped"].append(r.get("id"))
+                        status, error = "skipped", ""
+                    elif not _match(live, r.get("baseline")):
+                        res["refused"].append((r.get("id"), live))
+                        status, error = "failed", "baseline mismatch"
+                    else:
+                        failure_stage = "write"
+                        write_fn(r)
+                        failure_stage = "read"
+                        try:
+                            after = read_fn(r)
+                        except Exception as exc:
+                            raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+                        if after is not None and not isinstance(after, dict):
+                            res["read_failed"].append((r.get("id"), f"read_fn returned {type(after).__name__}, expected dict"))
+                            status, error = "failed", f"read_fn returned {type(after).__name__}, expected dict"
+                        elif after is None and r.get("target") is not None:
+                            res["read_failed"].append((r.get("id"), "read_fn returned None after write"))
+                            status, error = "failed", "read_fn returned None after write"
+                        else:
+                            readback_ok = _match(after, r.get("target"))
+                        if readback_ok is None:
+                            pass
+                        elif readback_ok:
+                            res["written"].append(r.get("id"))
+                            status, error = "verified", ""
+                        else:
+                            res["failed"].append(r.get("id"))
+                            status, error = "readback_mismatch", "readback did not match target"
+                else:
+                    write_fn(r)
+                    res["written"].append(r.get("id"))
+                    status, error = "written_unverified", ""
+        except Exception as exc:
+            if failure_stage == "read":
+                res["read_failed"].append((r.get("id"), str(exc)))
+            else:
+                res["failed"].append(r.get("id"))
+            error = str(exc)[:160]
+        finally:
+            _ACTIVE_PLAN_CTX.update(prior_ctx)
+            r.update({"status": status, "readback_ok": readback_ok, "error": error})
+            if wrapped:
+                _plan_progress_save(path, plan)
     if res["refused"] or res["failed"] or res["read_failed"]:
         print("[vnpt_kit WARN] apply_plan refused/failed/read_failed:", res["refused"][:5], res["failed"][:5], res["read_failed"][:5], file=sys.stderr)
+    counts = {"verified": 0, "unverified": 0, "pending": 0, "skipped": 0, "failed": 0}
+    for item in items:
+        if isinstance(item, dict):
+            st = item.get("status", "pending")
+            if st == "verified": counts["verified"] += 1
+            elif st in ("written_unverified", "done"): counts["unverified"] += 1
+            elif st == "pending": counts["pending"] += 1
+            elif st in ("skip", "skipped"): counts["skipped"] += 1
+            elif st in ("failed", "readback_mismatch", "error"): counts["failed"] += 1
+    print(f"[PLAN_PROGRESS key={safe_key} total={total} verified={counts['verified']} unverified={counts['unverified']} pending={counts['pending']} skipped={counts['skipped']} failed={counts['failed']}]")
     return res
+
+
+def plan_summary(work_dir: str = "/tmp/work") -> list[dict]:
+    summaries = []
+    for filename in glob.glob(os.path.join(work_dir, "*.json")):
+        if os.path.basename(filename) in ("pager_seen.json", "index.json", "answer.json"):
+            continue
+        try:
+            with open(filename, encoding="utf-8") as f:
+                plan = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(plan, dict) or not isinstance(plan.get("items"), list):
+            continue
+        if not (plan.get("_vnpt_plan") is True or isinstance(plan.get("key"), str)):
+            continue
+        summary = {"key": plan.get("key", os.path.splitext(os.path.basename(filename))[0]), "total": len(plan["items"]), "actionable": 0, "done_verified": 0, "written_unverified": 0, "pending": 0, "skipped": 0, "failed": 0, "pending_ids": []}
+        for idx, item in enumerate(plan["items"], 1):
+            if not isinstance(item, dict):
+                continue
+            st = item.get("status")
+            explicit_skip = bool(item.get("skip")) or item.get("action") == "skip"
+            skip = explicit_skip or st in ("skip", "skipped")
+            if not skip: summary["actionable"] += 1
+            if explicit_skip: summary["skipped"] += 1
+            elif st == "verified": summary["done_verified"] += 1
+            elif st in ("written_unverified", "done"): summary["written_unverified"] += 1
+            elif st in (None, "pending") and not skip: summary["pending"] += 1
+            elif st in ("skip", "skipped"): summary["skipped"] += 1
+            elif st in ("failed", "readback_mismatch", "error"): summary["failed"] += 1
+            if not skip and st in (None, "pending", "failed", "readback_mismatch", "error"):
+                ident = next((item[k] for k in ("id", "sku", "code", "ma", "key", "name") if item.get(k) not in (None, "")), f"#{idx}")
+                summary["pending_ids"].append(str(ident)[:80])
+                summary["pending_ids"] = summary["pending_ids"][:10]
+        summaries.append(summary)
+    return summaries
 
 
 read_csv = read_table
