@@ -108,18 +108,37 @@ async def extract_vision_batch(
     text_blocks: list[str] = []
     errors: list[str] = []
     skipped_paths: list[str] = []
+    coverage: list[dict[str, Any]] = []
     capped_note = ""
+
+    def add_coverage(path: str, status: str, *, page: int | None = None, reason: str = "") -> None:
+        entry: dict[str, Any] = {"path": path, "status": status}
+        if page is not None:
+            entry["page"] = page
+        if reason:
+            entry["reason"] = reason
+        coverage.append(entry)
+
+    def coverage_warning() -> str:
+        missing = [entry for entry in coverage if entry["status"] != "ok"]
+        if not missing:
+            return ""
+        return "[OCR COVERAGE INCOMPLETE] " + json.dumps(missing, ensure_ascii=False, separators=(",", ":"))
+
     for idx_p, p in enumerate(paths):
         if len(items) >= max_items:
             skipped_paths.extend(paths[idx_p:])
+            for skipped in paths[idx_p:]:
+                add_coverage(skipped, "skipped", reason="item_limit")
             break
         if p not in src_stats:
             errors.append(f"=== {p} ===\n(Không tìm thấy tệp `{p}` trong container.)")
+            add_coverage(p, "failed", reason="error:file_not_found")
             continue
         sz, mtime = src_stats[p]
         if p.lower().endswith(".pdf"):
             rem_slots = max_items - len(items)
-            eff_end = min(p_end, p_start + rem_slots - 1)
+            requested_end = p_end
             rc_inf, out_inf, _ = await agent._exec(
                 env,
                 f"pdfinfo {shlex.quote(p)} 2>/dev/null | awk '/^Pages:/{{print $2}}' || true",
@@ -129,8 +148,14 @@ async def extract_vision_batch(
                 total_pg = int(out_inf.strip())
                 if total_pg > 0:
                     if p_start > total_pg:
+                        add_coverage(p, "skipped", reason=f"page_start>{total_pg}")
                         continue
-                    eff_end = min(eff_end, total_pg)
+                    requested_end = min(requested_end, total_pg)
+            limit_end = min(requested_end, p_start + rem_slots - 1)
+            eff_end = limit_end
+            if limit_end < requested_end:
+                for skipped_pg in range(limit_end + 1, requested_end + 1):
+                    add_coverage(p, "skipped", page=skipped_pg, reason="item_limit")
             scan_pages: list[int] = []
             page_numbers = list(range(p_start, eff_end + 1))
             page_text_py = (
@@ -162,9 +187,10 @@ async def extract_vision_batch(
                 page_rc = int(page_result.get("rc", 1) or 0)
                 if page_rc == 0 and len("".join(clean_txt.split())) >= 100 and clean_txt.count("\ufffd") <= 3:
                     text_blocks.append(f"=== {p} (trang {pg_num}, pdftotext) ===\n{clean_txt}")
+                    add_coverage(p, "ok", page=pg_num, reason="pdftotext")
                 else:
                     scan_pages.append(pg_num)
-            if eff_end < p_end and not scan_pages:
+            if eff_end < requested_end and not scan_pages:
                 capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
             if not scan_pages:
                 continue
@@ -178,23 +204,26 @@ async def extract_vision_batch(
             imgs = sorted(ln.strip() for ln in out_pdf.splitlines() if ln.strip().endswith((".png", ".jpg", ".jpeg")))
             if not imgs:
                 errors.append(f"=== {p} ===\n(Lỗi chuyển PDF sang ảnh rc={rc_pdf}: {(err_pdf or out_pdf)[:200]})")
+                for pg_num in scan_pages:
+                    add_coverage(p, "failed", page=pg_num, reason=f"error:pdftoppm_rc_{rc_pdf}")
                 continue
-            if rc_pdf != 0:
-                errors.append(
-                    f"=== {p} ===\n(Cảnh báo: pdftoppm chỉ kết xuất được {len(imgs)} trang nhưng thoát với rc={rc_pdf}; có thể thiếu trang: {(err_pdf or '')[:200]})"
-                )
-            base_pg = min(scan_pages)
-            scan_set = set(scan_pages)
-            for idx_pg, img_p in enumerate(imgs):
-                pg_num = base_pg + idx_pg
-                if pg_num not in scan_set:
+            page_images: dict[int, str] = {}
+            for img_p in imgs:
+                match = re.search(r"-(\d+)\.(?:png|jpe?g)$", img_p, re.IGNORECASE)
+                if match:
+                    page_images[int(match.group(1))] = img_p
+            for pg_num in scan_pages:
+                img_p = page_images.get(pg_num)
+                if img_p is None:
+                    add_coverage(p, "failed", page=pg_num, reason=f"error:page_image_missing_rc_{rc_pdf}")
                     continue
                 if len(items) >= max_items:
                     skipped_paths.append(f"{p}#p{pg_num}")
+                    add_coverage(p, "skipped", page=pg_num, reason="item_limit")
                     break
                 label = f"{p} (trang {pg_num})"
                 items.append((label, img_p, (f"{p}#p{pg_num}", sz, mtime, high_precision, prompt_hash)))
-            if eff_end < p_end:
+            if eff_end < requested_end:
                 capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
         else:
             items.append((p, p, (p, sz, mtime, high_precision, prompt_hash)))
@@ -203,9 +232,12 @@ async def extract_vision_batch(
         capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
 
     if not items:
+        warning = coverage_warning()
         if text_blocks:
-            return "\n\n".join(text_blocks + errors) + capped_note, True, 0, 0
-        return "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất.", False, 0, 0
+            result = "\n\n".join(text_blocks + errors) + capped_note
+            return result + ("\n\n" + warning if warning else ""), True, 0, 0
+        result = "\n\n".join(errors) or "Không có ảnh hợp lệ để trích xuất."
+        return result + ("\n\n" + warning if warning else ""), False, 0, 0
 
     vision_model = models["pro"] if high_precision else models["swift"]
     base_prompt = (
@@ -221,7 +253,7 @@ async def extract_vision_batch(
     sem = asyncio.Semaphore(3)
     t_vis_start = time.monotonic()
 
-    async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool]:
+    async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool, str, str]:
         tier_tag = "v-pro" if ckey[3] else "v-swift"
         f_key = (ckey[0], ckey[1], ckey[2])
         prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
@@ -233,6 +265,8 @@ async def extract_vision_batch(
                 0,
                 0,
                 True,
+                "ok",
+                "cache",
             )
         if not force_reocr and prev_any is not None and prev_any[0]:
             cached_txt, saved_p = prev_any[1], prev_any[2]
@@ -242,6 +276,8 @@ async def extract_vision_batch(
                 0,
                 0,
                 True,
+                "ok",
+                "cache",
             )
         if force_reocr and prev_any is not None and prev_any[0]:
             prev_txt, saved_p = prev_any[1], prev_any[2]
@@ -261,15 +297,18 @@ async def extract_vision_batch(
                     0,
                     0,
                     True,
+                    "ok",
+                    "cache",
                 )
         async with sem:
             data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
             if not data_url:
-                return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False
+                return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False, "failed", "error:image_read"
             candidates = [vision_model]
             if models.get("swift") and models["swift"] != vision_model:
                 candidates.append(models["swift"])
             last_err = ""
+            last_was_rate_limited = False
             for cand_m in candidates:
                 kwargs: dict[str, Any] = {
                     "model": cand_m,
@@ -360,10 +399,15 @@ async def extract_vision_batch(
                         if ws_index is not None and saved_p:
                             ws_index.record_ocr_file(ckey[0], saved_p)
                         save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
-                        return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True
+                        return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True, "ok", ""
                     except Exception as exc:
                         last_err = f"{type(exc).__name__}: {exc}"
-                        is_rl = isinstance(exc, RateLimitError) or "429" in last_err
+                        is_rl = (
+                            isinstance(exc, RateLimitError)
+                            or (isinstance(exc, APIStatusError) and exc.status_code == 429)
+                            or "429" in last_err
+                        )
+                        last_was_rate_limited = is_rl
                         is_5xx = isinstance(exc, InternalServerError) or (
                             isinstance(exc, APIStatusError) and exc.status_code in (429, 500, 502, 503, 504)
                         )
@@ -371,19 +415,25 @@ async def extract_vision_batch(
                             await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
                             continue
                         break
-            return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False
+            reason = "rate_limited:429" if last_err and last_was_rate_limited else (
+                "timeout" if "TimeoutError" in last_err or "timed out" in last_err.lower() else "error:vision"
+            )
+            return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False, "rate_limited" if last_was_rate_limited else "failed", reason
 
     results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
     blocks = list(text_blocks) + list(errors)
     total_pt = 0
     total_ct = 0
     any_ok = False
-    for blk, pt, ct, ok_i in results:
+    for (_label, _img_path, ckey), (blk, pt, ct, ok_i, status, reason) in zip(items, results):
         blocks.append(blk)
         total_pt += pt
         total_ct += ct
         if ok_i:
             any_ok = True
+        src_key = ckey[0]
+        page_match = re.search(r"#p(\d+)$", src_key)
+        add_coverage(src_key[:page_match.start()] if page_match else src_key, status, page=int(page_match.group(1)) if page_match else None, reason=reason)
     merged = "\n\n".join(blocks) + capped_note
     index_state = getattr(agent, "_ocr_index_state", None)
     if not isinstance(index_state, dict):
@@ -398,7 +448,7 @@ async def extract_vision_batch(
                 if m_page:
                     src_path, page = src_key[:m_page.start()], int(m_page.group(1))
                 _merge_ocr_index(idx, src_path, page, saved_p, src_key, "ocr", "v-pro" if is_pro else "v-swift", len(content))
-    for (label, _img_path, ckey), (blk, _pt, _ct, ok_i) in zip(items, results):
+    for (label, _img_path, ckey), (blk, _pt, _ct, ok_i, _status, _reason) in zip(items, results):
         if not ok_i:
             continue
         cached = vision_cache.get(ckey)
@@ -434,6 +484,9 @@ async def extract_vision_batch(
                 pass
 
     if len(merged) <= 5500:
+        warning = coverage_warning()
+        if warning:
+            merged += "\n\n" + warning
         await _save_ocr_index()
         return merged, any_ok, total_pt, total_ct
 
@@ -457,7 +510,7 @@ async def extract_vision_batch(
         summary_rows.append(
             f"| pdftotext ({len(text_blocks)} trang) | {len(tb_raw)} ký tự / {tb_raw.count(chr(10)) + 1} dòng | `{tb_path}` | {tb_snip} |"
         )
-    for (lbl, _ip, ck), (blk, _pt, _ct, ok_i) in zip(items, results):
+    for (lbl, _ip, ck), (blk, _pt, _ct, ok_i, _status, _reason) in zip(items, results):
         if not ok_i:
             err_blocks.append(blk)
             continue
@@ -486,5 +539,8 @@ async def extract_vision_batch(
     )
     if err_blocks:
         header += "\n\n" + "\n\n".join(err_blocks)
+    warning = coverage_warning()
+    if warning:
+        header += "\n\n" + warning
     await _save_ocr_index()
     return header + capped_note, any_ok, total_pt, total_ct
