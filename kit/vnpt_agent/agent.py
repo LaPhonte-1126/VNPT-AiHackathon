@@ -232,7 +232,11 @@ def _incomplete_plan_msg(plan_states: dict[str, dict[str, Any]] | None) -> str |
                 f"{key}: done_verified={int(state.get('done_verified', 0) or 0)}/{actionable}, "
                 f"pending={pending}, failed={failed}, pending_ids={list(ids)}"
             )
-    return "Kế hoạch còn mục cần xử lý: " + "; ".join(items) + ". Hoàn tất hoặc cập nhật trạng thái rồi mới chốt." if items else None
+    return (
+        "Kế hoạch còn mục cần xử lý: " + "; ".join(items)
+        + ". Hoàn tất hoặc cập nhật trạng thái; nếu ghi trực tiếp không dùng `apply_plan`, hãy xác minh read-back trước khi chốt."
+        if items else None
+    )
 
 
 def _build_writes_stat_py(since_line: int) -> str:
@@ -1896,8 +1900,10 @@ class VNPTBuilderAgent(BaseAgent):
         import_blk = check_missing_python_imports(code, ws_index.missing_packages)
         if import_blk:
             ws_index.record_action(step_idx, "exec_python blocked (missing import)")
+            known_missing = set(ws_index.missing_packages)
             for missing_module in re.findall(r"`([A-Za-z_][A-Za-z0-9_]*)`", import_blk.split(". ", 1)[0]):
-                ws_index.record_dead_probe(f"missing_import:{missing_module}", "không có trong container")
+                if missing_module not in known_missing:
+                    ws_index.record_dead_probe(f"missing_import:{missing_module}", "không có trong container")
             return import_blk, False, True, cmd_counter, mutations_line_count
         if await self._is_protected_in_container(env, save_as):
             return (
@@ -1934,7 +1940,7 @@ class VNPTBuilderAgent(BaseAgent):
             "if [ \"$__rc\" != \"0\" ]; then find /tmp/work /tmp/work/cache -maxdepth 1 -name '*.json' -printf 'CACHE=%p (%sB)\\n' 2>/dev/null | sort | head -n 10; fi; "
             "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._check_out()' 2>/dev/null || true; "
             f"python3 -c {shlex.quote(mut_py)} 2>/dev/null || true; "
-            "python3 -c 'import json, vnpt_kit; _vnpt_plans=vnpt_kit.plan_summary(\"/tmp/work\"); print(\"PLANS=\"+json.dumps(_vnpt_plans,ensure_ascii=False,separators=(\",\",\":\")))' 2>/dev/null || echo 'PLANS=[]'; "
+            "PYTHONPATH=/tmp python3 -c 'import json, vnpt_kit; print(\"PLANS=\"+json.dumps(vnpt_kit.plan_summary(\"/tmp/work\"),ensure_ascii=False,separators=(\",\",\":\")))' 2>/dev/null || echo 'PLANS=[]'; "
             "exit \"$__rc\""
         )
         rc, out, err = await self._exec(env, run_cmd, timeout_sec=tsec)
@@ -1985,7 +1991,8 @@ class VNPTBuilderAgent(BaseAgent):
             real_out_paths = [x.split(" (", 1)[0].strip() for x in out_files if x.strip()]
             ws_index.sync_real_files(real_out_paths, step_idx)
             for path in real_out_paths:
-                ws_index.record_output_file(path, f"written b{step_idx}")
+                if path not in ws_index.output_files or _is_output_write_call("exec_python", args):
+                    ws_index.record_output_file(path, f"written b{step_idx}")
 
         new_mut_count = mutations_line_count
         if parsed_total_lines is not None and parsed_total_lines > new_mut_count:
@@ -3044,7 +3051,7 @@ class VNPTBuilderAgent(BaseAgent):
                 if _full_trace_path is not None:
                     manifest = []
                     receipt_markers = ("[biên lai:", "[tool output cũ đã rút gọn", "[tổng hợp ", "[đã gộp]")
-                    for idx, item in enumerate(view_messages[:60]):
+                    for idx, item in enumerate(send_messages[:60]):
                         content = item.get("content")
                         if isinstance(content, str):
                             content_text = content
@@ -3069,7 +3076,12 @@ class VNPTBuilderAgent(BaseAgent):
                         "windowed": bool(view_messages is not messages),
                         "dropped_msgs": max(0, len(messages) - len(view_messages)),
                         "transient_chars": len(transient_block),
-                        "state_block": idx_block[:2000],
+                        "state_block": re.sub(
+                            r"(?i)(cookie|authorization|api[_-]?key|token|password|session)\s*[:=]\s*[^\s,;\"']+",
+                            r"\1=<redacted>",
+                            idx_block[:2000],
+                        ),
+                        "attached_chars": len(transient_block),
                         "msg_manifest": manifest,
                     }
                 last_sent_view_ids = {id(m) for m in view_messages}
@@ -3468,9 +3480,11 @@ class VNPTBuilderAgent(BaseAgent):
                     _plan_block = None
                     _plan_msg = _incomplete_plan_msg(ws_index.plan_states)
                     _plan_sig = json.dumps(ws_index.plan_states, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                    _exec_uses_apply_plan = fn_name == "exec_python" and "apply_plan(" in str(args.get("code") or "")
                     if (
                         fn_name in ("write_file", "edit_file", "exec_python", "run_bash")
                         and _is_answer_json_write_call(fn_name, args)
+                        and not _exec_uses_apply_plan
                         and not finalize_mode
                         and rem_sec_now >= 45.0
                         and _plan_msg
