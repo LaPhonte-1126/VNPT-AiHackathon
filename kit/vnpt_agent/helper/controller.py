@@ -272,18 +272,25 @@ def select_turn_decision(
     gui_first_screen: bool = False,
     gui_large_diff: bool = False,
     prompt_chars: int = 0,
-    flash_ctx_threshold_chars: int = 44000,
+    flash_ctx_threshold_chars: int = 28000,
     has_effort_budget: bool = True,
     force_medium_next: bool = False,
+    pro_turns_used: int = 0,
+    pro_turn_cap: int = 8,
+    remaining_sec: float = 540.0,
 ) -> tuple[str, bool, bool, str, str]:
     """Single source of truth for per-turn model AND reasoning effort selection.
 
     Returns `(model_id, use_pro_effort, force_tool, reasoning_effort, reason)`.
-    Policy (all 3 models share equal 150M/day quota; gateway adds ~10s spikes per turn):
+    Policy (API v1.2 §3.8: 200K TPM / 20 RPM shared, split 6:5:4 =>
+    v-flash 60M/day 80K TPM 128K ctx, v-swift 50M/day 66.7K TPM 64K ctx,
+    v-pro 40M/day 53.3K TPM 64K ctx):
     - `v-swift`: routine discovery, deterministic scripts, follow-up GUI actions on known layouts.
-    - `v-flash`: proactively selected when sent prompt is large (leverages 128K window).
-    - `v-pro`: targeted escalation on errors, loops, visual detail, first GUI screen / large
-      layout transitions, code edits after failure, or explicit `gui_prefer_pro` / `pro` mode.
+    - `v-flash`: proactively selected when sent prompt reaches `flash_ctx_threshold_chars` (28K chars,
+      reachable below the 11K latency knee) to utilize the largest daily/TPM quota.
+    - `v-pro`: reactive escalation (errors, loops, visual detail, GUI screens/transitions, py_fix)
+      plus bounded, deadline-aware semantic checkpoints (`pro_post_plan`, `pro_finalize`) capped by
+      `pro_turn_cap` and `remaining_sec` to protect both the 40M/day cap and the 540s task deadline.
     """
     _ = finalize_mode
     mode = (route_mode or "balanced").strip().lower()
@@ -326,6 +333,21 @@ def select_turn_decision(
         lp = str((last_tool_args or {}).get("path", "")).lower()
         if lp.endswith(".py"):
             pro_reason = "py_fix"
+    elif (
+        last_tool_name == "pin_fact"
+        and str((last_tool_args or {}).get("key") or "").strip().lower() in ("plan", "policy")
+        and pro_turns_used < pro_turn_cap
+        and remaining_sec >= 75.0
+    ):
+        # Bounded semantic checkpoint: synthesize strategy/script with v-pro (effort=low)
+        # immediately after pinning rules/plan, subject to cap & deadline guard.
+        pro_reason = "pro_post_plan"
+    elif (
+        finalize_mode
+        and pro_turns_used < pro_turn_cap
+        and remaining_sec >= 45.0
+    ):
+        pro_reason = "pro_finalize"
 
     if pro_reason:
         return models["pro"], True, False, effort, pro_reason

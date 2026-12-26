@@ -9,6 +9,7 @@ kit/.venv/
 kit/build/
 kit/*.egg-info/
 kit/jobs/
+kit/jobs_ref/
 kit/tasks/
 kit/track2/
 kit/CHECKSUMS.json

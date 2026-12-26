@@ -96,6 +96,7 @@ Kiểm tra kết nối bằng: `track2 doctor`.
 
 - **Bắt buộc dùng `AsyncOpenAI`** (nhiều nhiệm vụ chạy song song trong cùng một tiến trình; lời gọi đồng bộ sẽ block).
 - Khi chạy bằng `track2`, harness lấy URL và API key từ `self.model_connection` (`resolved_base_url`, `api_key`) và danh sách model từ `os.environ["VNPTAI_MODELS"]`.
-- **Timeout mỗi nhiệm vụ: tối đa 10 phút.** Khuyến nghị `timeout=120, max_retries=2` (một lời gọi có thể kéo dài tới 6 phút).
+- **Hạn mức API v1.2 (24/12/2026, mục 3.8):** `200.000` token/phút và **`20` yêu cầu/phút** tính chung; phân bổ `6:5:4` (`V Flash`: `80.000`/phút · `60M`/ngày, `V Swift`: `66.700`/phút · `50M`/ngày, `V Pro`: `53.300`/phút · `40M`/ngày). Khi gặp `429`, bắt `openai.RateLimitError` và chờ sang phút kế tiếp.
+- **Mặc định an toàn:** `timeout=120, max_retries=2` (một lời gọi có thể kéo dài tới 6 phút).
 - **Bắt lỗi trong harness:** `try/except openai.APIError` để tự retry, rút gọn ngữ cảnh hoặc fallback model — **nhiệm vụ bị crash harness nhận 0 điểm**.
 - **Hỗ trợ kỹ thuật BTC:** `vnptai@vnpt.vn` hoặc `088 956 1166` (gửi kèm thời điểm, tên model, mã HTTP, nội dung `error`, `id` phản hồi — tuyệt đối không gửi API key).

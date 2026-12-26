@@ -94,6 +94,8 @@ def _error_hint(combined: str) -> str:
         return "\nGỢI Ý `extract_vision`: `extract_vision` là **tool gọi trực tiếp của agent** (không phải module Python trong container) — hãy gọi tool `extract_vision(paths=[...])` trực tiếp thay vì import."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
         return f"\nGỢI Ý `vnpt_kit`: hàm có sẵn (tự sinh từ mã nguồn) gồm {_vnpt_kit_api_summary()}."
+    if any(k in cl for k in ("status=501", "không có thao tác này", "không có tài nguyên này")):
+        return "\nGỢI Ý API: endpoint vừa gọi không tồn tại/chưa hỗ trợ — dừng đoán đường dẫn REST; kiểm tra form HTML thật (`http_forms`) hoặc handler trong JS trước khi ghi."
     return ""
 
 

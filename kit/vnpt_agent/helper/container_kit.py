@@ -1411,7 +1411,9 @@ class CookieDict(dict):
 class HttpSession:
     """Stateful HTTP client keeping CookieJar across login/CSRF/POST/PUT/PATCH/DELETE steps."""
 
-    def __init__(self, cookie: Any = None, base_url: str = "") -> None:
+    def __init__(self, cookie: Any = None, base_url: str = "", cookies: Any = None) -> None:
+        if cookie is None and cookies is not None:
+            cookie = cookies
         self.cj = http.cookiejar.CookieJar()
         self.default_cookie: str | None = None
         self.base_url: str = self._normalize_base_url(base_url)
@@ -1919,6 +1921,41 @@ class HttpSession:
     def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
         """Delegate to module-level extract_tables(html_text)."""
         return extract_tables(html_text)
+
+    def get_many(
+        self,
+        urls: list[str],
+        max_workers: int = 6,
+        timeout: int = 15,
+        headers: dict[str, str] | None = None,
+    ) -> list[tuple[int, str]]:
+        """Fetch multiple URLs concurrently using a thread-safe Cookie header snapshot."""
+        if not urls:
+            return []
+        from concurrent.futures import ThreadPoolExecutor
+
+        resolved = [self._resolve_url(u) for u in urls]
+        # Build Cookie header snapshot per target URL on the calling thread to avoid cross-host/path leakage.
+        req_specs = [
+            (u, self._build_headers(u, extra=headers, cookie=self._merge_cookie_header(u, self.default_cookie)))
+            for u in resolved
+        ]
+        workers = max(1, min(int(max_workers or 6), 12, len(req_specs)))
+
+        def _fetch_one(spec: tuple[str, dict[str, str]]) -> tuple[int, str]:
+            target, req_hdr = spec
+            req = urllib.request.Request(target, headers=req_hdr, method="GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace") if getattr(e, "fp", None) else str(e)
+                return int(e.code), body
+            except Exception as e:
+                return 0, f"[ERR] {e}"
+
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            return list(ex.map(_fetch_one, req_specs))
 
     def get_all_pages(
         self,

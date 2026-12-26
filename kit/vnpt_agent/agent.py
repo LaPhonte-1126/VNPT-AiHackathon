@@ -353,7 +353,11 @@ class VNPTBuilderAgent(BaseAgent):
         try:
             parent = str(pathlib.PurePosixPath(remote_path).parent)
             if parent and parent != ".":
-                await env.exec(f"mkdir -p {shlex.quote(parent)}", cwd="/app", timeout_sec=15)
+                rc_mk, _, err_mk = await self._exec(env, f"mkdir -p {shlex.quote(parent)}", timeout_sec=45)
+                if rc_mk == 124:
+                    rc_mk, _, err_mk = await self._exec(env, f"mkdir -p {shlex.quote(parent)}", timeout_sec=45)
+                if rc_mk != 0:
+                    raise RuntimeError(f"mkdir -p {parent} failed (rc={rc_mk}): {(err_mk or '')[:200]}")
             await env.upload_file(local_path, remote_path)
         finally:
             local_path.unlink(missing_ok=True)
@@ -1278,12 +1282,19 @@ class VNPTBuilderAgent(BaseAgent):
                     kwargs["messages"] = working_messages
                 if attempt >= max_attempts - 1:
                     raise
-                delay = RATE_LIMIT_BACKOFF_SEC[attempt] if isinstance(e, RateLimitError) else (1.5 * (2 ** min(attempt, 3)))
+                if isinstance(e, RateLimitError):
+                    # API v1.2 §3.8: 20 RPM / 200K TPM reset per minute; wait past the minute boundary.
+                    delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
+                else:
+                    delay = 1.5 * (2 ** min(attempt, 3))
                 await asyncio.sleep(delay + random.uniform(0.2, 1.0))
             except APIStatusError as e:
                 last_exc = e
                 if e.status_code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                    delay = RATE_LIMIT_BACKOFF_SEC[attempt] if e.status_code == 429 else (1.5 * (2 ** min(attempt, 3)))
+                    if e.status_code == 429:
+                        delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0)))
+                    else:
+                        delay = 1.5 * (2 ** min(attempt, 3))
                     await asyncio.sleep(delay + random.uniform(0.2, 1.0))
                     continue
                 raise
@@ -1816,9 +1827,11 @@ class VNPTBuilderAgent(BaseAgent):
         tsec = _cap_timeout(args.get("timeout_sec"), remaining_sec, default=min(45, cap), hard_cap=cap)
         sentinel = "___VNPT_EXEC_META___"
         mut_py = _build_writes_stat_py(mutations_line_count)
+        inner_tsec = max(5, tsec - 3)
         run_cmd = (
             "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._snap_out()' 2>/dev/null || true; "
-            f"PYTHONPATH=/tmp python3 {shlex.quote(save_as)}; __rc=$?; "
+            f"timeout -k 3 {inner_tsec} env PYTHONPATH=/tmp python3 {shlex.quote(save_as)}; __rc=$?; "
+            "if [ \"$__rc\" = \"137\" ]; then __rc=124; fi; "
             f"printf '\\n{sentinel}\\nRC=%s\\n' \"$__rc\"; "
             "find /app/output -type f -printf '%p (%sB)\\n' 2>/dev/null | sort | head -n 12 | sed 's/^/OUT=/'; "
             "PYTHONPATH=/tmp python3 -c 'import vnpt_kit; vnpt_kit._check_out()' 2>/dev/null || true; "
@@ -2218,6 +2231,10 @@ class VNPTBuilderAgent(BaseAgent):
         models = _pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
         route_mode = os.environ.get("VNPT_ROUTE_MODE", "balanced").strip().lower()
 
+        _full_trace_on = os.environ.get("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes")
+        _full_trace_path = (self.logs_dir / "trace_full.jsonl") if _full_trace_on else None
+        if _full_trace_path is not None:
+            _full_trace_path.parent.mkdir(parents=True, exist_ok=True)
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=1)
         traj = TrajectoryWriter(self.logs_dir, self.name(), self.version(), models["pro" if route_mode == "pro" else "swift"])
         transcript_buf: list[str] = []
@@ -2462,6 +2479,8 @@ class VNPTBuilderAgent(BaseAgent):
         saw_image_next = False
         force_medium_next = False
         pro_cooldown = 0
+        pro_turns_used = 0
+        pro_turn_cap = max(0, int(os.environ.get("VNPT_PRO_TURN_CAP", "8") or "8"))
         finish_audit_bounces = 0
         gui_zero_write_warned = False
         biz_zero_write_warned = False
@@ -2774,8 +2793,16 @@ class VNPTBuilderAgent(BaseAgent):
                     prompt_chars=_sent_prompt_chars,
                     has_effort_budget=_has_effort_budget,
                     force_medium_next=_force_med_before_clear,
+                    pro_turns_used=pro_turns_used,
+                    pro_turn_cap=pro_turn_cap,
+                    remaining_sec=rem_sec_now,
                 )
+                if active_model == models["pro"]:
+                    pro_turns_used += 1
                 _step_extra["route"] = _route_reason
+                _step_extra["effort"] = step_effort
+                _step_extra["pro_used"] = pro_turns_used
+                _step_extra["est_prompt_chars"] = _sent_prompt_chars
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
                 is_gui_surface = bool(has_gui_api or has_x11)
@@ -4771,6 +4798,29 @@ class VNPTBuilderAgent(BaseAgent):
 
                 _turn_total_sec = time.monotonic() - step_t0
                 _step_extra["tool_sec"] = round(max(0.0, _turn_total_sec - float(_step_extra.get("llm_sec") or 0.0)), 2)
+                if _full_trace_path is not None:
+                    try:
+                        _rc_txt = getattr(msg, "reasoning_content", None)
+                        _ft_rec = {
+                            "step_id": traj.next_step_id(),
+                            "model_name": active_model,
+                            "response_id": resp_id,
+                            "reasoning_content": _rc_txt,
+                            "message": msg.content or "",
+                            "tool_calls": traj_tcs,
+                            "observations_full": [
+                                str(m.get("content") or "")
+                                for m in messages[_turn_msg_start:]
+                                if m.get("role") == "tool"
+                            ],
+                            "prompt_tokens": pt,
+                            "completion_tokens": ct,
+                            "extra": _step_extra,
+                        }
+                        with _full_trace_path.open("a", encoding="utf-8") as _ftf:
+                            _ftf.write(json.dumps(_ft_rec, ensure_ascii=False) + "\n")
+                    except Exception:
+                        pass
                 traj.add_step(
                     source="agent",
                     model_name=active_model,
@@ -4912,6 +4962,24 @@ class VNPTBuilderAgent(BaseAgent):
                 if should_finish:
                     break
         finally:
+            if _full_trace_path is not None:
+                try:
+                    _wd = self.logs_dir / "work_dump"
+                    _wd.mkdir(parents=True, exist_ok=True)
+                    _dump_py = (
+                        "import glob,json,os;"
+                        "rd=lambda p:open(p,'r',encoding='utf-8',errors='replace').read() if os.path.isfile(p) else None;"
+                        "res={p:rd(p) for p in ['/tmp/work/writes.jsonl','/tmp/work/history.jsonl']};"
+                        "res['_scripts']={p:(rd(p) or '')[:20000] for p in sorted(glob.glob('/tmp/*.py')+glob.glob('/tmp/work/*.py'))[:12] if os.path.isfile(p) and os.path.basename(p)!='vnpt_kit.py'};"
+                        "print(json.dumps(res,ensure_ascii=False))"
+                    )
+                    _dump_cmd = f"python3 -c {shlex.quote(_dump_py)}"
+                    _rc_d, _out_d, _ = await self._exec(environment, _dump_cmd, timeout_sec=15)
+                    if _rc_d == 0 and _out_d.strip():
+                        _dobj = json.loads(_out_d.strip().splitlines()[-1])
+                        (_wd / "work_dump.json").write_text(json.dumps(_dobj, ensure_ascii=False, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
             try:
                 await self._cleanup_bg_jobs(environment, bg_jobs)
             except Exception:

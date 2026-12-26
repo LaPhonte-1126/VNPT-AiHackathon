@@ -6,13 +6,14 @@ non-immutable tool outputs into compact typed receipts instead of blind mid-line
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Any
 
 from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shrink_tool_call_args
 
 # VNPT gateway measured knee: <12K tokens p50=5.33s vs 12-20K p50=11.39s.
-TARGET_PROMPT_TOKENS = 11_000
+TARGET_PROMPT_TOKENS = max(6_000, int(os.environ.get("VNPT_TARGET_PROMPT_TOKENS", "11000") or "11000"))
 _SAVED_PATH_RE = re.compile(r"(/tmp/work/(?:outputs|ocr|jobs)/[A-Za-z0-9._-]+)")
 _EXIT_CODE_RE = re.compile(r"^exit_code=(-?\d+)")
 _ERR_EXIT_RE = re.compile(r"\b(?:exit_code|rc)\s*=\s*-?[1-9]\d*\b", re.I)
@@ -525,8 +526,8 @@ def compact_with_budget(
                     fn["arguments"] = new_arg
                     compacted_chars += len(old_arg) - len(new_arg)
 
-    if pressure < 0.78 and len(messages) <= 44:
-        if pressure >= 0.75:
+    if pressure < 0.88 and len(messages) <= 44:
+        if pressure >= 0.84:
             before_chars = _estimate_chars(messages)
             budget.last_rollup_count = _rollup_old_receipts(
                 messages, end_idx=max(2, len(messages) - 4), immutable_indices=immutable, tc_lookup=tc_lookup

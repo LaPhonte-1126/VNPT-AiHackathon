@@ -339,23 +339,24 @@ def build_system_prompt(
 ) -> str:
     """Build a lean, surface-aware system prompt to avoid sending unused rules every step."""
     kit_lines = [
-        "5. **`/tmp/vnpt_kit.py`** (thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
-        "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
+        "5. **Hàm Python trong `/tmp/vnpt_kit.py`** (CHỈ gọi bên trong `exec_python`, KHÔNG phải tool trực tiếp — cấm gọi `read_pdf`/`read_xlsx_sheets` làm tool; thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
+        "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`→`list[dict]`, `read_xlsx_sheets`→`dict[sheet->{headers,rows}]` (KHÔNG slice trực tiếp như list), `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
         "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `strip_vn_accents`, `match_vn_entity(text,cands)`, `detect_vn_encoding`, `auto_decode_vn(s)->(text,enc)`, `tcvn3_to_unicode`, `vni_to_unicode`.",
         "   - Trạng thái: `save_state(key, obj)`, `load_state(key, default=None)`, `load_session(path='/app/.session')->HttpSession`.",
     ]
     if has_web_api:
         kit_lines.append(
             "   - Web/HTML: `http_forms(html)` (`fields`, không `inputs`), `extract_tables(html)` (dòng là `dict`), "
-            "`HttpSession.from_session_file('/app/.session')` (tắt `from_session`, `.cookies`/`.cookies.get_dict()`, tự kế thừa `base_url`; "
+            "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
             "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
+            "`get_many(urls, max_workers=6)` tải song song nhiều trang; "
             "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
         )
     parts = [
         "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
         "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
         "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** gom đủ nguồn rồi ghim 1 lần (hàng đợi `N` mục + chuỗi mẫu + điều kiện xong). Đọc nguồn xong ghim `key='policy'` 1 lần, không đọc lại.\n"
-        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm.",
+        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (lưu `/tmp/work/plan.json`, nhiều mục lưu `/tmp/work/checklist.json` mặc định `\"pending\"`) → (3) ghi batch + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
     ]
     if has_docs_or_images:
@@ -372,7 +373,7 @@ def build_system_prompt(
     if has_parallel:
         ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
     if has_web_api:
-        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; timeout ghi thì `GET` kiểm tra trước.")
+        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra form HTML (`http_forms`) hoặc handler JS; timeout ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
         ops.append("- Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt). Bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết.")
