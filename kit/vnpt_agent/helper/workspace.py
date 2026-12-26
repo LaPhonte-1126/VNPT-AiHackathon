@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import difflib
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from .config import URL_RE
 from .guards import _is_soft_html_or_api_error
@@ -24,6 +26,155 @@ class WorkspaceIndex:
     env_hint: str = ""
     ledger: list[str] = field(default_factory=list)
     app_files: list[str] = field(default_factory=list)
+    missing_packages: list[str] = field(default_factory=list)
+    verified_endpoints: dict[str, dict[str, Any]] = field(default_factory=dict)
+    schemas: dict[str, str] = field(default_factory=dict)
+    dead_probes: dict[str, str] = field(default_factory=dict)
+    pin_summaries: dict[str, str] = field(default_factory=dict)
+    plan_states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    output_files: dict[str, str] = field(default_factory=dict)
+
+    def set_missing_packages(self, pkgs: list[str]) -> None:
+        self.missing_packages = list(dict.fromkeys(str(p).strip() for p in pkgs if str(p).strip()))
+
+    @staticmethod
+    def _canonical_endpoint(method: str, url: str) -> str:
+        method = (method or "GET").strip().upper()
+        raw = (url or "").strip()
+        if not raw:
+            return f"{method} /"
+        parts = urlsplit(raw)
+        path = parts.path or "/"
+        keep = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k.lower() in {"m", "action"}]
+        query = "&".join(f"{k}={v}" if v else k for k, v in keep)
+        target = urlunsplit((parts.scheme, parts.netloc, path, query, "")) if parts.scheme or parts.netloc else path + (f"?{query}" if query else "")
+        return f"{method} {target}"
+
+    def record_endpoint(
+        self,
+        method: str,
+        url: str,
+        *,
+        status: int = 0,
+        fields: list[str] | None = None,
+        count: int = 1,
+        step_idx: int = 0,
+        source: str = "",
+    ) -> None:
+        key = self._canonical_endpoint(method, url)
+        prev = self.verified_endpoints.get(key, {})
+        self.verified_endpoints[key] = {
+            "status": int(status or prev.get("status", 0)),
+            "fields": list(dict.fromkeys([*prev.get("fields", []), *(fields or [])])),
+            "count": max(int(count or 1), int(prev.get("count", 0))),
+            "last_step": max(int(step_idx or 0), int(prev.get("last_step", 0))),
+            "source": source or str(prev.get("source", "")),
+        }
+
+    def record_schema(self, source: str, summary: str) -> None:
+        key = re.sub(r"\s+", " ", (source or "").strip())[:100]
+        value = re.sub(r"\s+", " ", (summary or "").strip())[:160]
+        if not key or not value:
+            return
+        self.schemas[key] = value
+        while len(self.schemas) > 16:
+            self.schemas.pop(next(iter(self.schemas)))
+
+    def record_dead_probe(self, signature: str, hint: str = "") -> None:
+        key = re.sub(r"\s+", " ", (signature or "").strip())[:120]
+        if not key:
+            return
+        self.dead_probes[key] = re.sub(r"\s+", " ", (hint or "").strip())[:120]
+        while len(self.dead_probes) > 12:
+            self.dead_probes.pop(next(iter(self.dead_probes)))
+
+    def record_pin_key(self, key: str, summary: str = "") -> None:
+        k = key.strip().lower() or "(mặc định)"
+        if k not in self.pin_keys:
+            self.pin_keys.append(k)
+        if summary:
+            self.pin_summaries[k] = re.sub(r"\s+", " ", summary.strip())[:150]
+
+    def remove_pin_key(self, key: str) -> None:
+        k = key.strip().lower() or "(mặc định)"
+        self.pin_keys = [item for item in self.pin_keys if item != k]
+        self.pin_summaries.pop(k, None)
+
+    def update_plan_states(self, plans: list[dict[str, Any]]) -> None:
+        for plan in plans:
+            if not isinstance(plan, dict):
+                continue
+            name = str(plan.get("id") or plan.get("name") or plan.get("path") or f"plan-{len(self.plan_states)+1}")
+            keys = ("total", "actionable", "done_verified", "written_unverified", "pending", "skipped", "failed", "pending_ids")
+            state = {k: plan.get(k, 0 if k != "pending_ids" else []) for k in keys}
+            state["pending_ids"] = list(state["pending_ids"] or [])[:20]
+            self.plan_states[name] = state
+
+    def record_output_file(self, path: str, status: str) -> None:
+        p = (path or "").strip()
+        if p.startswith("/app/output/"):
+            self.output_files[p] = re.sub(r"\s+", " ", (status or "").strip())[:120]
+
+    def ingest_tool_output(self, step_idx: int, tool_name: str, raw_args: str, output: str) -> None:
+        text = output or ""
+        # Form tags are a stable cross-tool signal, independent of tool naming.
+        for form in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", text, re.I | re.S):
+            attrs, body = form
+            am = re.search(r"\baction\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+            mm = re.search(r"\bmethod\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+            fields = list(dict.fromkeys(re.findall(r"\bname\s*=\s*['\"]([^'\"]+)", body, re.I)))
+            self.record_endpoint(mm.group(1) if mm else "GET", am.group(1) if am else "/", fields=fields, step_idx=step_idx, source=tool_name)
+        for match in re.finditer(r"\b(POST|PUT|PATCH|DELETE)\s+(https?://[^\s\])},;]+|/[^\s\])},;]+).*?\bHTTP\s+(200|201|204)\b", text, re.I):
+            self.record_endpoint(match.group(1), match.group(2), status=int(match.group(3)), step_idx=step_idx, source=tool_name)
+        tool_key = (tool_name or "").lower()
+        if "discover_write_endpoints" in tool_key or "http_forms" in tool_key:
+            for match in re.finditer(r"\b(POST|PUT|PATCH|DELETE|GET)\s+((?:https?://|/)[^\s,;)}]+)(?:[^\n]{0,120}?\bfields?\s*[:=]\s*([^\n]+))?", text, re.I):
+                fields = [x.strip(" `[]'") for x in re.split(r"[,|\s]+", match.group(3) or "") if x.strip(" `[]'")]
+                self.record_endpoint(match.group(1), match.group(2), fields=fields, step_idx=step_idx, source=tool_name)
+        for match in re.finditer(r"\bHTTP\s+(404|405)\b[^\n]{0,180}?((?:https?://|/)[^\s\])},;]+)", text, re.I):
+            self.record_dead_probe(f"HTTP {match.group(1)} {match.group(2)}", "Do not repeat this failed path/method")
+        for match in re.finditer(r"KeyError:\s*['\"]([^'\"]+)", text):
+            self.record_dead_probe(f"KeyError: {match.group(1)}", "Field is absent")
+        for match in re.finditer(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)", text):
+            pkg = match.group(1)
+            self.set_missing_packages([*self.missing_packages, pkg])
+            self.record_dead_probe(f"missing package: {pkg}", "Unavailable in container")
+        for match in re.finditer(r"(?:columns|headers|fields|keys)\s*[:=]\s*([^\n]{1,180})", text, re.I):
+            self.record_schema(tool_name or "output", match.group(1))
+        for match in re.finditer(r"\b(?:sheet|worksheet|rows|row_count|total_rows)\s*[:=]\s*([^\n]{1,140})", text, re.I):
+            self.record_schema(tool_name or "output", match.group(0))
+        for match in re.finditer(r"<th\b[^>]*>(.*?)</th\s*>", text, re.I | re.S):
+            headers = [re.sub(r"<[^>]+>", "", x).strip() for x in re.findall(r"<th\b[^>]*>(.*?)</th\s*>", text, re.I | re.S)]
+            if headers:
+                self.record_schema(tool_name or "table", "columns=" + ",".join(headers[:20]))
+                break
+        try:
+            payload = text.strip()
+            if payload.startswith("exit_code=0\n"):
+                payload = payload.split("\n", 1)[1]
+            parsed = json.loads(payload)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            root_keys = list(parsed)[:20] if isinstance(parsed, dict) else sorted({str(k) for row in parsed[:20] if isinstance(row, dict) for k in row})
+            self.record_schema(tool_name or "json", "keys=" + ",".join(str(k) for k in root_keys))
+            queue: list[Any] = [parsed]
+            for _ in range(3):
+                nested: list[Any] = []
+                for value in queue:
+                    if isinstance(value, dict):
+                        method = value.get("method") or value.get("http_method")
+                        endpoint = value.get("action") or value.get("url") or value.get("endpoint") or value.get("path")
+                        if method and endpoint:
+                            raw_fields = value.get("fields") or value.get("inputs") or []
+                            if isinstance(raw_fields, dict):
+                                raw_fields = list(raw_fields)
+                            fields = [str(x.get("name") or x) if isinstance(x, dict) else str(x) for x in raw_fields] if isinstance(raw_fields, list) else []
+                            self.record_endpoint(str(method), str(endpoint), fields=fields, step_idx=step_idx, source=tool_name)
+                        nested.extend(x for x in value.values() if isinstance(x, (dict, list)))
+                    elif isinstance(value, list):
+                        nested.extend(x for x in value[:20] if isinstance(x, (dict, list)))
+                queue = nested[:60]
 
     def record_ocr_file(self, src_path: str, saved_path: str) -> None:
         base = src_path.rsplit("/", 1)[-1] or src_path
@@ -112,13 +263,6 @@ class WorkspaceIndex:
             if len(self.overflows) > 6:
                 self.overflows.pop(0)
 
-    def record_pin_key(self, key: str) -> None:
-        k = key.strip().lower() or "(mặc định)"
-        if k not in self.pin_keys:
-            self.pin_keys.append(k)
-            if len(self.pin_keys) > 10:
-                self.pin_keys.pop(0)
-
     def record_mutation(self, step_idx: int, cmd: str, rc: int, output: str | None = None) -> None:
         if rc != 0:
             return
@@ -188,85 +332,47 @@ class WorkspaceIndex:
                 self.gui_noops.pop(0)
         return entry
 
-    def render(self) -> str:
-        header = "[CHỈ MỤC HIỆN TẠI — tự động cập nhật]"
-        env_line = f"- Môi trường: {self.env_hint}" if self.env_hint else ""
-        sections: list[tuple[str, list[str], str]] = []
-        if self.files:
-            sections.append((
-                "- Tệp đã tạo/sửa: ",
-                [f"{k} ({v})" for k, v in list(self.files.items())[-8:]],
-                ", ",
-            ))
-        if self.overflows:
-            sections.append((
-                "- Output dài đã lưu (dùng read_file/grep/python3, KHÔNG cat): ",
-                list(self.overflows[-4:]),
-                ", ",
-            ))
-        if self.pin_keys:
-            sections.append(("- Khóa pin_fact đang giữ: ", list(self.pin_keys), ", "))
-        if self.mutations:
-            sections.append((
-                "- Thao tác ghi đã chạy (không lặp lại): ",
-                list(self.mutations[-5:]),
-                "; ",
-            ))
-        if self.ocr_files:
-            sections.append((
-                "- Ảnh đã OCR (tra cứu /tmp/work/ocr, KHÔNG OCR lặp): ",
-                list(self.ocr_files[-6:]),
-                ", ",
-            ))
-        if self.blocked_hosts:
-            sections.append((
-                "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
-                list(self.blocked_hosts[-4:]),
-                ", ",
-            ))
-        if self.gui_noops:
-            sections.append((
-                "- GUI không đổi/lặp (TRÁNH lặp lại): ",
-                list(self.gui_noops[-6:]),
-                "; ",
-            ))
-        if self.gui_clicks:
-            sections.append(("- Lịch sử GUI gần nhất: ", list(self.gui_clicks[-6:]), "; "))
-        if not env_line and not sections:
-            return ""
-
-        def render_lines() -> list[str]:
-            lines = [header]
-            if env_line:
-                lines.append(env_line)
-            for prefix, items, sep in sections:
-                if items:
-                    lines.append(prefix + sep.join(items))
-            return lines
-
-        # Cap dynamic sections while preserving env_line, mutations, blocked_hosts and GUI state.
-        evict_order = [
-            "- Output dài đã lưu (dùng read_file/grep/python3, KHÔNG cat): ",
-            "- Khóa pin_fact đang giữ: ",
-            "- Tệp đã tạo/sửa: ",
-            "- Ảnh đã OCR (tra cứu /tmp/work/ocr, KHÔNG OCR lặp): ",
-            "- Lịch sử GUI gần nhất: ",
-            "- GUI không đổi/lặp (TRÁNH lặp lại): ",
-            "- Host bị chặn HTTP trực tiếp (dùng gui_desktop): ",
-            "- Thao tác ghi đã chạy (không lặp lại): ",
-        ]
-        while True:
-            text = "\n".join(render_lines())
-            if len(text) <= 1300:
-                return text
-            multi = [s for s in sections if len(s[1]) > 1]
-            if multi:
-                # Evict lowest-priority section first (lower index in evict_order).
-                target = min(multi, key=lambda s: (evict_order.index(s[0]) if s[0] in evict_order else 99, -(len(s[0]) + sum(len(x) for x in s[1]))))
-                target[1].pop(0)
-                continue
-            non_empty = [s for s in sections if s[1]]
-            if not non_empty:
-                return text
-            victim = min(non_empty, key=lambda s: evict_order.index(s[0]) if s[0] in evict_order else 99)
-            victim[1].clear()
+    def render(self, max_chars: int = 2400) -> str:
+        header = "[TRẠNG THÁI CÔNG VIỆC — tự động cập nhật]"
+        core: list[str] = []
+        secondary: list[str] = []
+        env = "; ".join(x for x in [self.env_hint.strip(), ("thiếu package: " + ", ".join(self.missing_packages)) if self.missing_packages else ""] if x)
+        if env:
+            core.append(f"- Môi trường: {env}")
+        for name, state in self.plan_states.items():
+            pending_ids = ",".join(str(x) for x in state.get("pending_ids", []))
+            done = int(state.get("done_verified", 0) or 0)
+            total = int(state.get("total", 0) or 0)
+            core.append(f"- Kế hoạch {name}: {done}/{total} hoàn tất; pending_ids=[{pending_ids}]")
+        pins = [f"{k}: {self.pin_summaries[k]}" if self.pin_summaries.get(k) else k for k in self.pin_keys]
+        if pins:
+            core.append("- Pin: " + "; ".join(pins))
+        if self.verified_endpoints:
+            endpoints = "; ".join(
+                f"{key} ({value.get('status', 0)}; fields={','.join(value.get('fields', []))}; n={value.get('count', 1)})"
+                for key, value in self.verified_endpoints.items()
+            )
+            core.append("- Endpoint đã xác minh: " + endpoints)
+        for label, values in (("Schema", self.schemas), ("Output", self.output_files), ("Probe lỗi", self.dead_probes)):
+            if values:
+                core.append(f"- {label}: " + "; ".join(f"{k}: {v}" if v else k for k, v in values.items()))
+        for prefix, items, sep in (
+            ("- Host bị chặn: ", self.blocked_hosts, ", "), ("- GUI lặp: ", self.gui_noops, "; "),
+            ("- Lịch sử GUI: ", self.gui_clicks, "; "), ("- Ghi đã chạy: ", self.mutations, "; "),
+            ("- OCR: ", self.ocr_files, ", "), ("- Tệp: ", [f"{k} ({v})" for k, v in self.files.items()], ", "),
+            ("- Output dài: ", self.overflows, ", "),
+        ):
+            if items:
+                secondary.append(prefix + sep.join(items))
+        lines = [header, *core, *secondary]
+        text = "\n".join(lines)
+        cap = max(0, int(max_chars))
+        while len(text) > cap and secondary:
+            secondary.pop()
+            text = "\n".join([header, *core, *secondary])
+        if len(text) > cap:
+            # Clip the core as a last resort while keeping every durable category represented.
+            room = max(0, cap - len(header) - 1)
+            body = "\n".join(core)
+            text = header[:cap] if cap <= len(header) else header + "\n" + body[:room]
+        return text

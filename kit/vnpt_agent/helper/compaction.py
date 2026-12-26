@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+from html import unescape
 from typing import Any
 
 from .config import (
@@ -66,6 +67,89 @@ IMPORTANT_LINE_RE = re.compile(
     r"\b[A-Za-z]{2,5}[-_]\d{2,}\b|\b[A-Z]{2,4}\d{3,}\b)",
     re.IGNORECASE,
 )
+
+
+def summarize_structured_output(text: str, *, cap: int = 3600, saved_path: str = "") -> str:
+    """Summarize large structured tool output while retaining its useful shape."""
+    if len(text) <= cap:
+        return text
+    cap = max(1, int(cap))
+    lines = text.splitlines()
+    prefix = lines[0] + "\n" if lines and re.match(r"^exit_code=", lines[0]) else ""
+    body = text[len(prefix):]
+    pointer = f"\nsource={saved_path}" if saved_path else ""
+    summary = ""
+    candidate = body.strip()
+    try:
+        payload = candidate
+        if payload.startswith("exit_code=0\n"):
+            payload = payload.split("\n", 1)[1]
+        if payload.startswith(("{", "[")):
+            data = json.loads(payload)
+            roots = data if isinstance(data, list) else [data]
+            top_keys = list(data)[:30] if isinstance(data, dict) else []
+            pagination = {}
+            objects = list(roots[:20])
+            for _ in range(3):
+                nested = []
+                for root in objects:
+                    if isinstance(root, dict):
+                        pagination.update({k: root[k] for k in ("total", "count", "page", "pages", "limit", "offset", "next", "has_more", "total_pages") if k in root})
+                        nested.extend(v for v in root.values() if isinstance(v, (dict, list)))
+                    elif isinstance(root, list):
+                        nested.extend(v for v in root[:20] if isinstance(v, (dict, list)))
+                objects = nested[:60]
+            records = data if isinstance(data, list) else []
+            if not records and isinstance(data, dict):
+                queue = list(data.values())
+                depth = 0
+                while queue and not records and depth < 3:
+                    next_queue = []
+                    for value in queue:
+                        if isinstance(value, list):
+                            records = value
+                            break
+                        if isinstance(value, dict):
+                            next_queue.extend(value.values())
+                    queue = next_queue
+                    depth += 1
+            sample = records[:2] if isinstance(records, list) else []
+            item_keys = sorted({str(k) for row in records[:20] if isinstance(row, dict) for k in row}) if isinstance(records, list) else []
+            summary = f"JSON top_keys={top_keys}; count={len(records) if isinstance(records, list) else len(roots)}; pagination={pagination}; item_keys={item_keys}; samples={json.dumps(sample, ensure_ascii=False, separators=(',', ':'))}"
+    except (ValueError, TypeError):
+        pass
+    if not summary and re.search(r"<form\b|<table\b|<html\b|<!doctype", body, re.I):
+        title_m = re.search(r"<title\b[^>]*>(.*?)</title\s*>", body, re.I | re.S)
+        forms = []
+        for attrs, inner in re.findall(r"<form\b([^>]*)>(.*?)</form\s*>", body, re.I | re.S):
+            method = re.search(r"\bmethod\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+            action = re.search(r"\baction\s*=\s*['\"]?([^\s'\">]+)", attrs, re.I)
+            names = re.findall(r"\bname\s*=\s*['\"]([^'\"]+)", inner, re.I)
+            forms.append({"method": method.group(1) if method else "GET", "action": action.group(1) if action else "", "fields": list(dict.fromkeys(names))})
+        forms = list({json.dumps(item, ensure_ascii=False, sort_keys=True): item for item in forms}.values())[:12]
+        headers = [re.sub(r"<[^>]+>", "", unescape(x)).strip() for x in re.findall(r"<th\b[^>]*>(.*?)</th\s*>", body, re.I | re.S)]
+        paths = list(dict.fromkeys(re.findall(r"(?:/api/|https?://)[A-Za-z0-9_./?=&%-]+", body)))[:12]
+        cleaned = re.sub(r"<[^>]+>", " ", body)
+        preview = re.sub(r"\s+", " ", unescape(cleaned)).strip()[:700]
+        summary = f"HTML title={unescape(title_m.group(1)).strip() if title_m else ''}; forms={forms}; headers={headers[:30]}; paths={paths}; preview={preview}"
+    if not summary and len(lines) >= 15:
+        picked = []
+        for line in lines:
+            clean = line.strip()
+            if clean and IMPORTANT_LINE_RE.search(clean) and clean not in picked:
+                picked.append(clean[:240])
+        body_lines = lines[1:] if prefix else lines
+        summary = "\n".join([*body_lines[:4], f"[total_lines={len(lines)}]", *picked[:6], *body_lines[-4:]])
+    if not summary:
+        high = list(dict.fromkeys(ln.strip()[:240] for ln in lines if ln.strip() and IMPORTANT_LINE_RE.search(ln)))
+        summary = "\n".join([*high[:10], _head_tail(body, max(200, cap // 2))])
+    out = prefix + summary + pointer
+    if len(out) > cap:
+        # Keep the exit code and pointer intact while clipping only the summary body.
+        reserve = len(prefix) + len(pointer) + 24
+        room = max(0, cap - reserve)
+        out = prefix + summary[:room] + "\n...[summary clipped]..." + pointer
+    return out[:cap]
 
 
 def _head_tail(text: str, cap: int, head_ratio: float = 0.45) -> str:

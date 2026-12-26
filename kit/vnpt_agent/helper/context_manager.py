@@ -10,7 +10,7 @@ import os
 import re
 from typing import Any
 
-from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shrink_tool_call_args
+from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shrink_tool_call_args, summarize_structured_output
 
 # VNPT gateway measured knee: <12K tokens p50=5.33s vs 12-20K p50=11.39s.
 TARGET_PROMPT_TOKENS = max(6_000, int(os.environ.get("VNPT_TARGET_PROMPT_TOKENS", "11000") or "11000"))
@@ -604,7 +604,7 @@ def _shrink_code_arg_stub(raw_args: str, cap: int = 200) -> str:
 
 
 def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str:
-    """Collapse an oversized non-final tool message in `keep_recent` to head+tail + preserved error sigs + re-read hint."""
+    """Structurally summarize an oversized recent tool output and retain its re-read hint."""
     saved_m = _SAVED_PATH_RE.search(content)
     hint_target = f"read_file('{saved_m.group(1)}')" if saved_m else "read_file/exec_python"
     err_sigs = extract_error_signatures(content, max_items=3)
@@ -614,9 +614,19 @@ def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str
         f"cần chi tiết giữa thì gọi {hint_target}]{err_note} ...\n"
     )
     usable = max(200, preview_cap - len(marker))
-    head_len = int(usable * 0.55)
-    tail_len = usable - head_len
-    return f"{content[:head_len]}{marker}{content[-tail_len:]}"
+    summary = summarize_structured_output(content, cap=usable, saved_path=saved_m.group(1) if saved_m else "")
+    return f"{summary}{marker}"[:max(preview_cap, len(marker))]
+
+
+_STRUCTURAL_DISCOVERY_RE = re.compile(
+    r"<form\b|discover_write_endpoints|http_forms|pagination|total_pages|"
+    r"\b(?:POST|PUT|PATCH|DELETE)\s+[^\s]+|\b(?:fields|columns|item_keys)\s*[:=]",
+    re.I,
+)
+
+
+def _has_structural_discovery(content: str) -> bool:
+    return bool(_STRUCTURAL_DISCOVERY_RE.search(content or ""))
 
 
 def compact_with_budget(
@@ -626,10 +636,11 @@ def compact_with_budget(
     immutable_indices: set[int] | None = None,
     pinned_indices: set[int] | None = None,
     noise_indices: set[int] | None = None,
+    superseded_indices: set[int] | None = None,
     keep_images: int = 1,
     protect_last_image_msgs: int = 1,
     epoch_size: int = 4,
-    recent_tool_cap: int = 3200,
+    recent_tool_cap: int = 4800,
 ) -> float:
     """Compact old tool turns into typed receipts based on real token pressure.
 
@@ -640,6 +651,7 @@ def compact_with_budget(
     immutable = immutable_indices or set()
     pinned = pinned_indices or set()
     noise = noise_indices or set()
+    superseded = superseded_indices or set()
     budget.last_rollup_count = 0
     budget.last_compacted_chars = 0
     budget.last_receipt_stats = rstats = new_receipt_stats()
@@ -673,6 +685,13 @@ def compact_with_budget(
         if messages[i].get("role") == "assistant" and messages[i].get("tool_calls")
     ]
     prev_asst_idx = asst_turns[-2] if len(asst_turns) >= 2 else -1
+    protected_recent_indices: set[int] = set()
+    for start in asst_turns[-4:]:
+        protected_recent_indices.add(start)
+        j = start + 1
+        while j < len(messages) and messages[j].get("role") == "tool":
+            protected_recent_indices.add(j)
+            j += 1
 
     protected_ids = {
         str(tc.get("id") or "")
@@ -797,7 +816,7 @@ def compact_with_budget(
         return pressure
 
     aggressive = pressure >= 1.25
-    keep_recent = 4 if aggressive else 8
+    keep_recent = 6 if aggressive else 10
     raw_cutoff = max(2, len(messages) - keep_recent)
     step_epoch = max(1, int(epoch_size))
     if pressure >= 1.12:
@@ -812,10 +831,7 @@ def compact_with_budget(
         cutoff = max(2, min(raw_cutoff, budget.frozen_cutoff or epoch_cutoff))
     arg_cap = 160 if aggressive else (220 if pressure >= 1.15 else 360)
     old_asst_cap = 160 if pressure >= 1.15 else 280
-    eff_recent_tool_cap = min(
-        recent_tool_cap,
-        1200 if aggressive else (1800 if pressure >= 1.0 else recent_tool_cap),
-    )
+    eff_recent_tool_cap = min(recent_tool_cap, 3200 if pressure >= 1.45 else 4800)
     eff_recent_preview_cap = min(2600, max(900, eff_recent_tool_cap - 300))
 
     # Shrink bulky code/file payloads and oversized non-final tool outputs inside `keep_recent`
@@ -851,13 +867,19 @@ def compact_with_budget(
                         compacted_chars += len(old_arg) - len(new_arg)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
-            if len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
+            if idx not in immutable and (idx in superseded or idx in noise) and not content.startswith(_RECEIPT_PREFIXES):
+                tid = str(msg.get("tool_call_id") or "")
+                tname, rargs = tc_lookup.get(tid, ("", ""))
+                receipt_cap = 380 if _has_structural_discovery(content) else 260
+                msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)
+                compacted_chars += max(0, len(content) - len(msg["content"]))
+            elif idx not in immutable and len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
                 new_content = _compact_recent_tool_output(content, preview_cap=eff_recent_preview_cap)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
 
     for idx in range(2, cutoff):
-        if idx in immutable:
+        if idx in immutable or (idx in protected_recent_indices and idx not in superseded and idx not in noise):
             continue
         msg = messages[idx]
         role = msg.get("role")
@@ -884,6 +906,13 @@ def compact_with_budget(
             content = msg["content"]
             tid = str(msg.get("tool_call_id") or "")
             tname, rargs = tc_lookup.get(tid, ("", ""))
+            if idx in superseded or idx in noise:
+                if not content.startswith(_RECEIPT_PREFIXES):
+                    receipt_cap = 380 if _has_structural_discovery(content) else 260
+                    msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)
+                    compacted_chars += max(0, len(content) - len(msg["content"]))
+                    _bump(rstats, "candidates", "emitted")
+                continue
             if _is_authoritative_source(tname, rargs, content):
                 if idx not in pinned and not content.startswith(_RECEIPT_PREFIXES):
                     _bump(rstats, "candidates", "skip_authoritative")
@@ -901,8 +930,8 @@ def compact_with_budget(
             if idx in protected_ocr_indices:
                 _bump(rstats, "candidates", "skip_ocr")
                 continue
-            if len(content) > (180 if idx in noise else 320):
-                new_content = format_typed_receipt(tname, rargs, content)
+            if len(content) > 320:
+                new_content = format_typed_receipt(tname, rargs, content, max_gist=380 if _has_structural_discovery(content) else 260)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
                 _bump(rstats, "candidates", "emitted")
