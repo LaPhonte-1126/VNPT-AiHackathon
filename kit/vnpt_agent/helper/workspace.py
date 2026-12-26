@@ -100,7 +100,7 @@ class WorkspaceIndex:
         for plan in plans:
             if not isinstance(plan, dict):
                 continue
-            name = str(plan.get("id") or plan.get("name") or plan.get("path") or f"plan-{len(self.plan_states)+1}")
+            name = str(plan.get("key") or plan.get("id") or plan.get("name") or plan.get("path") or f"plan-{len(self.plan_states)+1}")
             keys = ("total", "actionable", "done_verified", "written_unverified", "pending", "skipped", "failed", "pending_ids")
             state = {k: plan.get(k, 0 if k != "pending_ids" else []) for k in keys}
             state["pending_ids"] = list(state["pending_ids"] or [])[:20]
@@ -354,7 +354,12 @@ class WorkspaceIndex:
         header = "[TRẠNG THÁI CÔNG VIỆC — tự động cập nhật]"
         core: list[str] = []
         secondary: list[str] = []
-        env = "; ".join(x for x in [self.env_hint.strip(), ("thiếu package: " + ", ".join(self.missing_packages)) if self.missing_packages else ""] if x)
+        hint = self.env_hint.strip()
+        extra_pkgs = [
+            p for p in self.missing_packages
+            if not re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(p)}(?![A-Za-z0-9_.-])", hint)
+        ]
+        env = "; ".join(x for x in [hint, ("thiếu package: " + ", ".join(extra_pkgs)) if extra_pkgs else ""] if x)
         if env:
             core.append(f"- Môi trường: {env}")
         for name, state in self.plan_states.items():
@@ -379,13 +384,39 @@ class WorkspaceIndex:
                 for key, value in discovered.items()
             )
             core.append("- Endpoint đã phát hiện, chưa xác minh: " + endpoints)
-        for label, values in (("Schema", self.schemas), ("Output", self.output_files), ("Probe lỗi", self.dead_probes)):
-            if values:
-                core.append(f"- {label}: " + "; ".join(f"{k}: {v}" if v else k for k, v in values.items()))
+        if self.schemas:
+            core.append("- Schema: " + "; ".join(f"{k}: {v}" if v else k for k, v in self.schemas.items()))
+        if self.output_files:
+            if len(self.output_files) <= 6:
+                core.append("- Output: " + "; ".join(f"{k}: {v}" if v else k for k, v in self.output_files.items()))
+            else:
+                out_parts: list[str] = []
+                ans_key = "/app/output/answer.json"
+                if ans_key in self.output_files:
+                    st = self.output_files[ans_key]
+                    out_parts.append(f"{ans_key}: {st}" if st else ans_key)
+                dir_counts: dict[str, int] = {}
+                samples: list[str] = []
+                for p in self.output_files:
+                    if p == ans_key:
+                        continue
+                    rel = p[len("/app/output/"):] if p.startswith("/app/output/") else p
+                    top = rel.split("/", 1)[0] + "/" if "/" in rel else "(root)"
+                    dir_counts[top] = dir_counts.get(top, 0) + 1
+                    if len(samples) < 2:
+                        samples.append(rel)
+                dir_desc = ", ".join(f"{k}:{v}" for k, v in sorted(dir_counts.items())[:4])
+                out_parts.append(f"{len(self.output_files)} tệp" + (f" ({dir_desc})" if dir_desc else ""))
+                if samples:
+                    out_parts.append("vd: " + ", ".join(samples))
+                core.append("- Output: " + "; ".join(out_parts))
+        if self.dead_probes:
+            core.append("- Probe lỗi: " + "; ".join(f"{k}: {v}" if v else k for k, v in self.dead_probes.items()))
+        non_out_files = [f"{k} ({v})" for k, v in self.files.items() if k not in self.output_files]
         for prefix, items, sep in (
             ("- Host bị chặn: ", self.blocked_hosts, ", "), ("- GUI lặp: ", self.gui_noops, "; "),
             ("- Lịch sử GUI: ", self.gui_clicks, "; "), ("- Ghi đã chạy: ", self.mutations, "; "),
-            ("- OCR: ", self.ocr_files, ", "), ("- Tệp: ", [f"{k} ({v})" for k, v in self.files.items()], ", "),
+            ("- OCR: ", self.ocr_files, ", "), ("- Tệp: ", non_out_files, ", "),
             ("- Output dài: ", self.overflows, ", "),
         ):
             if items:

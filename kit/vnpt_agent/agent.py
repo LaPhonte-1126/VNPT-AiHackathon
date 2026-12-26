@@ -2740,6 +2740,7 @@ class VNPTBuilderAgent(BaseAgent):
         medium_finalize_done = False
         finish_audit_bounces = 0
         plan_bounce_sig = ""
+        plan_block_count = 0
         gui_zero_write_warned = False
         biz_zero_write_warned = False
         last_turn_image_msgs = 0
@@ -3077,7 +3078,7 @@ class VNPTBuilderAgent(BaseAgent):
                         "dropped_msgs": max(0, len(messages) - len(view_messages)),
                         "transient_chars": len(transient_block),
                         "state_block": re.sub(
-                            r"(?i)(cookie|authorization|api[_-]?key|token|password|session)\s*[:=]\s*[^\s,;\"']+",
+                            r"(?i)\b(cookie|authorization|api[_-]?key|token|password|session)\s*[:=]\s*(?!/(?:app|tmp|var|etc|home|root)/)[^\s,;\"'\]]+",
                             r"\1=<redacted>",
                             idx_block[:2000],
                         ),
@@ -3479,7 +3480,21 @@ class VNPTBuilderAgent(BaseAgent):
 
                     _plan_block = None
                     _plan_msg = _incomplete_plan_msg(ws_index.plan_states)
-                    _plan_sig = json.dumps(ws_index.plan_states, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+                    _plan_sig_items = tuple(
+                        sorted(
+                            (
+                                str(k),
+                                int(st.get("actionable", 0) or 0),
+                                int(st.get("pending", 0) or 0),
+                                int(st.get("failed", 0) or 0),
+                                tuple(str(x) for x in (st.get("pending_ids") or [])),
+                            )
+                            for k, st in ws_index.plan_states.items()
+                            if int(st.get("actionable", 0) or 0) > 0
+                            and (int(st.get("pending", 0) or 0) > 0 or int(st.get("failed", 0) or 0) > 0)
+                        )
+                    )
+                    _plan_sig = json.dumps(_plan_sig_items, ensure_ascii=False, separators=(",", ":"))
                     _exec_uses_apply_plan = fn_name == "exec_python" and "apply_plan(" in str(args.get("code") or "")
                     if (
                         fn_name in ("write_file", "edit_file", "exec_python", "run_bash")
@@ -3488,10 +3503,12 @@ class VNPTBuilderAgent(BaseAgent):
                         and not finalize_mode
                         and rem_sec_now >= 45.0
                         and _plan_msg
+                        and plan_block_count < 2
                         and plan_bounce_sig != _plan_sig
                     ):
                         _plan_block = _plan_msg
                         plan_bounce_sig = _plan_sig
+                        plan_block_count += 1
                         ws_index.record_action(step_idx, "answer.json write soft-blocked (incomplete plan)")
                     if _plan_block:
                         tool_text = _plan_block

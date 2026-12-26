@@ -3013,7 +3013,7 @@ def plan_summary(work_dir: str = "/tmp/work") -> list[dict]:
             continue
         if not isinstance(plan, dict) or not isinstance(plan.get("items"), list):
             continue
-        if not (plan.get("_vnpt_plan") is True or isinstance(plan.get("key"), str)):
+        if plan.get("_vnpt_plan") is not True:
             continue
         summary = {"key": plan.get("key", os.path.splitext(os.path.basename(filename))[0]), "total": len(plan["items"]), "actionable": 0, "done_verified": 0, "written_unverified": 0, "pending": 0, "skipped": 0, "failed": 0, "pending_ids": []}
         for idx, item in enumerate(plan["items"], 1):
