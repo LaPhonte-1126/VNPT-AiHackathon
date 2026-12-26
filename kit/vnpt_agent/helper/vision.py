@@ -407,16 +407,30 @@ async def extract_vision_batch(
         src_key = ckey[0]
         m_page = re.search(r"#p(\d+)$", src_key)
         source_path, page = (src_key[:m_page.start()], int(m_page.group(1))) if m_page else (src_key, None)
-        tier_m = re.search(r"\((v-pro(?: \(auto\))?|v-swift)\)", blk)
-        tier = tier_m.group(1) if tier_m else ("v-pro" if ckey[3] else "v-swift")
+        tier_header = blk.splitlines()[0] if blk else ""
+        tier_m = re.search(r"\((v-pro(?: \(auto\))?|v-swift)\)", tier_header)
+        idx_entry = ocr_file_index.get((source_path, ckey[1], ckey[2])) if ocr_file_index is not None else None
+        if tier_m:
+            tier = tier_m.group(1)
+        elif idx_entry is not None:
+            tier = "v-pro" if idx_entry[0] else "v-swift"
+        else:
+            tier = "unknown"
         full_text = cached[0] if cached else blk
         _merge_ocr_index(idx, source_path, page, saved_p, label, "ocr", tier, len(full_text))
 
+    locks_state = getattr(agent, "_ocr_index_locks", None)
+    if not isinstance(locks_state, dict):
+        locks_state = {}
+        setattr(agent, "_ocr_index_locks", locks_state)
+    idx_lock = locks_state.setdefault(id(env), asyncio.Lock())
+
     async def _save_ocr_index() -> None:
-        try:
-            await agent._upload_text(env, "/tmp/work/ocr/index.json", json.dumps(idx, ensure_ascii=False, indent=2))
-        except Exception:
-            pass
+        async with idx_lock:
+            try:
+                await agent._upload_text(env, "/tmp/work/ocr/index.json", json.dumps(idx, ensure_ascii=False, indent=2))
+            except Exception:
+                pass
 
     if len(merged) <= 5500:
         await _save_ocr_index()
@@ -426,7 +440,7 @@ async def extract_vision_batch(
     err_blocks: list[str] = list(errors)
     if text_blocks:
         tb_raw = "\n\n".join(text_blocks)
-        tb_id = hashlib.sha1(tb_raw[:4000].encode("utf-8", "ignore")).hexdigest()[:10]
+        tb_id = hashlib.sha1(tb_raw.encode("utf-8", "ignore")).hexdigest()[:12]
         tb_path = f"/tmp/work/ocr/pdf_text_{tb_id}.txt"
         try:
             await agent._upload_text(env, tb_path, tb_raw)

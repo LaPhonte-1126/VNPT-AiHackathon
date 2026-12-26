@@ -88,9 +88,9 @@ def _error_hint(combined: str) -> str:
     cl = (combined or "").lower()
     if "415" in cl and ("status=415" in cl or "http 415" in cl or "unsupported media type" in cl or "application/json" in cl or "dạng json" in cl):
         return "\nGỢI Ý HTTP 415: hãy dùng `post_json`/`put_json`/`patch_json` để gửi JSON với `Content-Type: application/json`, không dùng `post_form`/`data=`."
-    if "405" in cl and ("status=405" in cl or "http 405" in cl or "method not allowed" in cl):
+    if re.search(r"(?:status(?:_code)?\s*[=:]\s*405|http\s*405|method\s+not\s+allowed)", cl):
         return "\nGỢI Ý HTTP 405: kiểm tra header `Allow`; dùng `discover_write_endpoints`/`http_forms` để tìm method được hỗ trợ, không đoán HTTP verb."
-    if ("incorrect header check" in cl or "invalid code lengths" in cl or "error -3 while decompressing" in cl) and "pdf" in cl:
+    if ("incorrect header check" in cl or "invalid code lengths" in cl or "error -3 while decompressing" in cl) and any(k in cl for k in ("pdf", "flate", "stream", "zlib")):
         return "\nGỢI Ý PDF: dừng giải nén zlib/Flate thủ công; gọi trực tiếp `extract_vision(paths=[...])` để trích xuất PDF."
     if "keyerror" in cl and ("csv.dictreader" in cl or re.search(r"dict_keys\(\[[^\]]*['\"][^'\"]*[;\t][^'\"]*['\"]", cl)):
         return "\nGỢI Ý CSV: dùng `vnpt_kit.read_table(path)` để tự nhận dấu phân cách `;`/tab/`,` và mã hóa tiếng Việt."
