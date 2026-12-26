@@ -1486,15 +1486,27 @@ def extract_tables(html_text: str) -> list[list[dict[str, str]]]:
 
 
 _PAGER_RE = re.compile(r"(?:trang|page)\s*(\d+)\s*(?:/|of|trên)\s*(\d+)", re.I)
+_PAGER_SINGLE_RE = re.compile(r"(?:trang|page)\s*(\d+)\b", re.I)
 _TOTAL_RE = re.compile(r"(\d[\d.,]*)\s*(?:dòng|bản ghi|kết quả|rows|results|items|records)", re.I)
 _PAGE_QS = ("page", "trang", "p", "offset", "start", "per", "per_page", "limit")
 _PAGER_SEEN: dict = {}
+_PAGER_UNHANDLED_EXCEPTION = False
 
 
 def pager_info(html_text):
-    m = _PAGER_RE.search(html_text or "")
-    t = _TOTAL_RE.search(html_text or "")
-    return {"page": int(m.group(1)), "pages": int(m.group(2)), "total": t.group(1) if t else "?"} if m else None
+    raw = html_text or ""
+    plain = re.sub(r"<[^>]*>", " ", raw)
+    plain = re.sub(r"&(?:nbsp|#160);", " ", plain, flags=re.I)
+    m = _PAGER_RE.search(plain)
+    t = _TOTAL_RE.search(plain)
+    if m:
+        pages = int(m.group(2))
+        return {"page": int(m.group(1)), "pages": pages, "total": t.group(1) if t else None, "has_next": int(m.group(1)) < pages}
+    m = _PAGER_SINGLE_RE.search(plain)
+    if not m:
+        return None
+    has_next = bool(re.search(r"(?:[?&](?:page|trang)=|\brel\s*=\s*['\"]?next\b|>\s*(?:next|tiếp|sau)\s*<)", raw, re.I))
+    return {"page": int(m.group(1)), "pages": None, "total": t.group(1) if t else None, "has_next": has_next}
 
 
 def _note_pager(url, html_text):
@@ -1502,17 +1514,36 @@ def _note_pager(url, html_text):
     if info:
         sp = urllib.parse.urlsplit(url)
         qs = sorted((k, v) for k, v in urllib.parse.parse_qsl(sp.query) if k.lower() not in _PAGE_QS)
-        st = _PAGER_SEEN.setdefault(sp.path + "?" + urllib.parse.urlencode(qs), {"pages": 0, "total": "?", "seen": set()})
-        st["pages"], st["total"] = max(st["pages"], info["pages"]), info["total"]
+        st = _PAGER_SEEN.setdefault(sp.path + "?" + urllib.parse.urlencode(qs), {"pages": 0, "total": None, "has_next": False, "seen": set()})
+        if info["pages"] is not None:
+            st["pages"] = max(st["pages"], info["pages"])
+        st["total"] = info["total"] or st["total"]
+        st["has_next"] = info["has_next"]
         st["seen"].add(info["page"])
 
 
 def _warn_pager():
+    if _PAGER_UNHANDLED_EXCEPTION or getattr(sys, "last_value", None) is not None or sys.exc_info()[0] is not None:
+        return
     for key, st in _PAGER_SEEN.items():
-        if len(st["seen"]) < st["pages"]:
-            print(f"[PAGINATION INCOMPLETE] {key}: mới tải trang {sorted(st['seen'])[:8]}/{st['pages']} (khai báo {st['total']} dòng) - lặp đủ mọi trang (`get_many`) rồi mới kết luận thiếu dữ liệu.", file=sys.stderr)
+        pages = st["pages"]
+        incomplete = len(st["seen"]) < pages if pages else st["has_next"]
+        if incomplete:
+            current = max(st["seen"], default=0)
+            total_pages = str(pages) if pages else "?"
+            print(f"[PAGINATION INCOMPLETE] {key}: mới tải trang {current}/{total_pages} (khai báo {st['total'] or '?'} dòng) - lặp đủ mọi trang (`get_many`) rồi mới kết luận thiếu dữ liệu.", file=sys.stderr)
 
 
+_PAGER_ORIGINAL_EXCEPTHOOK = sys.excepthook
+
+
+def _pager_excepthook(exc_type, exc_value, traceback):
+    global _PAGER_UNHANDLED_EXCEPTION
+    _PAGER_UNHANDLED_EXCEPTION = True
+    _PAGER_ORIGINAL_EXCEPTHOOK(exc_type, exc_value, traceback)
+
+
+sys.excepthook = _pager_excepthook
 atexit.register(_warn_pager)
 
 
@@ -1522,7 +1553,7 @@ def _record_mutation(
     m = method.upper()
     if m not in ("POST", "PUT", "PATCH", "DELETE"):
         return
-    ok = 200 <= status < 400
+    ok = 200 <= status < 400 and not (status == 200 and _looks_uncommitted_200(resp_text))
     rec = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "method": m,
@@ -1532,6 +1563,7 @@ def _record_mutation(
         "payload_hash": hashlib.sha256(body_bytes or b"").hexdigest()[:16],
         "pairs": pairs or [],
         "err_preview": "" if ok else re.sub(r"\s+", " ", (resp_text or "")).strip()[:200],
+        "response_preview": re.sub(r"\s+", " ", (resp_text or "")).strip()[:120] if ok else "",
     }
     try:
         log_dir = os.path.dirname(MUTATION_LOG_PATH)
@@ -1544,6 +1576,21 @@ def _record_mutation(
         pass
 
 
+def _looks_uncommitted_200(body_text: str, content_type: str = "") -> bool:
+    text = body_text or ""
+    lowered = text.lower()
+    if "json" in (content_type or "").lower() or lowered.lstrip().startswith(("{", "[")):
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        if isinstance(obj, dict) and ("error" in obj or obj.get("ok") is False or obj.get("success") is False):
+            return True
+    if re.search(r"<form\b[^>]*\bmethod\s*=\s*(['\"]?)post\1", text, re.I) and re.search(r"xác nhận|xac nhan|confirm|resubmit", text, re.I):
+        return True
+    return bool(re.search(r"(?:class\s*=\s*['\"][^'\"]*(?:error|alert-danger)[^'\"]*['\"]|\b(?:error| lỗi|that bai|failed)\s*[:!])", text, re.I))
+
+
 def _body_pairs(body, content_type):
     try:
         if "json" in (content_type or ""):
@@ -1553,7 +1600,8 @@ def _body_pairs(body, content_type):
             items = urllib.parse.parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True)
     except ValueError:
         return []
-    return sorted({hashlib.sha1(f"{k}={v}".encode("utf-8")).hexdigest()[:8] for k, v in items})[:80]
+    hidden = {"csrf", "_csrf", "token", "m", "loc", "action"}
+    return sorted({hashlib.sha1(f"{k}={v}".encode("utf-8")).hexdigest()[:8] for k, v in items if str(k).lower() not in hidden})[:80]
 
 
 def _near_dup_prior(method, url, pairs, path=MUTATION_LOG_PATH):
@@ -1567,9 +1615,29 @@ def _near_dup_prior(method, url, pairs, path=MUTATION_LOG_PATH):
                 continue
             prev = e.get("pairs") if isinstance(e, dict) else None
             if prev and e.get("method") == method and e.get("url") == url and e.get("ok") is True:
-                if len(set(prev) & set(pairs)) >= 0.8 * max(len(prev), len(pairs)):
-                    return True
-    return False
+                old, new = set(prev), set(pairs)
+                overlap = len(old & new) / max(len(old), len(new))
+                diff_count = len(old ^ new)
+                if diff_count == 0 or (overlap >= 0.8 and diff_count >= 1):
+                    return {
+                        "overlap": overlap,
+                        "diff_count": diff_count,
+                        "block": diff_count == 0 or (overlap >= 0.9 and max(len(old), len(new)) >= 6),
+                        "response": str(e.get("response_preview") or "committed response recorded")[:120],
+                    }
+    return None
+
+
+def _prior_response_snippet(method, url, payload_hash, path=MUTATION_LOG_PATH):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                entry = json.loads(line)
+                if isinstance(entry, dict) and entry.get("method") == method and entry.get("url") == url and entry.get("payload_hash") == payload_hash and entry.get("ok") is True:
+                    return str(entry.get("response_preview") or entry.get("err_preview") or "committed response recorded")[:120]
+    except (OSError, ValueError):
+        pass
+    return "committed response recorded"
 
 
 def _has_prior_2xx_write(
@@ -1893,12 +1961,19 @@ class HttpSession:
         if m in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
             payload_hash = hashlib.sha256(body).hexdigest()[:16]
             if _has_prior_2xx_write(m, full_url, payload_hash):
-                print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already 2xx)", file=sys.stderr)
+                snippet = _prior_response_snippet(m, full_url, payload_hash)
+                print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already committed: {snippet!r}); pass allow_duplicate=True to send again", file=sys.stderr)
                 return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
         pairs = _body_pairs(body, content_type) if (m in ("POST", "PUT", "PATCH") and body) else []
-        if pairs and not allow_duplicate and _near_dup_prior(m, full_url, pairs):
-            print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {m} {full_url} (>=80% trường trùng lần ghi 2xx trước) - kiểm tra trang danh sách có hàng mới chưa; chỉ gọi lại với allow_duplicate=True nếu thật sự cần tạo thêm.", file=sys.stderr)
+        prior = _near_dup_prior(m, full_url, pairs) if pairs and m != "DELETE" and not allow_duplicate else None
+        if prior and prior["diff_count"] == 0:
+            print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already committed: {prior['response']!r}); pass allow_duplicate=True to send again", file=sys.stderr)
+            return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
+        if prior and prior["block"]:
+            print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {m} {full_url} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); pass allow_duplicate=True to send again", file=sys.stderr)
             return (409, {"near_duplicate_skip": True}) if parse_json else (409, '{"near_duplicate_skip": true}')
+        if prior:
+            print(f"[vnpt_kit WARN] NEAR_DUP_WARN {m} {full_url} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); write will proceed", file=sys.stderr)
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
@@ -2255,13 +2330,21 @@ class HttpSession:
             if method in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
                 payload_hash = hashlib.sha256(body).hexdigest()[:16]
                 if _has_prior_2xx_write(method, target, payload_hash):
-                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already 2xx)", file=sys.stderr)
+                    snippet = _prior_response_snippet(method, target, payload_hash)
+                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {snippet!r}); pass allow_duplicate=True to send again", file=sys.stderr)
                     req = urllib.request.Request(target, headers=req_headers, method=method)
                     return (200, '{"idempotent_skip": true}'), req, []
-                if pairs and _near_dup_prior(method, target, pairs):
-                    print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {method} {target} (>=80% trường trùng lần ghi 2xx trước) — kiểm tra trang danh sách trước khi gửi lại với allow_duplicate=True.", file=sys.stderr)
+                prior = _near_dup_prior(method, target, pairs) if pairs and method != "DELETE" else None
+                if prior and prior["diff_count"] == 0:
+                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {prior['response']!r}); pass allow_duplicate=True to send again", file=sys.stderr)
+                    req = urllib.request.Request(target, headers=req_headers, method=method)
+                    return (200, '{"idempotent_skip": true}'), req, []
+                if prior and prior["block"]:
+                    print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); pass allow_duplicate=True to send again", file=sys.stderr)
                     req = urllib.request.Request(target, headers=req_headers, method=method)
                     return (409, '{"near_duplicate_skip": true}'), req, []
+                if prior:
+                    print(f"[vnpt_kit WARN] NEAR_DUP_WARN {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); write will proceed", file=sys.stderr)
             req = urllib.request.Request(target, data=body, headers=req_headers, method=method)
             try:
                 with opener.open(req, timeout=timeout) as resp:
@@ -2597,18 +2680,20 @@ def save_plan(name, rows):
 
 
 def apply_plan(name, write_fn, read_fn):
-    res = {"written": [], "skipped": [], "refused": [], "failed": []}
+    res = {"written": [], "skipped": [], "refused": [], "failed": [], "read_failed": []}
     for r in load_state(name, []) or []:
         live = None if r.get("skip") else read_fn(r)
-        if r.get("skip") or _match(live, r["target"]):
+        if not r.get("skip") and live is None:
+            res["read_failed"].append((r["id"], "sửa read_fn (trả về None)"))
+        elif r.get("skip") or _match(live, r["target"]):
             res["skipped"].append(r["id"])
         elif not _match(live, r["baseline"]):
             res["refused"].append((r["id"], live))
         else:
             write_fn(r)
             res["written" if _match(read_fn(r), r["target"]) else "failed"].append(r["id"])
-    if res["refused"] or res["failed"]:
-        print("[vnpt_kit WARN] apply_plan refused/failed:", res["refused"][:5], res["failed"][:5], file=sys.stderr)
+    if res["refused"] or res["failed"] or res["read_failed"]:
+        print("[vnpt_kit WARN] apply_plan refused/failed/read_failed:", res["refused"][:5], res["failed"][:5], res["read_failed"][:5], file=sys.stderr)
     return res
 
 
