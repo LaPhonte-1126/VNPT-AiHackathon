@@ -41,6 +41,23 @@ _XLSX_ERR_TOKENS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#
 _CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
 
 
+def ocr_index(path: str = "/tmp/work/ocr/index.json") -> dict[str, Any]:
+    """Return OCR provenance metadata, or empty maps when the index is unavailable."""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return {"by_source": {}, "by_ocr_path": {}}
+    if not isinstance(data, dict):
+        return {"by_source": {}, "by_ocr_path": {}}
+    by_source = data.get("by_source")
+    by_ocr_path = data.get("by_ocr_path")
+    return {
+        "by_source": by_source if isinstance(by_source, dict) else {},
+        "by_ocr_path": by_ocr_path if isinstance(by_ocr_path, dict) else {},
+    }
+
+
 def read_pdf(path: str, page_start: int | None = None, page_end: int | None = None, timeout: int = 20) -> str:
     """Extract layout-preserving text from a PDF via pdftotext with disk caching (no pypdf/fitz needed)."""
     abs_p = os.path.abspath(path)

@@ -20,6 +20,38 @@ from .probe import _safe_int
 from .workspace import WorkspaceIndex
 
 
+def _merge_ocr_index(
+    index: dict[str, Any],
+    source_path: str,
+    page: int | None,
+    ocr_path: str,
+    label: str,
+    kind: str,
+    tier: str,
+    chars: int,
+) -> dict[str, Any]:
+    """Merge one OCR artifact into the provenance index, preferring pro results."""
+    by_source = index.setdefault("by_source", {})
+    by_ocr_path = index.setdefault("by_ocr_path", {})
+    record = {
+        "source_path": source_path,
+        "page": page,
+        "label": label,
+        "kind": kind,
+        "tier": tier,
+        "chars": chars,
+    }
+    prior = by_ocr_path.get(ocr_path)
+    if prior and prior.get("tier", "").startswith("v-pro") and not tier.startswith("v-pro"):
+        record = prior
+    by_ocr_path[ocr_path] = record
+    source_records = by_source.setdefault(source_path, [])
+    source_records[:] = [entry for entry in source_records if entry.get("ocr_path") != ocr_path]
+    source_records.append({"page": record["page"], "ocr_path": ocr_path, "label": record["label"],
+                           "kind": record["kind"], "tier": record["tier"], "chars": record["chars"]})
+    return index
+
+
 async def extract_vision_batch(
     agent: Any,
     env: BaseEnvironment,
@@ -326,7 +358,7 @@ async def extract_vision_batch(
                                 read_file_cache.pop(_rk, None)
                         if ws_index is not None and saved_p:
                             ws_index.record_ocr_file(ckey[0], saved_p)
-                        save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
+                        save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
                         return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True
                     except Exception as exc:
                         last_err = f"{type(exc).__name__}: {exc}"
@@ -352,7 +384,42 @@ async def extract_vision_batch(
         if ok_i:
             any_ok = True
     merged = "\n\n".join(blocks) + capped_note
+    index_state = getattr(agent, "_ocr_index_state", None)
+    if not isinstance(index_state, dict):
+        index_state = {}
+        setattr(agent, "_ocr_index_state", index_state)
+    idx = index_state.setdefault(id(env), {"by_source": {}, "by_ocr_path": {}})
+    if ocr_file_index is not None:
+        for (src_key, _sz, _mtime), (is_pro, content, saved_p) in ocr_file_index.items():
+            if saved_p and saved_p.startswith("/tmp/work/ocr/"):
+                src_path, page = src_key, None
+                m_page = re.search(r"#p(\d+)$", src_key)
+                if m_page:
+                    src_path, page = src_key[:m_page.start()], int(m_page.group(1))
+                _merge_ocr_index(idx, src_path, page, saved_p, src_key, "ocr", "v-pro" if is_pro else "v-swift", len(content))
+    for (label, _img_path, ckey), (blk, _pt, _ct, ok_i) in zip(items, results):
+        if not ok_i:
+            continue
+        cached = vision_cache.get(ckey)
+        saved_p = cached[1] if cached else ""
+        if not saved_p.startswith("/tmp/work/ocr/"):
+            continue
+        src_key = ckey[0]
+        m_page = re.search(r"#p(\d+)$", src_key)
+        source_path, page = (src_key[:m_page.start()], int(m_page.group(1))) if m_page else (src_key, None)
+        tier_m = re.search(r"\((v-pro(?: \(auto\))?|v-swift)\)", blk)
+        tier = tier_m.group(1) if tier_m else ("v-pro" if ckey[3] else "v-swift")
+        full_text = cached[0] if cached else blk
+        _merge_ocr_index(idx, source_path, page, saved_p, label, "ocr", tier, len(full_text))
+
+    async def _save_ocr_index() -> None:
+        try:
+            await agent._upload_text(env, "/tmp/work/ocr/index.json", json.dumps(idx, ensure_ascii=False, indent=2))
+        except Exception:
+            pass
+
     if len(merged) <= 5500:
+        await _save_ocr_index()
         return merged, any_ok, total_pt, total_ct
 
     summary_rows: list[str] = []
@@ -365,6 +432,12 @@ async def extract_vision_batch(
             await agent._upload_text(env, tb_path, tb_raw)
         except Exception:
             tb_path = "(chưa lưu)"
+        if tb_path.startswith("/tmp/work/ocr/"):
+            idx.setdefault("by_ocr_path", {})[tb_path] = {
+                "source_path": "pdftotext", "page": None,
+                "label": f"pdftotext ({len(text_blocks)} trang)", "kind": "pdftotext",
+                "tier": "pdftotext", "chars": len(tb_raw),
+            }
         tb_snip = re.sub(r"\s+", " ", tb_raw.strip())[:140].replace("|", "/")
         summary_rows.append(
             f"| pdftotext ({len(text_blocks)} trang) | {len(tb_raw)} ký tự / {tb_raw.count(chr(10)) + 1} dòng | `{tb_path}` | {tb_snip} |"
@@ -390,7 +463,7 @@ async def extract_vision_batch(
         )
     header = (
         f"[TÓM TẮT OCR ({len(results)} ảnh/trang, tổng gốc {len(merged)} ký tự > 5500 — "
-        "toàn văn đã lưu tại `/tmp/work/ocr/*.txt` để giữ ngữ cảnh gọn)]\n"
+        "toàn văn đã lưu tại `/tmp/work/ocr/*.txt`; tra cứu nguồn bằng `/tmp/work/ocr/index.json` hoặc `vnpt_kit.ocr_index()`)]\n"
         "| Nguồn | Kích thước | Tệp toàn văn | Trích ngắn |\n"
         "|---|---|---|---|\n"
         + "\n".join(summary_rows)
@@ -398,4 +471,5 @@ async def extract_vision_batch(
     )
     if err_blocks:
         header += "\n\n" + "\n\n".join(err_blocks)
+    await _save_ocr_index()
     return header + capped_note, any_ok, total_pt, total_ct

@@ -27,7 +27,7 @@ _BASE_TOOL_SCHEMAS: list[dict] = [
             "name": "extract_vision",
             "description": (
                 "Trích xuất chữ Việt, số, ngày và bảng Markdown từ nhiều ảnh/PDF scan SONG SONG trong 1 lượt "
-                "(lưu văn bản bền vững vào `/tmp/work/ocr/*.txt`)."
+                "(lưu văn bản bền vững vào `/tmp/work/ocr/*.txt`; tra cứu nguồn bằng `/tmp/work/ocr/index.json` hoặc `vnpt_kit.ocr_index()`)."
             ),
             "parameters": {
                 "type": "object",
@@ -362,7 +362,7 @@ def build_system_prompt(
     ]
     if has_docs_or_images:
         parts.append(
-            "4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`, không OCR lặp). "
+            "4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`; nguồn ở `/tmp/work/ocr/index.json` qua `vnpt_kit.ocr_index()`, không OCR lặp). "
             "Tên riêng/dấu thanh dễ nhầm: đối chiếu với danh sách/DB bằng `match_vn_entity` và soi 1:1 bằng `view_image(crop=...)` khi lệch dấu."
         )
     parts.append("\n".join(kit_lines))
@@ -374,7 +374,7 @@ def build_system_prompt(
     if has_parallel:
         ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
     if has_web_api:
-        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler JS; HTTP 415 cần `post_json`/`put_json`/`patch_json` gửi JSON; timeout ghi thì `GET` kiểm tra trước.")
+        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler JS; HTTP 405 kiểm tra `Allow`, 415 cần helper JSON; timeout ghi thì `GET` kiểm tra trước.")
     if has_gui_api or has_x11:
         ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
         ops.append("- Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt). Bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết.")
