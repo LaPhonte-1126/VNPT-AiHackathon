@@ -311,9 +311,11 @@ def select_turn_decision(
         )
         or (finalize_mode and not medium_finalize_done and remaining_sec >= 90.0)
     )
-    effort = "medium" if has_effort_budget and hard_escalate else "low"
-    if effort == "low" and has_effort_budget and medium_turns_used < medium_turn_cap and proactive_medium:
-        effort = "medium"
+    effort = (
+        "medium"
+        if (has_effort_budget and medium_turns_used < medium_turn_cap and (hard_escalate or proactive_medium))
+        else "low"
+    )
 
     if mode == "pro":
         return models["pro"], True, False, effort, "mode_pro"
