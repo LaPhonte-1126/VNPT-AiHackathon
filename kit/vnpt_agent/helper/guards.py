@@ -46,9 +46,19 @@ def check_missing_python_imports(
         return bool(set(names) & {"ImportError", "ModuleNotFoundError", "Exception"})
 
     guarded = set()
+    def mark_executed_imports(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            guarded.add(id(node))
+            return
+        for child in ast.iter_child_nodes(node):
+            mark_executed_imports(child)
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Try) and any(catches_import_error(h) for h in node.handlers):
-            guarded.update(id(child) for child in node.body if isinstance(child, (ast.Import, ast.ImportFrom)))
+            for child in node.body:
+                mark_executed_imports(child)
 
     missing = {str(package).strip().split(".")[0] for package in missing_packages if str(package).strip()}
     found = set()

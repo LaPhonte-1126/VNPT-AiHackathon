@@ -2919,15 +2919,20 @@ def apply_plan(name, write_fn, read_fn=None):
             continue
         item_id = str(r.get("id", r.get("sku", r.get("code", ""))))
         status, readback_ok, error = "failed", None, "invalid plan item"
+        failure_stage = "write"
         prior_ctx = dict(_ACTIVE_PLAN_CTX)
         _ACTIVE_PLAN_CTX.update({"plan_key": safe_key, "item_id": item_id})
         try:
-            if r.get("skip") or r.get("action") == "skip":
+            if "id" not in r:
+                res["failed"].append(None)
+                status, error = "failed", "plan item missing id"
+            elif r.get("skip") or r.get("action") == "skip":
                 res["skipped"].append(r.get("id"))
                 status, error = "skipped", ""
             else:
                 live = None
                 if read_fn is not None:
+                    failure_stage = "read"
                     try:
                         live = read_fn(r)
                     except Exception as exc:
@@ -2943,7 +2948,9 @@ def apply_plan(name, write_fn, read_fn=None):
                         res["refused"].append((r.get("id"), live))
                         status, error = "failed", "baseline mismatch"
                     else:
+                        failure_stage = "write"
                         write_fn(r)
+                        failure_stage = "read"
                         try:
                             after = read_fn(r)
                         except Exception as exc:
@@ -2969,11 +2976,10 @@ def apply_plan(name, write_fn, read_fn=None):
                     res["written"].append(r.get("id"))
                     status, error = "written_unverified", ""
         except Exception as exc:
-            if r.get("id") not in [x[0] for x in res["read_failed"] if isinstance(x, tuple)]:
-                if "read_fn" in str(exc):
-                    res["read_failed"].append((r.get("id"), str(exc)))
-                else:
-                    res["failed"].append(r.get("id"))
+            if failure_stage == "read":
+                res["read_failed"].append((r.get("id"), str(exc)))
+            else:
+                res["failed"].append(r.get("id"))
             error = str(exc)[:160]
         finally:
             _ACTIVE_PLAN_CTX.update(prior_ctx)
@@ -3014,9 +3020,11 @@ def plan_summary(work_dir: str = "/tmp/work") -> list[dict]:
             if not isinstance(item, dict):
                 continue
             st = item.get("status")
-            skip = bool(item.get("skip")) or item.get("action") == "skip" or st in ("skip", "skipped")
+            explicit_skip = bool(item.get("skip")) or item.get("action") == "skip"
+            skip = explicit_skip or st in ("skip", "skipped")
             if not skip: summary["actionable"] += 1
-            if st == "verified": summary["done_verified"] += 1
+            if explicit_skip: summary["skipped"] += 1
+            elif st == "verified": summary["done_verified"] += 1
             elif st in ("written_unverified", "done"): summary["written_unverified"] += 1
             elif st in (None, "pending") and not skip: summary["pending"] += 1
             elif st in ("skip", "skipped"): summary["skipped"] += 1
