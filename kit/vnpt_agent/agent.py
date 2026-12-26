@@ -1504,7 +1504,7 @@ class VNPTBuilderAgent(BaseAgent):
                 prefix = f"{ocr_dir}/p"
                 rc_r, _, err_r = await self._exec(
                     env,
-                    f"mkdir -p {ocr_dir} && pdftoppm -png -r 110 -f {p_start} -l {ocr_end} {shlex.quote(p)} {prefix} && ls -1 {prefix}*.png 2>/dev/null || true",
+                    f"if mkdir -p {ocr_dir}; then pdftoppm -png -r 110 -f {p_start} -l {ocr_end} {shlex.quote(p)} {prefix}; _rc=$?; else _rc=$?; fi; ls -1 {prefix}*.png 2>/dev/null; exit $_rc",
                     timeout_sec=25,
                 )
                 _, ls_png, _ = await self._exec(env, f"ls -1 {prefix}*.png 2>/dev/null || true", timeout_sec=10)
@@ -1696,12 +1696,12 @@ class VNPTBuilderAgent(BaseAgent):
             i += 1
         return finished
 
-    async def _cleanup_bg_jobs(self, env: BaseEnvironment, bg_jobs: dict[str, dict[str, Any]]) -> None:
+    async def _cleanup_bg_jobs(self, env: BaseEnvironment, bg_jobs: dict[str, dict[str, Any]], *, timeout_sec: int = 8) -> None:
         pids = [j["pid"] for j in bg_jobs.values() if j["status"] == "running" and str(j["pid"]).isdigit()]
         if not pids:
             return
         kills = " ; ".join(f"kill -TERM -{p} 2>/dev/null || kill -TERM {p} 2>/dev/null || true" for p in pids)
-        await self._exec(env, kills, timeout_sec=8)
+        await self._exec(env, kills, timeout_sec=max(2, int(timeout_sec)))
         for j in bg_jobs.values():
             if j["status"] == "running":
                 j["status"] = "killed"
@@ -1899,9 +1899,16 @@ class VNPTBuilderAgent(BaseAgent):
 
         combined = body_out + (f"\n[STDERR]\n{err}" if err else "")
         if rc == 124 and failed_pdf_paths is not None and any(kw in code.lower() for kw in PDF_EXTRACT_KEYWORDS):
-            pdfs_py = _extract_pdf_paths(code)
-            if pdfs_py:
-                failed_pdf_paths.update(pdfs_py)
+            code_l = code.lower()
+            has_pdf_to = "[pdf_timeout]" in combined.lower()
+            has_other_heavy = any(
+                tok in code_l
+                for tok in ("load_session", "httpsession", "http_get", "get_many", "requests.", "urllib.", "re.findall", "re.search")
+            )
+            if has_pdf_to or not has_other_heavy:
+                pdfs_py = _extract_pdf_paths(code)
+                if pdfs_py:
+                    failed_pdf_paths.update(pdfs_py)
         soft_err = _is_soft_html_or_api_error(rc, combined)
         if len(combined) > MAX_TOOL_OUT_CHARS:
             overflow_path = f"/tmp/work/outputs/cmd_{cmd_counter}.txt"
@@ -2256,10 +2263,21 @@ class VNPTBuilderAgent(BaseAgent):
         file_schema = dossier["schema"]
         probe_imgs = extract_probe_images(probe_raw)
         api_map = str(dossier.get("api_map") or "").strip()
+        _seed_url = ""
         if api_map:
-            _m_seed_url = re.search(r"https?://(?!gui\.local\b)[^/\s,;:\]]+", api_map, flags=re.I)
+            _m_seed_url = re.search(r"https?://(?!gui\.local\b)[^/\s,;:\]\"'<>)]+", api_map, flags=re.I)
             if _m_seed_url:
-                await self._upload_text(environment, "/tmp/work/cache/http_base_url.txt", _m_seed_url.group(0))
+                _seed_url = _m_seed_url.group(0)
+        if not _seed_url and instruction:
+            _cand_urls = [
+                m.group(0)
+                for m in re.finditer(r"https?://(?!gui\.local\b)[A-Za-z0-9._-]+(?::\d+)?", instruction, flags=re.I)
+            ]
+            _uniq_origins = list(dict.fromkeys(_cand_urls))
+            if len(_uniq_origins) == 1:
+                _seed_url = _uniq_origins[0]
+        if _seed_url:
+            await self._upload_text(environment, "/tmp/work/cache/http_base_url.txt", _seed_url)
         blocked_http_hosts: list[str] = []
         non_gui_hosts = [h for h in probe_hosts if h.endswith(".local") and "gui" not in h.lower()]
         _surf_parts: list[str] = []
@@ -4962,7 +4980,8 @@ class VNPTBuilderAgent(BaseAgent):
                 if should_finish:
                     break
         finally:
-            if _full_trace_path is not None:
+            _rem_total = 592.0 - (time.monotonic() - t0)
+            if _full_trace_path is not None and _rem_total >= 6.0:
                 try:
                     _wd = self.logs_dir / "work_dump"
                     _wd.mkdir(parents=True, exist_ok=True)
@@ -4974,16 +4993,19 @@ class VNPTBuilderAgent(BaseAgent):
                         "print(json.dumps(res,ensure_ascii=False))"
                     )
                     _dump_cmd = f"python3 -c {shlex.quote(_dump_py)}"
-                    _rc_d, _out_d, _ = await self._exec(environment, _dump_cmd, timeout_sec=15)
+                    _dump_t = max(3, min(10, int(_rem_total - 4)))
+                    _rc_d, _out_d, _ = await self._exec(environment, _dump_cmd, timeout_sec=_dump_t)
                     if _rc_d == 0 and _out_d.strip():
                         _dobj = json.loads(_out_d.strip().splitlines()[-1])
                         (_wd / "work_dump.json").write_text(json.dumps(_dobj, ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception:
                     pass
-            try:
-                await self._cleanup_bg_jobs(environment, bg_jobs)
-            except Exception:
-                pass
+            _rem_cleanup = 594.0 - (time.monotonic() - t0)
+            if _rem_cleanup >= 4.0:
+                try:
+                    await self._cleanup_bg_jobs(environment, bg_jobs, timeout_sec=max(2, min(8, int(_rem_cleanup - 2))))
+                except Exception:
+                    pass
             await client.close()
             context.n_input_tokens = total_in
             context.n_output_tokens = total_out

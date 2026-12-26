@@ -40,27 +40,48 @@ _CELL_REF_RE = re.compile(r"[A-Za-z]+[1-9]\d*")
 
 
 def read_pdf(path: str, page_start: int | None = None, page_end: int | None = None, timeout: int = 20) -> str:
-    """Extract layout-preserving text from a PDF via pdftotext (no pypdf/fitz needed)."""
+    """Extract layout-preserving text from a PDF via pdftotext with disk caching (no pypdf/fitz needed)."""
+    abs_p = os.path.abspath(path)
+    cache_path = ""
+    try:
+        st = os.stat(abs_p)
+        sig = f"{abs_p}|{st.st_size}|{st.st_mtime_ns}|{page_start}|{page_end}"
+        cache_dir = "/tmp/work/cache"
+        cache_path = os.path.join(cache_dir, f"pdf_{hashlib.sha1(sig.encode('utf-8', 'ignore')).hexdigest()[:14]}.txt")
+        if os.path.isfile(cache_path):
+            with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
+                return f.read()
+    except OSError:
+        cache_path = ""
     cmd = ["pdftotext", "-layout"]
     if page_start is not None:
         cmd += ["-f", str(int(page_start))]
     if page_end is not None:
         cmd += ["-l", str(int(page_end))]
     cmd += [path, "-"]
-    res = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"[PDF_TIMEOUT] pdftotext timed out after {timeout}s on {path}") from exc
     if res.returncode != 0:
         raise RuntimeError(f"pdftotext rc={res.returncode}: {(res.stderr or res.stdout)[:400]}")
-    if not (res.stdout or "").strip():
-        return "[SCANNED_OR_EMPTY_PDF: hãy dùng extract_vision]"
-    return res.stdout
+    out = res.stdout if (res.stdout or "").strip() else "[SCANNED_OR_EMPTY_PDF: hãy dùng extract_vision]"
+    if cache_path:
+        try:
+            os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+            with open(cache_path, "w", encoding="utf-8") as f:
+                f.write(out)
+        except OSError:
+            pass
+    return out
 
 
 def _docx_elem_text(el: ET.Element, ns: str) -> str:
@@ -1494,9 +1515,9 @@ class HttpSession:
         return ck or None
 
     @classmethod
-    def from_session(cls, path: str = "/app/.session") -> "HttpSession":
+    def from_session(cls, path: str = "/app/.session", base_url: str = "") -> "HttpSession":
         """Alias for `from_session_file` (models often guess this name)."""
-        return cls.from_session_file(path)
+        return cls.from_session_file(path, base_url=base_url)
 
     @staticmethod
     def _load_cached_base_url() -> str:
@@ -1526,10 +1547,10 @@ class HttpSession:
             pass
 
     @classmethod
-    def from_session_file(cls, path: str = "/app/.session") -> "HttpSession":
+    def from_session_file(cls, path: str = "/app/.session", base_url: str = "") -> "HttpSession":
         """Create a session pre-loaded with cookie (and optional base_url) from `/app/.session`."""
         ck = ""
-        base_url = ""
+        found_base = str(base_url or "").strip()
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 raw = f.read().strip()
@@ -1538,7 +1559,8 @@ class HttpSession:
                     data = json.loads(raw)
                     if isinstance(data, dict):
                         ck = str(data.get("cookie") or data.get("cookies") or "").strip()
-                        base_url = str(data.get("base_url") or data.get("origin") or data.get("url") or "").strip()
+                        if not found_base:
+                            found_base = str(data.get("base_url") or data.get("origin") or data.get("url") or "").strip()
                 except ValueError:
                     ck = raw
             else:
@@ -1548,17 +1570,17 @@ class HttpSession:
                     if not s:
                         continue
                     m_url = re.match(r"^(?:base_url|url|origin)\s*[:=]\s*(https?://\S+)$", s, flags=re.I)
-                    if m_url and not base_url:
-                        base_url = m_url.group(1)
-                    elif re.match(r"^https?://\S+$", s, flags=re.I) and not base_url:
-                        base_url = s
+                    if m_url and not found_base:
+                        found_base = m_url.group(1)
+                    elif re.match(r"^https?://\S+$", s, flags=re.I) and not found_base:
+                        found_base = s
                     else:
                         ck_parts.append(s)
                 ck = "; ".join(ck_parts)
-        if not cls._normalize_base_url(base_url):
+        if not cls._normalize_base_url(found_base):
             env_url = os.environ.get("APP_URL") or os.environ.get("BASE_URL") or ""
-            base_url = cls._normalize_base_url(env_url) or cls._load_cached_base_url()
-        return cls(cookie=ck or None, base_url=base_url)
+            found_base = cls._normalize_base_url(env_url) or cls._load_cached_base_url()
+        return cls(cookie=ck or None, base_url=found_base)
 
     def _resolve_url(self, url: str) -> str:
         raw = str(url or "").strip()
@@ -1935,18 +1957,35 @@ class HttpSession:
         from concurrent.futures import ThreadPoolExecutor
 
         resolved = [self._resolve_url(u) for u in urls]
-        # Build Cookie header snapshot per target URL on the calling thread to avoid cross-host/path leakage.
+        # Snapshot headers per URL on the calling thread and strip Cookie on cross-origin/path redirects.
         req_specs = [
             (u, self._build_headers(u, extra=headers, cookie=self._merge_cookie_header(u, self.default_cookie)))
             for u in resolved
         ]
         workers = max(1, min(int(max_workers or 6), 12, len(req_specs)))
 
+        class _SafeCookieRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+                new_req = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+                if new_req is not None:
+                    old_u = urllib.parse.urlsplit(req.full_url)
+                    new_u = urllib.parse.urlsplit(new_req.full_url)
+                    if (
+                        old_u.scheme.lower() != new_u.scheme.lower()
+                        or old_u.netloc.lower() != new_u.netloc.lower()
+                        or old_u.path != new_u.path
+                    ):
+                        new_req.headers.pop("Cookie", None)
+                        new_req.unredirected_hdrs.pop("Cookie", None)
+                return new_req
+
+        opener = urllib.request.build_opener(_SafeCookieRedirect())
+
         def _fetch_one(spec: tuple[str, dict[str, str]]) -> tuple[int, str]:
             target, req_hdr = spec
             req = urllib.request.Request(target, headers=req_hdr, method="GET")
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with opener.open(req, timeout=timeout) as resp:
                     return int(getattr(resp, "status", 200)), resp.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as e:
                 body = e.read().decode("utf-8", errors="replace") if getattr(e, "fp", None) else str(e)
@@ -2208,9 +2247,9 @@ def load_state(key: str, default: Any = None) -> Any:
         return json.load(f)
 
 
-def load_session(path: str = "/app/.session") -> HttpSession:
-    """Shortcut returning `HttpSession.from_session_file(path)`."""
-    return HttpSession.from_session_file(path)
+def load_session(path: str = "/app/.session", base_url: str = "") -> HttpSession:
+    """Shortcut returning `HttpSession.from_session_file(path, base_url=base_url)`."""
+    return HttpSession.from_session_file(path, base_url=base_url)
 
 
 read_csv = read_table
