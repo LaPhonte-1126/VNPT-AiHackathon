@@ -337,55 +337,33 @@ def build_system_prompt(
     has_web_api: bool = True,
     has_docs_or_images: bool = True,
 ) -> str:
-    """Build a lean, surface-aware system prompt to avoid sending unused rules every step."""
-    kit_lines = [
-        "5. **Hàm Python trong `/tmp/vnpt_kit.py`** (CHỈ gọi bên trong `exec_python`, KHÔNG phải tool trực tiếp — cấm gọi `read_pdf`/`read_xlsx_sheets` làm tool; thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`):",
-        "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`→`list[dict]`, `read_xlsx_sheets`→`dict[sheet->{headers,rows}]` (KHÔNG slice trực tiếp như list), `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh).",
-        "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `strip_vn_accents`, `match_vn_entity(text,cands)`, `detect_vn_encoding`, `auto_decode_vn(s)->(text,enc)`, `tcvn3_to_unicode`, `vni_to_unicode`.",
-        "   - Trạng thái: `save_state(key, obj)->str`, `load_state(key, default=None)->Any` (`plan`/`checklist` → `/tmp/work/<key>.json`), `save_plan(name, rows)->str` (`rows`: `list[dict(id, baseline, target)|dict(id, skip)]`), `apply_plan(name, write_fn, read_fn)->dict` (khóa `written/skipped/refused/failed`; bỏ qua nếu live==target, từ chối nếu live!=baseline), `enum_of(rows, field)->list[str]`, `assert_enum(rows, field, literal)->literal` (ValueError nếu không thuộc giá trị quan sát), `load_session(path='/app/.session')->HttpSession`.",
-    ]
-    if has_web_api:
-        kit_lines.append(
-            "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), `discover_write_endpoints(js_or_html)->list[dict]`, `extract_tables(html)` (dòng là `dict`), "
-            "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
-            "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
-            "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
-            "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`; `pager_info(html)->dict|None` (`page`,`pages`,`total:str`; HTML phân trang: `get_many` qua `page=1..pages`); ghi gần-trùng lần 2xx trước bị `NEAR_DUPLICATE_SKIP` (HTTP 409) trừ khi `allow_duplicate=True`). Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
-        )
+    """Build the fixed (per-episode immutable) core prompt.
+
+    Surface-specific kit contracts and playbooks live in `helper/skills.py` (`skill_web_api`,
+    `skill_files_vn`, `skill_ocr`, `skill_gui`) and are injected once into the first user turn,
+    so this prefix never changes mid-episode and stays prompt-cache friendly.
+    """
     parts = [
-        "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`).",
+        "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`). Quy trình riêng từng bề mặt (web/API, tệp VN, OCR, GUI) nằm ở mục `Kỹ năng` của lượt người dùng đầu/ghi chú ghim sau đó.",
         "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
-        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** ghim kế hoạch toàn bài ngắn gồm nguồn + quy tắc ngoại lệ, kênh ghi/queue `N` mục, sanity-check số học trước khi commit và read-back xác minh.\n"
-        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (`save_plan('plan', rows)` đóng băng baseline→target 1 lần, nhiều mục thêm `checklist` mặc định `\"pending\"`; điều kiện loại trừ viết thành `skip` trong plan và so trạng thái bằng `assert_enum`) → (3) ghi bằng `apply_plan` (không tính lại % trên giá trị live) + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back sớm. Gom nhiều tool call độc lập trong 1 lượt thay vì tách lẻ.",
+        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** ghim kế hoạch toàn bài ngắn gồm nguồn + quy tắc ngoại lệ, kênh ghi/queue `N` mục, sanity-check số học trước khi commit và read-back xác minh. Đọc quy chế xong ghim `key='policy'` 1 lần, không đọc lại.\n"
+        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (`save_plan('plan', rows)` đóng băng baseline→target 1 lần, nhiều mục thêm `checklist` mặc định `\"pending\"`; loại trừ viết thành `skip` trong plan, so trạng thái bằng `assert_enum`) → (3) ghi bằng `apply_plan` (không tính lại % trên giá trị live) + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back. Gom nhiều tool call độc lập trong 1 lượt.",
         "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
-        "   - Với tác vụ sắp xếp tệp/log/audit: tuân đúng tên tệp đích trong yêu cầu (không tự thêm tiền tố nếu không được yêu cầu), quét đủ mọi định dạng (.pdf/.png/.xlsx/.csv/.txt/.docx/.xml) và phân tích trường có cấu trúc thay vì lọc chuỗi thô.",
+        "4. **Hàm Python `/tmp/vnpt_kit.py`** (CHỈ gọi trong `exec_python`, KHÔNG phải tool trực tiếp; thiếu `openpyxl`/`pypdf`/`PIL`/`requests`/`pandas`/`numpy`; `/tmp` đã ở `sys.path`; chi tiết nhóm hàm theo bề mặt ở `Kỹ năng`):\n"
+        "   - Trạng thái: `save_state(key, obj)->str`, `load_state(key, default=None)->Any` (`plan`/`checklist` → `/tmp/work/<key>.json`), `save_plan(name, rows)->str` (`rows`: `list[dict(id, baseline, target)|dict(id, skip)]`), `apply_plan(name, write_fn, read_fn)->dict` (khóa `written/skipped/refused/failed`; bỏ qua nếu live==target, từ chối nếu live!=baseline), `enum_of(rows, field)->list[str]`, `assert_enum(rows, field, literal)->literal` (ValueError nếu không thuộc giá trị quan sát), `load_session(path='/app/.session')->HttpSession`.",
+        "5. **`/tmp/work/`:** tra `read_file(path, query=...)` thay vì lặp việc: `history.jsonl` | `outputs/cmd_*.txt` | `ocr/*.txt` | `jobs/j*.out` | `writes.jsonl`.",
     ]
-    if has_docs_or_images:
-        parts.append(
-            "4. **OCR song song:** nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`; nguồn ở `/tmp/work/ocr/index.json` qua `vnpt_kit.ocr_index()`, không OCR lặp). "
-            "Tên riêng/dấu thanh dễ nhầm: đối chiếu với danh sách/DB bằng `match_vn_entity` và soi 1:1 bằng `view_image(crop=...)` khi lệch dấu."
-        )
-    parts.append("\n".join(kit_lines))
-    parts.append(
-        "6. **`/tmp/work/`:** tra `read_file(path, query=...)` thay vì lặp việc: "
-        "`/tmp/work/history.jsonl` | `/tmp/work/outputs/cmd_*.txt` | `/tmp/work/ocr/*.txt` | `/tmp/work/jobs/j*.out` | `/tmp/work/writes.jsonl`."
-    )
     ops: list[str] = []
     if has_parallel:
         ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
-    if has_web_api:
-        ops.append("- Web/API: bám `api_map`, so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler JS; HTTP 405 kiểm tra `Allow`, 415 cần helper JSON; timeout ghi thì `GET` kiểm tra trước.")
-    if has_gui_api or has_x11:
-        ops.append("- GUI: lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`. Ghim `key='policy'`, `key='plan'`, `key='gui_state'`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`.")
-        ops.append("- Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt). Bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết.")
     if has_gui_api:
-        ops.append("- `gui_desktop`: đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"` (cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
+        ops.append("- `gui_desktop` (`http://gui.local:8000`): đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"` (mảng; cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
     if has_x11:
         ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
     if ops:
-        parts.append("7. **Thao tác:**\n   " + "\n   ".join(ops))
-    parts.append("8. **Read-back trước `finish`:** kiểm trạng thái thật (API/UI), công thức `.xlsx` (không `None`), NFC, đủ mục. Luôn gọi tool mỗi lượt.")
-    parts.append("9. **Chống bịa:** không tự điền suy đoán cho mục chưa xác minh/chưa ghi thật; ghi rõ trạng thái thiếu kèm lý do.")
+        parts.append("6. **Thao tác:**\n   " + "\n   ".join(ops))
+    parts.append("7. **Read-back trước `finish`:** kiểm trạng thái thật (API/UI), công thức `.xlsx` (không `None`), NFC, đủ mục. Luôn gọi tool mỗi lượt.")
+    parts.append("8. **Chống bịa:** không tự điền suy đoán cho mục chưa xác minh/chưa ghi thật; ghi rõ trạng thái thiếu kèm lý do.")
     return "\n".join(parts)
 
 

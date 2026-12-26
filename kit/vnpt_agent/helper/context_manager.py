@@ -90,6 +90,37 @@ def record_recent_error_sigs(
         del buf[:-limit]
 
 
+RECEIPT_STAT_KEYS: tuple[str, ...] = (
+    "candidates", "emitted", "skip_authoritative", "skip_newest", "skip_ocr", "skip_short", "skip_tool", "skip_failed",
+)
+_RECEIPT_PREFIXES = ("[biên lai:", "[tổng hợp ", "[đã gộp]")
+
+
+def new_receipt_stats() -> dict[str, int]:
+    """Zeroed per-call receipt decision counters (observability only; never alters compaction)."""
+    return dict.fromkeys(RECEIPT_STAT_KEYS, 0)
+
+
+def _bump(stats: dict[str, int], *keys: str) -> None:
+    for k in keys:
+        stats[k] += 1
+
+
+def prompt_role_chars(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    """Outbound prompt size by role (lengths/counts only, never message contents)."""
+    out = {"system": 0, "user": 0, "assistant": 0, "tool": 0, "tool_schema": 0, "n_images": 0}
+    for msg in messages:
+        role = str(msg.get("role") or "")
+        if role in ("system", "user", "assistant", "tool"):
+            out[role] += _estimate_chars([msg])
+        content = msg.get("content")
+        if isinstance(content, list):
+            out["n_images"] += sum(1 for part in content if isinstance(part, dict) and part.get("type") == "image_url")
+    if tools:
+        out["tool_schema"] = len(json.dumps(tools, ensure_ascii=False))
+    return out
+
+
 class ContextBudget:
     """Closed-loop token pressure tracker fed by real API `usage.prompt_tokens`.
 
@@ -108,6 +139,7 @@ class ContextBudget:
         self.frozen_cutoff: int = 0
         self.last_rollup_count: int = 0
         self.last_compacted_chars: int = 0
+        self.last_receipt_stats: dict[str, int] = new_receipt_stats()
 
     @property
     def chars_per_token(self) -> float:
@@ -552,6 +584,7 @@ def compact_with_budget(
     noise = noise_indices or set()
     budget.last_rollup_count = 0
     budget.last_compacted_chars = 0
+    budget.last_receipt_stats = rstats = new_receipt_stats()
     compacted_chars = 0
     pressure = budget.pressure(messages)
 
@@ -613,30 +646,52 @@ def compact_with_budget(
                 _ocr_budget_used += len(content)
 
     for idx, msg in enumerate(messages):
-        if msg.get("role") != "tool" or idx in pinned or idx in immutable or idx in protected_ocr_indices:
+        if msg.get("role") != "tool" or idx in pinned or idx in immutable:
+            continue
+        if idx in protected_ocr_indices:
+            _bump(rstats, "candidates", "skip_ocr")
             continue
         content = msg.get("content")
-        if not isinstance(content, str) or len(content) <= 1200:
+        if not isinstance(content, str):
+            continue
+        if len(content) <= 1200:
+            _bump(rstats, "candidates", "skip_short")
             continue
         tid = str(msg.get("tool_call_id") or "")
         tname, rargs = tc_lookup.get(tid, ("", ""))
-        if tid in protected_ids or tname not in ("read_file", "run_bash", "http_get"):
+        if tid in protected_ids:
+            _bump(rstats, "candidates", "skip_newest")
             continue
-        if _is_failed_tool_response(content) or _is_authoritative_source(tname, rargs, content):
+        if tname not in ("read_file", "run_bash", "http_get"):
+            _bump(rstats, "candidates", "skip_tool")
+            continue
+        if _is_failed_tool_response(content):
+            _bump(rstats, "candidates", "skip_failed")
+            continue
+        if _is_authoritative_source(tname, rargs, content):
+            _bump(rstats, "candidates", "skip_authoritative")
             continue
         if tname == "run_bash":
-            if not _bash_is_read_only(rargs) or not _EXIT_CODE_RE.match(content.lstrip()) or _EXIT_CODE_RE.match(content.lstrip()).group(1) != "0":
+            if not _bash_is_read_only(rargs):
+                _bump(rstats, "candidates", "skip_tool")
+                continue
+            if not _EXIT_CODE_RE.match(content.lstrip()) or _EXIT_CODE_RE.match(content.lstrip()).group(1) != "0":
+                _bump(rstats, "candidates", "skip_failed")
                 continue
         elif tname == "http_get":
             status_m = _HTTP_STATUS_RE.search(content[:1000])
             if not status_m or not 200 <= int(status_m.group(1)) < 300:
+                _bump(rstats, "candidates", "skip_failed")
                 continue
         elif content.lstrip().startswith(("Lỗi ", "Lỗi:", "Không thể đọc", "Không đọc được")):
+            _bump(rstats, "candidates", "skip_failed")
             continue
         new_content = format_typed_receipt(tname, rargs, content)
+        _bump(rstats, "candidates")
         if len(new_content) < len(content):
             msg["content"] = new_content
             compacted_chars += len(content) - len(new_content)
+            _bump(rstats, "emitted")
 
     # Unconditionally shrink bulky (>1,200c) code/file args to <=200c stubs even below pressure 0.78:
     #   - >=2 turns old: always shrink (unless immutable)
@@ -768,6 +823,8 @@ def compact_with_budget(
             tid = str(msg.get("tool_call_id") or "")
             tname, rargs = tc_lookup.get(tid, ("", ""))
             if _is_authoritative_source(tname, rargs, content):
+                if idx not in pinned and not content.startswith(_RECEIPT_PREFIXES):
+                    _bump(rstats, "candidates", "skip_authoritative")
                 continue
             if idx in pinned:
                 cap = 1400 if aggressive else 2400
@@ -776,15 +833,19 @@ def compact_with_budget(
                     compacted_chars += max(0, len(content) - len(new_content))
                     msg["content"] = new_content
                 continue
-            if idx in protected_ocr_indices:
-                continue
             # Normal and noise old tool outputs collapse to clean typed receipts.
-            if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
+            if content.startswith(_RECEIPT_PREFIXES):
+                continue
+            if idx in protected_ocr_indices:
+                _bump(rstats, "candidates", "skip_ocr")
                 continue
             if len(content) > (180 if idx in noise else 320):
                 new_content = format_typed_receipt(tname, rargs, content)
                 compacted_chars += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
+                _bump(rstats, "candidates", "emitted")
+            else:
+                _bump(rstats, "candidates", "skip_short")
     if pressure >= 0.75:
         before_chars = _estimate_chars(messages)
         budget.last_rollup_count = _rollup_old_receipts(

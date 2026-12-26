@@ -168,6 +168,8 @@ from .helper import (
     should_run_red_team,
     stitch_scroll_frames,
 )
+from .helper.context_manager import prompt_role_chars
+from .helper.skills import detect_runtime_skills
 from .tools import TOOL_SCHEMAS, build_system_prompt
 from .trajectory import TrajectoryWriter
 
@@ -2553,7 +2555,10 @@ class VNPTBuilderAgent(BaseAgent):
             instruction=instruction,
             api_map=api_map,
         )
-        skill_block = render_skill_block(skill_keys)
+        _skill_gui_api = bool(has_gui_api) if surf_probed else True
+        _skill_x11 = bool(has_x11) if surf_probed else True
+        skill_block = render_skill_block(skill_keys, has_gui_api=_skill_gui_api, has_x11=_skill_x11)
+        injected_skill_keys: set[str] = set(skill_keys)
 
         vision_hint = ""
         if len(probe_imgs) >= 2 or "SCANNED" in file_schema:
@@ -2589,6 +2594,7 @@ class VNPTBuilderAgent(BaseAgent):
             {"role": "system", "content": task_sys_prompt},
             {"role": "user", "content": user_intro},
         ]
+        _skill_scan_idx = len(messages)
         pinned_indices: set[int] = set()
         immutable_indices: set[int] = set()
         noise_indices: set[int] = set()
@@ -2840,6 +2846,25 @@ class VNPTBuilderAgent(BaseAgent):
                         "content": f"Lưu ý: còn {MAX_STEPS - step_idx} bước. Hãy ưu tiên ghi kết quả vào `/app/output/`, kiểm tra ngắn gọn và gọi `finish`.",
                     })
 
+                # New file types surfacing mid-episode: add each missing skill module once as an
+                # immutable `user` note (system prefix stays fixed; no synthetic tool messages).
+                _new_skills: list[str] = []
+                for _sm in messages[_skill_scan_idx:]:
+                    if _sm.get("role") == "tool" and isinstance(_sm.get("content"), str):
+                        _new_skills += [
+                            k for k in detect_runtime_skills(_sm["content"][:6000], injected_skill_keys | set(_new_skills))
+                        ]
+                _skill_scan_idx = len(messages)
+                if _new_skills:
+                    injected_skill_keys.update(_new_skills)
+                    messages.append({
+                        "role": "user",
+                        "content": "### Kỹ năng bổ sung (phát hiện loại tệp mới):\n"
+                        + render_skill_block(_new_skills, has_gui_api=_skill_gui_api, has_x11=_skill_x11),
+                    })
+                    immutable_indices.add(len(messages) - 1)
+                    _skill_scan_idx = len(messages)
+
                 compact_with_budget(
                     messages,
                     context_budget,
@@ -2850,6 +2875,8 @@ class VNPTBuilderAgent(BaseAgent):
                     protect_last_image_msgs=last_turn_image_msgs,
                 )
                 _step_extra: dict[str, Any] = {}
+                if context_budget.last_receipt_stats.get("candidates", 0) > 0:
+                    _step_extra["receipt_stats"] = {k: v for k, v in context_budget.last_receipt_stats.items() if v}
                 if context_budget.last_compacted_chars > 0 or context_budget.last_rollup_count > 0:
                     _step_extra["ctx_compact"] = {
                         "chars": context_budget.last_compacted_chars,
@@ -3029,6 +3056,7 @@ class VNPTBuilderAgent(BaseAgent):
                 _step_extra["xhigh_used"] = xhigh_turns_used
                 _step_extra["medium_used"] = medium_turns_used
                 _step_extra["est_prompt_chars"] = _sent_prompt_chars
+                _step_extra["prompt_role_chars"] = prompt_role_chars(send_messages, step_tools)
 
                 llm_cap = _compute_llm_cap(active_model, elapsed, soft_budget=TASK_SOFT_BUDGET_SEC, latency_tracker=latency_tracker)
                 if step_effort == "xhigh" and rem_sec_now >= 60.0:

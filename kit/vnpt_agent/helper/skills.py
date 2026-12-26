@@ -1,46 +1,100 @@
-"""Compact surface- and file-type-aware skill snippets injected statically at step 1
-(preserving prefix cache) plus lightweight runtime hints for mid-task events.
+"""Progressive-disclosure skills: 4 surface modules injected once into the first user turn.
+
+The `system` prompt stays fixed for the whole episode (prefix-cache friendly). Surface-specific
+`/tmp/vnpt_kit.py` contracts and playbooks live here and are appended to `user_intro` at step 1
+(deduped, ordered). If a new file type appears later, `detect_runtime_skills` lets the agent loop
+add a single pinned `user` note per module (never mutating `messages[0]`).
+
+Modules: `skill_web_api`, `skill_files_vn`, `skill_ocr`, `skill_gui`.
 """
 from __future__ import annotations
 
 import re
 from typing import Any
 
-# Each snippet stays tight (<= ~380 chars) so fixed prompt overhead remains lean.
-SKILLS: dict[str, str] = {
-    "gui_api": (
-        "[SKILL gui_api] Lập `Hàng đợi`+`Chuỗi mẫu` trong `plan`. Dò 1 mục chốt luồng, lặp `N-1` mục bằng `actions` "
-        "(`URL`/`Ctrl+F`, bỏ `screenshot` cuối; không gộp mù dropdown+Submit). Ghim `policy` 1 lần; read-back trạng thái thật."
-    ),
-    "x11_gui": (
-        "[SKILL x11_gui] Lập `Hàng đợi`+`Chuỗi mẫu`. Bảng dày: `xdotool` chụp `/tmp/r*.png` rồi `extract_vision(paths=[...])` 1 lượt. "
-        "Lặp bằng `actions` (`URL`/`Ctrl+F`, bỏ `screenshot` cuối; không gộp mù dropdown+Submit). Ghim `policy` 1 lần; cấm `pkill Xvfb`."
-    ),
-    "web_api": (
-        "[SKILL web_api] Bám `api_map` + `vnpt_kit.load_session()`. "
-        "Form: `http_forms(html)` (`fields`); bảng: `extract_tables(html)` (`dict`). "
-        "Phân trang `get_all_pages`, kiểm `len(items)==total`. Không gửi lại ghi đã OK."
-    ),
-    "excel": (
-        "[SKILL excel] Dùng `vnpt_kit.read_table`, `read_xlsx_sheets`, `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`. "
-        "Kiểm công thức đã tính (không `None`, không `#REF!/#DIV/0!/#VALUE!/#NAME?`)."
-    ),
-    "pdf_ocr": (
-        "[SKILL pdf_ocr] PDF text dùng `vnpt_kit.read_pdf`. PDF scan/>=2 ảnh gọi `extract_vision(paths=[...])` 1 lượt."
-    ),
-    "doc_xml_vn": (
-        "[SKILL doc_xml_vn] `.docx`/`xml`: `read_docx`/`read_xml`. Mã Việt cũ: `auto_decode_vn`/`tcvn3_to_unicode`/`vni_to_unicode`; chuẩn hóa `normalize_nfc`, `parse_vn_date`, `parse_vn_number`."
-    ),
-    "logs_bulk": (
-        "[SKILL logs_bulk] Lọc log/CSV/JSONL lớn bằng 1 script `exec_python`; kiểm múi giờ (UTC vs UTC+7), mã hóa, trùng lặp."
-    ),
+SKILL_KEYS: tuple[str, ...] = ("skill_web_api", "skill_files_vn", "skill_ocr", "skill_gui")
+
+# Legacy (pre-Wave 18B) keys still accepted by `render_skill_block`.
+_LEGACY_KEYS: dict[str, str] = {
+    "web_api": "skill_web_api",
+    "excel": "skill_files_vn",
+    "doc_xml_vn": "skill_files_vn",
+    "logs_bulk": "skill_files_vn",
+    "pdf_ocr": "skill_ocr",
+    "gui_api": "skill_gui",
+    "x11_gui": "skill_gui",
 }
+
+
+def skill_web_api() -> str:
+    """Web/HTML/HTTP helpers of `/tmp/vnpt_kit.py` + API playbook."""
+    return (
+        "[SKILL skill_web_api] Bám `api_map` + `load_session()`; so `len(items)==total`; trước khi đoán `PUT`/`POST` REST hãy kiểm tra "
+        "`discover_write_endpoints`/`http_forms` hoặc handler JS; HTTP 405 kiểm tra `Allow`, 415 cần helper JSON; timeout ghi thì `GET` kiểm tra trước; không gửi lại ghi đã OK.\n"
+        "   - Web/HTML: `http_forms(html)->list[dict]` (mỗi phần tử có `action`/`method`/`enctype`/`fields`, không `inputs`; KHÔNG index `http_forms(html)['fields']` trực tiếp), "
+        "`discover_write_endpoints(js_or_html)->list[dict]`, `extract_tables(html)` (dòng là `dict`), "
+        "`HttpSession(cookie=..., base_url=...)` (hoặc `cookies=`; `.from_session_file('/app/.session')` / `from_session`, `.cookies`/`.cookies.get_dict()`, tự nhớ `base_url` sau lần gọi URL tuyệt đối đầu; "
+        "`get`/`head`/`post_form`→`(st,str)`; `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json`→`(st,data)`; "
+        "`get_many(urls, max_workers=6)` tải song song nhiều trang; `post_many(specs, max_workers=4)` ghi song song nhiều mục; "
+        "`get_all_pages(url, items_key='items', limit=100, max_pages=100, params=None)`→`(st,list)`; "
+        "`pager_info(html)->dict|None` (`page`,`pages`,`total:str`; HTML phân trang: `get_many` qua `page=1..pages`); "
+        "ghi gần-trùng lần 2xx trước bị `NEAR_DUPLICATE_SKIP` (HTTP 409) trừ khi `allow_duplicate=True`). "
+        "Tắt: `http_get`/`http_post_form`/`http_post_json`/`get_json`/`post_json` (nhận `session=`)."
+    )
+
+
+def skill_files_vn() -> str:
+    """File readers/writers (xlsx/docx/xml/pdf/csv/log) + Vietnamese text helpers."""
+    return (
+        "[SKILL skill_files_vn] Tuân đúng tên tệp đích trong yêu cầu (không tự thêm tiền tố), quét đủ mọi định dạng (.pdf/.png/.xlsx/.csv/.txt/.docx/.xml), "
+        "phân tích trường có cấu trúc thay vì lọc chuỗi thô; log/CSV/JSONL lớn lọc bằng 1 script `exec_python`, kiểm múi giờ (UTC vs UTC+7), mã hóa, trùng lặp.\n"
+        "   - Tệp: `read_pdf`, `read_docx`, `read_xml`, `read_json`, `write_json`, `search_files`, `read_table`→`list[dict]`, "
+        "`read_xlsx_sheets`→`dict[sheet->{headers,rows}]` (KHÔNG slice trực tiếp như list), `update_xlsx_cells`, `write_xlsx(..., recalc=True)`, `recalc_xlsx`, `write_csv`, `read_file` (không ảnh). "
+        "Kiểm công thức đã tính (không `None`, không `#REF!/#DIV/0!/#VALUE!/#NAME?`).\n"
+        "   - VN: `parse_vn_date`, `parse_vn_number`, `normalize_nfc`, `strip_vn_accents`, `match_vn_entity(text,cands)`, `detect_vn_encoding`, "
+        "`auto_decode_vn(s)->(text,enc)`, `tcvn3_to_unicode`, `vni_to_unicode`."
+    )
+
+
+def skill_ocr() -> str:
+    """Parallel OCR playbook for images/scanned PDFs."""
+    return (
+        "[SKILL skill_ocr] Nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`; nguồn ở `/tmp/work/ocr/index.json` qua `vnpt_kit.ocr_index()`, không OCR lặp). "
+        "PDF có text dùng `read_pdf`. Tên riêng/dấu thanh dễ nhầm: đối chiếu danh sách/DB bằng `match_vn_entity` và soi 1:1 bằng `view_image(crop=...)` khi lệch dấu."
+    )
+
+
+def skill_gui(*, has_gui_api: bool = True, has_x11: bool = True) -> str:
+    """GUI playbook (HTTP `gui_desktop` and/or X11); schema contract stays in the fixed core."""
+    mode = "gui_desktop" if has_gui_api else "x11_gui"
+    both = " + `x11_gui`" if (has_gui_api and has_x11) else ""
+    extra = " Bảng dày: chụp `xdotool` `/tmp/r*.png` rồi `extract_vision(paths=[...])` 1 lượt." if has_x11 else ""
+    return (
+        f"[SKILL skill_gui] ({mode}{both}) Lập `Hàng đợi`+`Chuỗi mẫu` trong `plan`: dò 1 mục chốt luồng, lặp `N-1` mục bằng `actions` (`URL`/`Ctrl+F`, bỏ `screenshot` cuối). "
+        "Lưới 100px + chữ thập đỏ; theo dõi `[MÀN HÌNH: S#->S#]` và `diff%`; không lặp thao tác `(KHÔNG đổi)`/`(LẶP S#)`. "
+        "Menu/dropdown: mở và chọn mục trong cùng 1 mảng `actions` (menu đóng giữa 2 lượt); bảng + nút ghi: KHÔNG gộp click chọn dòng + click nút ghi cùng 1 batch khi chưa thấy mã bản ghi đổi ở khung chi tiết. "
+        "Ghim `key='policy'`, `key='plan'`, `key='gui_state'` 1 lần; read-back trạng thái thật." + extra
+    )
+
+
+_SKILL_FACTORIES = {
+    "skill_web_api": skill_web_api,
+    "skill_files_vn": skill_files_vn,
+    "skill_ocr": skill_ocr,
+    "skill_gui": skill_gui,
+}
+
+# Default full texts, kept for backward compatibility (`SKILLS[...]`).
+SKILLS: dict[str, str] = {k: fn() for k, fn in _SKILL_FACTORIES.items()}
 
 _VISUAL_INSPECT_RE = re.compile(
     r"con\s*dấu|chữ\s*ký|chứng\s*từ|ảnh\s*(?:đính\s*kèm|hóa\s*đơn|chứng\s*từ|biên\s*lai)|"
     r"mã\s*vạch|qr\s*code|biểu\s*đồ|đóng\s*dấu|stamp|signature|watermark",
     re.IGNORECASE,
 )
+_FILE_EXT_RE = re.compile(r"[\w./~-]+\.(xlsx|xls|docx|xml|pdf|png|jpe?g|webp|gif|csv|jsonl|log)\b", re.IGNORECASE)
+_FILES_EXT = frozenset({"xlsx", "xls", "docx", "xml", "pdf", "csv", "jsonl", "log"})
+_OCR_EXT = frozenset({"pdf", "png", "jpg", "jpeg", "webp", "gif"})
 
 
 def needs_visual_detail(instruction: str) -> bool:
@@ -54,52 +108,59 @@ def select_skills(
     instruction: str,
     api_map: str = "",
 ) -> list[str]:
-    """Select compact ordered skill keys once at step 1 from container dossier and instruction."""
-    keys: list[str] = []
+    """Select ordered, deduplicated module keys once at step 1 from container dossier and instruction."""
     probed = bool(dossier.get("probed"))
+    has_gui = (bool(dossier.get("has_gui_api")) or bool(dossier.get("has_x11"))) if probed else False
     has_gui_api = bool(dossier.get("has_gui_api")) if probed else False
-    has_x11 = bool(dossier.get("has_x11")) if probed else False
     files = [str(f).lower() for f in (dossier.get("files") or [])]
     schema = str(dossier.get("schema") or "")
     inst_low = (instruction or "").lower()
 
-    if has_gui_api:
-        keys.append("gui_api")
-    if has_x11:
-        keys.append("x11_gui")
+    picked: set[str] = set()
     if api_map or any(k in inst_low for k in ("api", "http://", "https://", "session", "endpoint", "portal", "web")):
         if not (has_gui_api and not api_map):
-            keys.append("web_api")
-
-    if any(f.endswith((".xlsx", ".xls")) for f in files) or any(k in inst_low for k in ("excel", ".xlsx", "sheet", "công thức")):
-        keys.append("excel")
+            picked.add("skill_web_api")
+    if (
+        any(f.endswith((".xlsx", ".xls", ".docx", ".xml", ".pdf", ".csv", ".jsonl", ".log")) for f in files)
+        or any(
+            k in inst_low
+            for k in ("excel", ".xlsx", "sheet", "công thức", "tcvn", "vni", "mã cũ", "chữ việt", ".docx", ".xml", ".pdf",
+                      "nhật ký", "log", "timestamp", "timezone", "utc", "múi giờ")
+        )
+    ):
+        picked.add("skill_files_vn")
     if (
         any(f.endswith(".pdf") for f in files)
         or len(dossier.get("images") or []) >= 2
         or "SCANNED" in schema
         or any(k in inst_low for k in (".pdf", "ocr", "ảnh chứng từ", "hóa đơn scan"))
     ):
-        keys.append("pdf_ocr")
-    if (
-        any(f.endswith((".docx", ".xml")) for f in files)
-        or any(k in inst_low for k in ("tcvn", "vni", "mã cũ", "chữ việt", ".docx", ".xml"))
-    ):
-        keys.append("doc_xml_vn")
-    if (
-        any(f.endswith((".log", ".jsonl", ".csv")) for f in files)
-        or any(k in inst_low for k in ("nhật ký", "log", "timestamp", "timezone", "utc", "múi giờ"))
-    ):
-        keys.append("logs_bulk")
-
-    # Preserve order, deduplicate.
-    seen: set[str] = set()
-    return [k for k in keys if k in SKILLS and not (k in seen or seen.add(k))]
+        picked.add("skill_ocr")
+    if has_gui:
+        picked.add("skill_gui")
+    return [k for k in SKILL_KEYS if k in picked]
 
 
-def render_skill_block(skill_keys: list[str]) -> str:
-    """Format selected skills into a compact static prompt section."""
-    lines = [SKILLS[k] for k in skill_keys if k in SKILLS]
+def render_skill_block(skill_keys: list[str], *, has_gui_api: bool = True, has_x11: bool = True) -> str:
+    """Format selected modules (legacy keys accepted, deduped, canonical order) into one static block."""
+    wanted = {_LEGACY_KEYS.get(k, k) for k in skill_keys}
+    lines = [
+        skill_gui(has_gui_api=has_gui_api, has_x11=has_x11) if k == "skill_gui" else SKILLS[k]
+        for k in SKILL_KEYS
+        if k in wanted
+    ]
     return "\n".join(lines)
+
+
+def detect_runtime_skills(text: str, injected: set[str] | frozenset[str] = frozenset()) -> list[str]:
+    """Modules newly relevant to file types named in `text` (tool output) and not yet in `injected`."""
+    exts = {m.group(1).lower() for m in _FILE_EXT_RE.finditer(text or "")}
+    picked: set[str] = set()
+    if exts & _FILES_EXT:
+        picked.add("skill_files_vn")
+    if exts & _OCR_EXT:
+        picked.add("skill_ocr")
+    return [k for k in SKILL_KEYS if k in picked and k not in injected]
 
 
 def match_runtime_skill_hint(
