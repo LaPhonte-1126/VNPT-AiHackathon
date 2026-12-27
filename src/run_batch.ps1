@@ -30,7 +30,11 @@ $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONPATH = $KitDir
 $env:VNPT_ROUTE_MODE = $RouteMode
+$env:VNPT_SWIFT_THINKING = "1"
 $env:VNPT_FULL_TRACE = $FullTrace
+$env:VNPT_WHEELHOUSE_DIR = Join-Path $KitDir ".wheelcache\py312-linux"
+
+docker network prune -f | Out-Null
 
 $LogFile = Join-Path $LogDir "$BatchId.log"
 $Head = git -C $RepoRoot rev-parse --short HEAD
@@ -65,6 +69,7 @@ if ($Tasks -ne "") {
     "-n", "$Concurrency",
     "--env-file", $EnvFile,
     "--ae", "VNPT_ROUTE_MODE=$RouteMode",
+    "--ae", "VNPT_SWIFT_THINKING=1",
     "--ae", "VNPT_FULL_TRACE=$FullTrace",
     "--disable-verification"
   )
@@ -84,6 +89,7 @@ if ($Tasks -ne "") {
     "--env-file", $EnvFile,
     "-o", $JobsDir,
     "--ae", "VNPT_ROUTE_MODE=$RouteMode",
+    "--ae", "VNPT_SWIFT_THINKING=1",
     "--ae", "VNPT_FULL_TRACE=$FullTrace"
   )
   $ErrorActionPreference = "Continue"
