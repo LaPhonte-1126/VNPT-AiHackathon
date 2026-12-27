@@ -62,15 +62,20 @@ def _prior_write(method: str, url: str, digest: str) -> bool:
         with open(_WRITE_LOG, "r", encoding="utf-8") as f:
             for line in f:
                 row = json.loads(line)
-                if row.get("method") == method and row.get("url") == url and row.get("sha256") == digest and 200 <= int(row.get("status", 0)) < 300:
+                if (row.get("method") == method and row.get("url") == url
+                        and row.get("sha256") == digest
+                        and row.get("ok") is not False
+                        and 200 <= int(row.get("status", 0)) < 300):
                     return True
     except (OSError, ValueError):
         return False
     return False
 
 
-def _log_write(method: str, url: str, status: int, digest: str, raw: bytes) -> None:
-    row = {"method": method, "url": url, "status": status, "ok": 200 <= status < 300,
+def _log_write(method: str, url: str, status: int, digest: str, raw: bytes, confirmed: bool = True) -> None:
+    is_login = method == "POST" and status == 200 and _login_form(raw)
+    row = {"method": method, "url": url, "status": status,
+           "ok": (200 <= status < 300) and confirmed and not is_login,
            "sha256": digest, "resp_snip": _snippet(raw), "ts": time.time()}
     try:
         os.makedirs(os.path.dirname(_WRITE_LOG), exist_ok=True)
@@ -117,6 +122,8 @@ class HttpSession:
     def _send(self, method, url, *, body=None, content_type=None, params=None, headers=None,
               referer=None, cookie=None, timeout=20, parse_json=False, allow_duplicate=False):
         method = method.upper()
+        if isinstance(body, dict) and not content_type:
+            content_type = "application/x-www-form-urlencoded"
         target = self._url(url, params)
         payload = _as_bytes(body, content_type)
         digest = hashlib.sha256(payload or b"").hexdigest()
@@ -144,7 +151,15 @@ class HttpSession:
         except urllib.error.URLError as exc:
             status, raw, response_type = 0, str(exc).encode(), ""
         if mutating:
-            _log_write(method, target, status, digest, raw)
+            is_login = method == "POST" and status == 200 and _login_form(raw)
+            confirm = _confirm_form(raw, target) if (method == "POST" and status == 200 and not is_login) else None
+            if confirm:
+                finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
+                                  for f in confirm.get("fields", []))
+                print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
+                      f"— có thể là bước xác nhận 2 bước, DB CHƯA đổi; hãy gửi tiếp form này (hoặc kiểm tra lại UI)!",
+                      file=sys.stderr)
+            _log_write(method, target, status, digest, raw, confirmed=(confirm is None))
         if method == "GET" and raw.startswith(_BIN_SIGS):
             print(f"[vnpt] GET returned binary data ({response_type or 'unknown content type'}): {target}", file=sys.stderr)
         if method == "POST" and status == 200 and _login_form(raw):
@@ -257,6 +272,24 @@ def _login_form(raw):
         action = form.get("action", "").lower()
         if any(x in action for x in ("login", "dang-nhap", "signin")): return True
     return bool(soup.find("input", attrs={"type": re.compile("^password$", re.I)}))
+
+
+def _confirm_form(raw: bytes, target: str) -> dict | None:
+    """Detect a 2-step HTML confirmation form returned with HTTP 200 on a mutating POST."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+    if "<form" not in text.lower() or _login_form(raw):
+        return None
+    target_path = urllib.parse.urlsplit(target).path
+    for form in http_forms(text):
+        if form.get("method") != "POST":
+            continue
+        fields = form.get("fields", [])
+        if {f.get("name") for f in fields} == {"q"}:
+            continue
+        if (not form.get("action") or form.get("action") == target_path
+                or any(f.get("type") == "hidden" for f in fields)):
+            return form
+    return None
 
 
 def extract_tables(html_text) -> list[list[dict[str, str]]]:
