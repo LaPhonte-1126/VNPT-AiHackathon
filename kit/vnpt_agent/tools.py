@@ -266,7 +266,11 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         "    n+=1; u=urllib.parse.urlsplit(str(r.get('url',''))); endpoint=f\"{r.get('method','')} {u.scheme}://{u.netloc}{u.path}\".strip(); endpoints.append(endpoint)\n"
         "except (OSError,ValueError,json.JSONDecodeError): pass\n"
         "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
-        "print(json.dumps({'writes':n,'endpoints':list(dict.fromkeys(endpoints)),'output':outs}))"
+        "sizes={}\n"
+        "for p in outs:\n"
+        " try: sizes[p]=os.path.getsize(p)\n"
+        " except OSError: pass\n"
+        "print(json.dumps({'writes':n,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes}))"
     )
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
     if s_rc == 0 and sync_out.strip():
@@ -274,6 +278,8 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         ctx.state.writes_2xx = int(payload.get("writes", 0))
         ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
         ctx.state.output_files = sorted(payload.get("output", []))
+        if isinstance(payload.get("sizes"), dict):
+            ctx.state.output_sizes = {str(k): int(v) for k, v in payload["sizes"].items()}
     text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 

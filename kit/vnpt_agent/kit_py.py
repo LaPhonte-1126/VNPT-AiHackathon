@@ -102,6 +102,7 @@ class HttpSession:
     def __init__(self, cookie: str = "", base_url: str = ""):
         self.cookie = cookie.strip()
         self.base_url = base_url.rstrip("/")
+        self._confirm_warned: set = set()
 
     @classmethod
     def from_session_file(cls, path: str = "/app/.session", base_url: str = ""):
@@ -154,11 +155,14 @@ class HttpSession:
             is_login = method == "POST" and status == 200 and _login_form(raw)
             confirm = _confirm_form(raw, target) if (method == "POST" and status == 200 and not is_login) else None
             if confirm:
-                finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
-                                  for f in confirm.get("fields", []))
-                print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
-                      f"— có thể là bước xác nhận 2 bước, DB CHƯA đổi; hãy gửi tiếp form này (hoặc kiểm tra lại UI)!",
-                      file=sys.stderr)
+                dedup_key = (confirm.get("action"), tuple(f.get("name") for f in confirm.get("fields", [])))
+                if dedup_key not in self._confirm_warned:
+                    self._confirm_warned.add(dedup_key)
+                    finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
+                                      for f in confirm.get("fields", []))
+                    print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
+                          f"— có thể là bước xác nhận 2 bước, DB CHƯA đổi; hãy gửi tiếp form này (hoặc kiểm tra lại UI)!",
+                          file=sys.stderr)
             _log_write(method, target, status, digest, raw, confirmed=(confirm is None))
         if method == "GET" and raw.startswith(_BIN_SIGS):
             print(f"[vnpt] GET returned binary data ({response_type or 'unknown content type'}): {target}", file=sys.stderr)

@@ -15,6 +15,7 @@ class StateCard:
     writes_2xx: int = 0
     verified_endpoints: list[str] = field(default_factory=list)
     output_files: list[str] = field(default_factory=list)
+    output_sizes: dict[str, int] = field(default_factory=dict)
     recent_actions: list[str] = field(default_factory=list)
     ocr_files: list[str] = field(default_factory=list)
     loaded_skills: list[str] = field(default_factory=list)
@@ -40,7 +41,15 @@ class StateCard:
         if self.verified_endpoints:
             lines.append("verified_endpoints=" + ", ".join(self.verified_endpoints))
         if self.output_files:
-            lines.append("output_files=" + ", ".join(self.output_files))
+            def _label(p: str) -> str:
+                size = self.output_sizes.get(p) if self.output_sizes else None
+                return f"{p} ({int(size)}B)" if size is not None else p
+            lines.append("output_files=" + ", ".join(_label(p) for p in self.output_files))
+        if self.writes_2xx > 0 and self.output_files and 0 < self.remaining_sec <= 120:
+            lines.append(
+                f"reminder=SẮP HẾT GIỜ (còn {int(self.remaining_sec)}s, writes_2xx={int(self.writes_2xx)}, đã có output): "
+                "kiểm tra DB/output khớp nhau rồi gọi finish() ngay, tránh ghi đè bằng script mới."
+            )
         if self.ocr_files:
             lines.append("ocr_files=" + ", ".join(self.ocr_files))
         if self.recent_actions:
