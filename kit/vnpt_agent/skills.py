@@ -21,7 +21,7 @@ Mẫu gọi chính xác trong container: `import sys; sys.path.insert(0, '/tmp')
 Trước khi đoán endpoint ghi, luôn gọi discover_write_endpoints(text) / http_forms(html) / xem JS; extract_tables(html) trả về list[list[dict[str,str]]].
 Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè).
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
-Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trước khi ghi, cập nhật pin_fact(key='plan', ...) với danh sách mục [ ]/[x] cùng save_plan(key, items), thực thi apply_plan(plan_path, apply_fn), xem plan_summary(), và sau mỗi ghi 2xx luôn GET đọc lại trạng thái/số lượng thực.
+Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trước khi ghi, cập nhật pin_fact(key='plan', ...) với danh sách mục [ ]/[x] cùng save_plan(key, items), thực thi apply_plan(plan_path, apply_fn), xem plan_summary(), và sau mỗi ghi 2xx luôn GET đọc lại trạng thái/số lượng thực; chỉ đảo [ ]→[x] sau khi POST/write và GET đọc lại đều thành công.
 """,
     "files_vn": """\
 [SKILL: files_vn]

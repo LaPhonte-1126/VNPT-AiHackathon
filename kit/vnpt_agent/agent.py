@@ -281,7 +281,7 @@ class VNPTBuilderAgent(BaseAgent):
                 dropped_preview = cstats.get("dropped_preview", "")
                 summary_sig = hashlib.sha256(dropped_preview.encode("utf-8")).hexdigest() if dropped_preview else ""
                 if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
-                        and not ctx.saw_rate_limit and ctx.remaining_sec >= 90 and models.get("flash")):
+                        and time.monotonic() >= ctx.flash_cooldown_until and ctx.remaining_sec >= 90 and models.get("flash")):
                     summary_text, s_pt, s_ct, saw_429 = await summarize_dropped_with_flash(
                         client,
                         models["flash"],
@@ -291,7 +291,8 @@ class VNPTBuilderAgent(BaseAgent):
                         timeout_sec=12.0,
                     )
                     last_summary_sig = summary_sig
-                    ctx.saw_rate_limit = ctx.saw_rate_limit or saw_429
+                    if saw_429:
+                        ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     if summary_text:
                         view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})
                         ctx.last_prompt_tokens += s_pt
@@ -308,11 +309,13 @@ class VNPTBuilderAgent(BaseAgent):
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason,
                         cooldown_until=cooldown_until, alt_models=models)
+                    if actual_model != model:
+                        reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
                     if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
-                        ctx.saw_rate_limit = True
+                        ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     continue
                 choices = getattr(response, "choices", None) or []
                 if not choices:
@@ -360,12 +363,13 @@ class VNPTBuilderAgent(BaseAgent):
                     history.append(format_history_line(step, "tool", result.text))
                     shown_text = result.text
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
-                            and len(result.text) > 8000 and not ctx.saw_rate_limit
+                            and len(result.text) > 8000 and time.monotonic() >= ctx.flash_cooldown_until
                             and ctx.remaining_sec >= 90 and models.get("flash")):
                         await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
                             client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
-                        ctx.saw_rate_limit = ctx.saw_rate_limit or saw_429
+                        if saw_429:
+                            ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                         if filtered:
                             shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
                             ctx.last_prompt_tokens += f_pt

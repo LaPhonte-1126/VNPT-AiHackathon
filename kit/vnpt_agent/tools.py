@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -38,7 +39,7 @@ class RunCtx:
     finish_warned_zero_write: bool = False
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
-    saw_rate_limit: bool = False
+    flash_cooldown_until: float = 0.0
     has_web: bool = False
     step: int = 0
     last_action_sig: str = ""
@@ -110,7 +111,7 @@ def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
     del has_gui, has_web
     return (
         "Làm việc dựa trên bằng chứng thật, không suy đoán. "
-        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> sau khi thu thập dữ liệu và **trước** khi ghi hàng loạt/thực hiện, gọi `pin_fact(key='plan', ...)` với danh sách quyết định từng mục (`[ ]` chưa làm) làm kế hoạch duy nhất hiển thị trong `[STATE CARD]` -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> sau khi ghi/xác thực, ghi đè `pin_fact(key='plan', ...)` đánh dấu `[x]` đã xong (`vnpt_kit.save_plan` chỉ giữ lại tùy chọn cho tải trọng hàng loạt lớn) -> đọc lại `/app/output` và trạng thái DB/API trước khi gọi `finish`. "
+        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> sau khi thu thập dữ liệu và **trước** khi ghi hàng loạt/thực hiện, gọi `pin_fact(key='plan', ...)` với danh sách quyết định từng mục (`[ ]` chưa làm) làm kế hoạch duy nhất hiển thị trong `[STATE CARD]`; cho tác vụ sửa web/DB/file, kế hoạch phải có mục ghi/nộp rõ ràng VÀ mục đọc lại xác minh kết quả thực -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> sau khi thực thi xong VÀ đã đọc lại kết quả thật, ghi đè `pin_fact(key='plan', ...)` đánh dấu `[x]` chỉ cho mục đã làm xong (không bao giờ đánh `[x]` trước khi thực hiện bước đó) (`vnpt_kit.save_plan` chỉ giữ lại tùy chọn cho tải trọng hàng loạt lớn) -> đọc lại `/app/output` và trạng thái DB/API trước khi gọi `finish`. "
         "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa."
     )
 
@@ -276,11 +277,23 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         "   if i >= prev_total and (st >= 400 or st == 0):\n"
         "    err_tail += 1\n"
         "except (OSError,ValueError,json.JSONDecodeError): pass\n"
+        "forms=[]\n"
+        "try:\n"
+        " with open('/tmp/work/forms.jsonl','r',encoding='utf-8') as f:\n"
+        "  for line in f:\n"
+        "   try:\n"
+        "    row=json.loads(line)\n"
+        "   except (ValueError,TypeError): continue\n"
+        "   m=str(row.get('method',''))\n"
+        "   a=str(row.get('action',''))\n"
+        "   fs=[str(x) for x in (row.get('fields') or [])]\n"
+        "   forms.append(f\"{m} {a} [{', '.join(fs)}]\" if fs else f\"{m} {a}\")\n"
+        "except (OSError,ValueError,json.JSONDecodeError): pass\n"
         "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
         "for p in outs:\n"
         " try: sizes[p]=os.path.getsize(p)\n"
         " except OSError: pass\n"
-        "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes}))"
+        "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes,'forms':list(dict.fromkeys(forms))[:12]}))"
     )
     shrunk = ""
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
@@ -306,6 +319,7 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
                 break
         ctx.state.output_sizes = sizes
         ctx.last_writes_total = int(payload.get("total", 0))
+        ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[:12]
         err_tail = int(payload.get("err_tail", 0))
         if err_tail > 0:
             ctx.last_exec_issue = "http>=400"
@@ -383,7 +397,8 @@ async def _extract_vision(args: dict, ctx: RunCtx) -> ToolResult:
     )
     ctx.last_prompt_tokens += pt
     ctx.last_completion_tokens += ct
-    ctx.saw_rate_limit = ctx.saw_rate_limit or saw
+    if saw:
+        ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
     ctx.state.ocr_files = list(dict.fromkeys(ctx.state.ocr_files + ocr_paths))
     return ToolResult(summary, ok=bool(summary), is_ocr=True)
 

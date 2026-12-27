@@ -19,6 +19,7 @@ class StateCard:
     recent_actions: list[str] = field(default_factory=list)
     ocr_files: list[str] = field(default_factory=list)
     loaded_skills: list[str] = field(default_factory=list)
+    known_forms: list[str] = field(default_factory=list)
     step: int = 0
     remaining_sec: int = 0
     has_web_or_gui: bool = False
@@ -30,6 +31,7 @@ class StateCard:
         self.recent_actions = [str(v)[:300] for v in self.recent_actions[-12:]]
         self.ocr_files = list(dict.fromkeys(str(p) for p in self.ocr_files))
         self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
+        self.known_forms = list(dict.fromkeys(str(f)[:160] for f in self.known_forms))[:12]
 
     def render(self) -> str:
         header = f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"
@@ -42,6 +44,8 @@ class StateCard:
                 lines.append(f"- {k}: {v}")
         if self.verified_endpoints:
             lines.append("verified_endpoints=" + ", ".join(self.verified_endpoints))
+        if self.known_forms:
+            lines.append("known_forms=" + "; ".join(self.known_forms))
         if self.output_files:
             def _label(p: str) -> str:
                 size = self.output_sizes.get(p) if self.output_sizes else None
