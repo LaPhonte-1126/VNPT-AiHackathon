@@ -20,6 +20,60 @@ from .probe import _safe_int
 from .workspace import WorkspaceIndex
 
 
+_OCR_PREAMBLE_RE = re.compile(
+    r"^(?:"
+    r"chào bạn\b.*trích xuất|"
+    r"dưới đây là nội dung trích xuất|"
+    r"sau đây là nội dung trích xuất|"
+    r"nội dung trích xuất.*hình ảnh|"
+    r"từ hình ảnh bạn cung cấp|"
+    r"here is the (?:extracted|transcribed) text|"
+    r"below is the extracted"
+    r")\b.*$",
+    re.IGNORECASE,
+)
+_OCR_OUTRO_RE = re.compile(
+    r"^(?:"
+    r"(?:nếu bạn cần|nếu cần thêm).*(?:tôi có thể|mình có thể|hãy cho tôi biết|cứ cho tôi biết|đừng ngần ngại|bạn có thể yêu cầu)|"
+    r"bạn có thể yêu cầu tôi\b.*|"
+    r"let me know if you need\b|"
+    r"if you need\b.*(?:feel free to ask|please let me know|I can help)|"
+    r"feel free to ask\b|"
+    r"would you like me to\b"
+    r").*$",
+    re.IGNORECASE,
+)
+
+
+def _is_ocr_meta_line(line: str, pattern: re.Pattern[str]) -> bool:
+    candidate = line.strip()
+    if candidate.startswith("**") and candidate.endswith("**"):
+        candidate = candidate[2:-2].strip()
+    return bool(pattern.match(candidate))
+
+
+def strip_ocr_chatter(text: str) -> str:
+    """Remove clear OCR-response preambles/outros without changing document content."""
+    lines = text.splitlines()
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    while start < len(lines) and _is_ocr_meta_line(lines[start], _OCR_PREAMBLE_RE):
+        start += 1
+        while start < len(lines) and not lines[start].strip():
+            start += 1
+
+    end = len(lines)
+    while end > start and not lines[end - 1].strip():
+        end -= 1
+    while end > start and _is_ocr_meta_line(lines[end - 1], _OCR_OUTRO_RE):
+        end -= 1
+        while end > start and not lines[end - 1].strip():
+            end -= 1
+
+    return re.sub(r"\n(?:[ \t]*\n){2,}", "\n\n", "\n".join(lines[start:end])).strip()
+
+
 def _merge_ocr_index(
     index: dict[str, Any],
     source_path: str,
@@ -77,7 +131,7 @@ async def extract_vision_batch(
     high_precision = bool(args.get("high_precision", False))
     force_reocr = bool(args.get("force_reocr", False))
     prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
-    max_items = 6 if high_precision else 12
+    max_items = 8 if high_precision else 12
     pdf_dpi = 200 if high_precision else 160
     pdf_fmt_flag = "-png" if high_precision else "-jpeg"
     pdf_glob_ext = ".png" if high_precision else ".jpg"
@@ -239,6 +293,8 @@ async def extract_vision_batch(
     if remaining_pdf_ranges:
         unique_ranges = list(dict.fromkeys(remaining_pdf_ranges))
         capped_note += "\n(CHƯA xử lý phần PDF còn lại: " + "; ".join(unique_ranges) + " — gọi `extract_vision` với đúng `page_start`/`page_end` tương ứng.)"
+    if high_precision and len(paths) >= 8:
+        capped_note += "\n(Lô PDF in sạch xử lý nhanh hơn và tránh 429 với `high_precision=False`.)"
 
     if not items:
         warning = coverage_warning()
@@ -250,8 +306,9 @@ async def extract_vision_batch(
 
     vision_model = models["pro"] if high_precision else models["swift"]
     base_prompt = (
-        "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
-        "và trình bày mọi bảng biểu thành bảng Markdown chuẩn. "
+        "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
+        "Trình bày trường khóa-giá trị theo dạng Nhãn: Giá trị, không bọc nhãn hoặc giá trị bằng `**`; giữ bảng ở dạng Markdown chuẩn. "
+        "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ). "
         "QUAN TRỌNG: Đọc theo đúng hình nét trên ảnh — KHÔNG tự sửa dấu thanh hoặc chuẩn hóa tên riêng ít gặp sang từ/tên phổ biến hơn; "
         "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán. "
         "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán."
@@ -259,7 +316,7 @@ async def extract_vision_batch(
     if prompt_extra:
         base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
 
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(2 if high_precision and len(items) >= 4 else 3)
     t_vis_start = time.monotonic()
 
     async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool, str, str]:
@@ -343,7 +400,7 @@ async def extract_vision_batch(
                             client.chat.completions.create(**kwargs),
                             timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
                         )
-                        content = (resp.choices[0].message.content or "").strip() or "(Trống)"
+                        content = strip_ocr_chatter((resp.choices[0].message.content or "").strip()) or "(Trống)"
                         usage = getattr(resp, "usage", None)
                         pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                         ct = int(getattr(usage, "completion_tokens", 0) or 0)
@@ -379,7 +436,7 @@ async def extract_vision_batch(
                                     client.chat.completions.create(**esc_kwargs),
                                     timeout=min(40.0, esc_rem),
                                 )
-                                esc_txt = (esc_resp.choices[0].message.content or "").strip()
+                                esc_txt = strip_ocr_chatter((esc_resp.choices[0].message.content or "").strip())
                                 esc_usage = getattr(esc_resp, "usage", None)
                                 pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
                                 ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)

@@ -38,6 +38,7 @@ def skill_web_api() -> str:
         "   - HTTP: `HttpSession(cookie=..., base_url=...)`/`.from_session_file('/app/.session')`; "
         "`get/head/post_form`→`(st,str)`, `get_bytes`→`(st,bytes)`, `download`→`(st,path)`, "
         "`get_json/post_json/put_json/patch_json/delete_json`→`(st,data)`.\n"
+        "   - Kế hoạch: `save_plan(name, [{\"id\":..., \"baseline\":..., \"target\":...} | {\"id\":..., \"skip\":\"lý do\"}])`.\n"
         "PDF/XLSX/ảnh dùng `download`/`get_bytes`, không dùng `get`. "
         "`get_many` tải song song; `post_many` ghi song song; `get_all_pages` phân trang; "
         "`pager_info(html)->dict|None`; trùng/rất trùng tự skip (`allow_duplicate=True` để ghi lại). "
@@ -62,7 +63,10 @@ def skill_files_vn() -> str:
 def skill_ocr() -> str:
     """Parallel OCR playbook for images/scanned PDFs."""
     return (
-        "[SKILL skill_ocr] Nhiều ảnh/PDF scan gọi `extract_vision(paths=[...])` 1 lượt (lưu `/tmp/work/ocr/*.txt`; nguồn ở `/tmp/work/ocr/index.json` qua `vnpt_kit.ocr_index()`, không OCR lặp). "
+        "[SKILL skill_ocr] `extract_vision(paths=[...])` là gọi tool trực tiếp (không qua `/tmp/vnpt_kit.py`, không `from vnpt_kit import extract_vision`); "
+        "nhiều ảnh/PDF scan gọi 1 lượt, lưu `/tmp/work/ocr/*.txt`. `vnpt_kit.ocr_index()` trả "
+        "`{\"by_source\": {src_path: [{page, ocr_path, label, kind, tier, chars}, ...]}, \"by_ocr_path\": {ocr_txt_path: {source_path, page, label, kind, tier, chars}}}`. "
+        "Chỉ dùng `high_precision=True` cho ảnh chữ viết tay, đóng dấu, mờ hoặc chữ số nhỏ; PDF in sạch hàng loạt dùng mặc định `False` để tránh 429. "
         "PDF có text dùng `read_pdf`. Tên riêng/dấu thanh dễ nhầm: đối chiếu danh sách/DB bằng `match_vn_entity` và soi 1:1 bằng `view_image(crop=...)` khi lệch dấu."
     )
 
