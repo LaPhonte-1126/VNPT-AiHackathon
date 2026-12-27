@@ -69,14 +69,15 @@ class RouteState:
     cooldown_until: dict[str, float] | None = None
 
 
-def _alt_pool(selected: str, models: dict[str, str]) -> tuple[str, str]:
-    """Cross-pool alternate for 429 failover: pro<->swift<->flash."""
-    if "pro" in selected.lower() and models.get("swift") != selected:
-        return models["swift"], ""
-    if "swift" in selected.lower() and models.get("pro") != selected:
-        return models["pro"], "low"
-    if "flash" in selected.lower() and models.get("swift") != selected:
-        return models["swift"], ""
+def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None) -> tuple[str, str]:
+    """Cross-pool alternate for 429 failover: pro<->swift<->flash, skipping cooling-down models."""
+    role = _model_role(selected, models)
+    order = {"pro": ("swift", "flash"), "swift": ("pro", "flash"), "flash": ("swift", "pro")}.get(role, ())
+    now = time.monotonic()
+    for alt_role in order:
+        alt = models.get(alt_role, "")
+        if alt and alt != selected and (not cooldown_until or cooldown_until.get(alt, 0.0) <= now):
+            return alt, "low" if alt_role == "pro" else ""
     return "", ""
 
 
@@ -141,7 +142,7 @@ def choose_model(
         reason = f"exec issue ({st.exec_issue})"
     # Cross-pool 429 failover: skip a cooling-down chosen model.
     if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
-        alt, alt_effort = _alt_pool(chosen, models)
+        alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until)
         if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
             chosen, effort = alt, alt_effort
             reason += " (429 failover)"
@@ -250,7 +251,7 @@ async def call_llm(
             if cooldown_until is not None:
                 cooldown_until[actual_model] = time.monotonic() + max(wait, 5.0)
             if attempt < 3 and wait > 10.0 and alt_models:
-                alt, alt_effort = _alt_pool(actual_model, alt_models)
+                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until)
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort

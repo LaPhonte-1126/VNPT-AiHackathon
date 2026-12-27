@@ -161,9 +161,9 @@ class HttpSession:
                     finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
                                       for f in confirm.get("fields", []))
                     print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
-                          f"— có thể là bước xác nhận 2 bước, DB CHƯA đổi; hãy gửi tiếp form này (hoặc kiểm tra lại UI)!",
+                          f"— đọc nội dung phản hồi và kiểm tra lại danh sách/DB TRƯỚC khi gửi lại; có thể server đã lưu rồi render lại form, hoặc đang chờ bước xác nhận 2 bước.",
                           file=sys.stderr)
-            _log_write(method, target, status, digest, raw, confirmed=(confirm is None))
+            _log_write(method, target, status, digest, raw, confirmed=True)
         if method == "GET" and raw.startswith(_BIN_SIGS):
             print(f"[vnpt] GET returned binary data ({response_type or 'unknown content type'}): {target}", file=sys.stderr)
         if method == "POST" and status == 200 and _login_form(raw):
