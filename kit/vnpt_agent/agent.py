@@ -1436,13 +1436,12 @@ class VNPTBuilderAgent(BaseAgent):
                 kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
 
         last_exc: Exception | None = None
-        call_started = time.monotonic()
         max_attempts = len(RATE_LIMIT_BACKOFF_SEC) + 1
         for attempt in range(max_attempts):
             try:
                 create_kwargs = dict(kwargs)
                 if request_timeout is not None:
-                    timeout_left = request_timeout - (time.monotonic() - call_started)
+                    timeout_left = request_timeout
                     if deadline_ts is not None:
                         timeout_left = min(timeout_left, deadline_ts - time.monotonic())
                     if timeout_left <= 0:
@@ -5689,7 +5688,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 f"{py_rewrite_no_mut_streak} lượt liên tiếp — dùng `edit_file('{_turn_py_save_as}', ...)` "
                                 "để sửa cục bộ chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
                             )
-                        last_pacing_nudge += " Dùng `edit_file` để vá đúng chỗ."
+                        if "edit_file" not in last_pacing_nudge:
+                            last_pacing_nudge += " Dùng `edit_file` để vá đúng chỗ."
                     if py_rewrite_no_mut_streak >= 3 and consecutive_errors >= 1:
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 1)
@@ -5702,6 +5702,7 @@ class VNPTBuilderAgent(BaseAgent):
                 latency_tracker.record(time.monotonic() - step_t0)
                 if orig_model == models.get("pro") and consecutive_errors == 0 and not _turn_tool_error:
                     pro_cooldown = 0
+                    recent_tool_errors.clear()
 
                 if pending_images:
                     img_parts: list[dict[str, Any]] = []
