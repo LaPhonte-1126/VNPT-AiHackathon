@@ -219,12 +219,12 @@ CONTAINER_PREINSTALL_SPECS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _select_turn_decision_with_escalate_cap(**kwargs: Any) -> tuple[str, bool, bool, str, str]:
+def _select_turn_decision_with_escalate_cap(*args: Any, **kwargs: Any) -> tuple[str, bool, bool, str, str]:
     params = inspect.signature(select_turn_decision).parameters
     for name in ("escalate_turns_used", "escalate_turn_cap"):
         if name not in params:
             kwargs.pop(name, None)
-    return select_turn_decision(**kwargs)
+    return select_turn_decision(*args, **kwargs)
 
 
 def _is_verified_2xx_mutation(line: str) -> bool:
@@ -443,7 +443,7 @@ class VNPTBuilderAgent(BaseAgent):
                 "print(json.dumps({'missing': [m for m in mods if importlib.util.find_spec(m) is None], 'pip': shutil.which('pip3') or shutil.which('pip')}))\n"
             )
             rc, out, err = await self._exec(environment, f"python3 -c {shlex.quote(probe_py)}", timeout_sec=15)
-            if rc != 0:
+            if rc != 0 or not out.strip():
                 print(f"VNPT preinstall probe failed: {err or out}", file=sys.stderr)
                 return
             probe = json.loads(out.strip().splitlines()[-1])
@@ -453,7 +453,7 @@ class VNPTBuilderAgent(BaseAgent):
             missing_pkgs = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing_modules]
 
             configured = os.environ.get("VNPT_WHEELHOUSE_DIR", "").strip()
-            wheelhouse = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[2] / ".wheelcache" / "py312-linux"
+            wheelhouse = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[1] / ".wheelcache" / "py312-linux"
             tar_path = pathlib.Path(f"{wheelhouse}.tar")
             temporary_tar: pathlib.Path | None = None
             try:
@@ -466,15 +466,17 @@ class VNPTBuilderAgent(BaseAgent):
                             archive.add(whl, arcname=whl.name)
                     tar_path = temporary_tar
                 if tar_path.is_file():
-                    await environment.upload_file(tar_path, "/tmp/_vnpt_wheels.tar")
-                    await self._exec(environment, "mkdir -p /tmp/_vnpt_wheels && tar -xf /tmp/_vnpt_wheels.tar -C /tmp/_vnpt_wheels", timeout_sec=30)
-                    install = f"python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-index --find-links /tmp/_vnpt_wheels {' '.join(shlex.quote(p) for p in missing_pkgs)}"
-                    irc, _, ierr = await self._exec(environment, install, timeout_sec=120)
-                    if irc != 0 and "externally-managed-environment" in ierr:
-                        irc, _, ierr = await self._exec(environment, install.replace("pip install ", "pip install --break-system-packages ", 1), timeout_sec=120)
-                    if irc != 0:
-                        print(f"VNPT offline preinstall failed: {ierr[:300]}", file=sys.stderr)
-                    await self._exec(environment, "rm -rf /tmp/_vnpt_wheels /tmp/_vnpt_wheels.tar", timeout_sec=15)
+                    try:
+                        await environment.upload_file(tar_path, "/tmp/_vnpt_wheels.tar")
+                        await self._exec(environment, "mkdir -p /tmp/_vnpt_wheels && tar -xf /tmp/_vnpt_wheels.tar -C /tmp/_vnpt_wheels", timeout_sec=30)
+                        install = f"python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-index --find-links /tmp/_vnpt_wheels {' '.join(shlex.quote(p) for p in missing_pkgs)}"
+                        irc, _, ierr = await self._exec(environment, install, timeout_sec=120)
+                        if irc != 0 and "externally-managed-environment" in ierr:
+                            irc, _, ierr = await self._exec(environment, install.replace("pip install ", "pip install --break-system-packages ", 1), timeout_sec=120)
+                        if irc != 0:
+                            print(f"VNPT offline preinstall failed: {ierr[:300]}", file=sys.stderr)
+                    finally:
+                        await self._exec(environment, "rm -rf /tmp/_vnpt_wheels /tmp/_vnpt_wheels.tar", timeout_sec=15)
             finally:
                 if temporary_tar is not None:
                     temporary_tar.unlink(missing_ok=True)
@@ -485,7 +487,15 @@ class VNPTBuilderAgent(BaseAgent):
                 "print(json.dumps([m for m in mods if importlib.util.find_spec(m) is None]))\n"
             )
             rc, out, err = await self._exec(environment, f"python3 -c {shlex.quote(verify_py)}", timeout_sec=15)
-            still_missing = json.loads(out.strip().splitlines()[-1]) if rc == 0 and out.strip() else modules
+            still_missing = list(missing_modules)
+            if rc == 0 and out.strip():
+                try:
+                    parsed_missing = json.loads(out.strip().splitlines()[-1])
+                except (TypeError, ValueError):
+                    pass
+                else:
+                    if isinstance(parsed_missing, list):
+                        still_missing = parsed_missing
             if still_missing:
                 online_pkgs = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in set(still_missing)]
                 online = f"python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-cache-dir --timeout 20 {' '.join(shlex.quote(p) for p in online_pkgs)}"
@@ -1261,7 +1271,8 @@ class VNPTBuilderAgent(BaseAgent):
                 info = f"{w}x{h}->{nw}x{nh} bytes={len(raw)}"
                 b64 = base64.b64encode(raw).decode("ascii")
         except Exception as exc:
-            return None, f"Không xử lý được ảnh {path}: {type(exc).__name__}: {exc}"
+            info = f"raw {mime} bytes={len(raw)} note={type(exc).__name__}: {exc}"
+            return f"data:{mime};base64,{b64}", f"Đã tải ảnh {path} ({info})"
         return f"data:{mime};base64,{b64}", f"Đã tải ảnh {path} ({info})"
 
     async def _validate_outputs(self, env: BaseEnvironment, expected_outputs: list[str] | None = None) -> str:
@@ -3678,24 +3689,24 @@ class VNPTBuilderAgent(BaseAgent):
                                 if pkey == "plan" and step_idx <= 6:
                                     plan_writes_early += 1
                                 immutable_this = True
-                            trunc_note = (
-                                f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
-                                if len(raw_fact) > PIN_FACT_MAX_CHARS else ""
-                            )
-                            plan_churn_note = (
-                                "\n(Gợi ý: đọc gom xong đủ nguồn trước rồi mới cập nhật `key='plan'` 1 lần thay vì sửa sau từng tệp lẻ.)"
-                                if (pkey == "plan" and step_idx <= 6 and plan_writes_early >= 3) else ""
-                            )
-                            policy_repin_note = (
-                                f"\n(Lưu ý: `policy` đã ghim từ bước {policy_pin_step} — không quay lại đọc/zoom/ghim quy chế nữa; xử lý tiếp hàng đợi `[ ]` trong `key='plan'`.)"
-                                if (
-                                    (pkey in ("policy", "quy_che", "rule", "rules") or "quy chế" in fact_low)
-                                    and policy_writes >= 2
-                                ) else ""
-                            )
-                            tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}{plan_churn_note}{policy_repin_note}"
-                            ws_index.record_action(step_idx, f"pin_fact '{pkey or 'default'}' => {_result_gist(fact, 38)}")
-                            consecutive_errors = 0
+                                trunc_note = (
+                                    f"\nLƯU Ý: đã cắt ({len(raw_fact)} -> {PIN_FACT_MAX_CHARS}). Hãy tách sang `key` khác nếu cần."
+                                    if len(raw_fact) > PIN_FACT_MAX_CHARS else ""
+                                )
+                                plan_churn_note = (
+                                    "\n(Gợi ý: đọc gom xong đủ nguồn trước rồi mới cập nhật `key='plan'` 1 lần thay vì sửa sau từng tệp lẻ.)"
+                                    if (pkey == "plan" and step_idx <= 6 and plan_writes_early >= 3) else ""
+                                )
+                                policy_repin_note = (
+                                    f"\n(Lưu ý: `policy` đã ghim từ bước {policy_pin_step} — không quay lại đọc/zoom/ghim quy chế nữa; xử lý tiếp hàng đợi `[ ]` trong `key='plan'`.)"
+                                    if (
+                                        (pkey in ("policy", "quy_che", "rule", "rules") or "quy chế" in fact_low)
+                                        and policy_writes >= 2
+                                    ) else ""
+                                )
+                                tool_text = f"Đã ghim quy tắc #{len(pinned_facts)}" + (f" (key='{pkey}')" if pkey else "") + f": {fact}{trunc_note}{plan_churn_note}{policy_repin_note}"
+                                ws_index.record_action(step_idx, f"pin_fact '{pkey or 'default'}' => {_result_gist(fact, 38)}")
+                                consecutive_errors = 0
 
                     elif fn_name == "read_file":
                         rp = str(args.get("path", "")).strip()
@@ -3894,10 +3905,7 @@ class VNPTBuilderAgent(BaseAgent):
                             _turn_had_py = True
                             _turn_py_big_len = max(_turn_py_big_len, _py_code_len)
                             _turn_py_save_as = _py_save
-                            _verified_mut_inc = max(
-                                max(0, len(ws_index.mutations) - prev_muts),
-                                _py_2xx_delta,
-                            )
+                            _verified_mut_inc = _py_2xx_delta
                             _turn_mut_delta += _verified_mut_inc
                             _turn_out_digest = hashlib.sha1((tool_text or "")[:1200].encode("utf-8", "ignore")).hexdigest()[:12]
                             if has_gui_api and not api_map and any(
@@ -5648,10 +5656,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 f"{py_rewrite_no_mut_streak} lượt liên tiếp — dùng `edit_file('{_turn_py_save_as}', ...)` "
                                 "để sửa cục bộ chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
                             )
-                    if py_rewrite_no_mut_streak >= 3 and (
-                        consecutive_errors >= 1
-                        or (py_rewrite_no_mut_streak >= 4 and _turn_out_digest == last_non_gui_out_sig)
-                    ):
+                    if py_rewrite_no_mut_streak >= 3 and consecutive_errors >= 1:
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 1)
                         force_medium_next = True
