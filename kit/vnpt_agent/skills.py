@@ -15,6 +15,7 @@ _SKILL_TEXTS: dict[str, str] = {
 [SKILL: web_api]
 Lấy cookie từ file session qua HttpSession.from_session_file('/app/.session'), gửi dưới dạng raw header Cookie. KHÔNG dùng `curl -b /app/.session`; thay bằng `curl -H "Cookie: $(cat /app/.session)"`.
 Kiểu trả về vnpt_kit: get/head/post/post_form/put/patch/delete/get_bytes -> (status: int, raw: bytes) (decode `.decode('utf-8','replace')` hoặc `decode_vn_bytes(raw)[0]`); get_json/post_json/put_json/patch_json/delete_json -> (status: int, data); download(url, dest) -> dest: str (ném OSError nếu không 2xx).
+Mẫu gọi chính xác trong container: `import sys; sys.path.insert(0, '/tmp'); import vnpt_kit as vk; s = vk.HttpSession.from_session_file('/app/.session', base_url='http://host:port'); st, raw = s.get('/path')`; không có `vk.get(...)`, thuộc tính cookie là `s.cookie` (không phải `s.cookies`).
 Trước khi đoán endpoint ghi, luôn gọi discover_write_endpoints(text) / http_forms(html) / xem JS; extract_tables(html) trả về list[list[dict[str,str]]].
 Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè).
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
@@ -24,6 +25,7 @@ Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trướ
 [SKILL: files_vn]
 Tuân theo tên file đầu ra và schema mục tiêu (KHÔNG thêm prefix hay file thừa trong /app/output); quét tất cả định dạng trong /app/files.
 Phân tích có cấu trúc: read_xlsx_sheets(path) -> {sheet: {max_row, max_col, cells, formulas, merged_cells}}; read_table(path, sheet=None) -> list[dict]; read_docx(path) -> list[str]; read_xml(path, max_items=200) -> list[dict]; read_pdf(path, page_start=1, page_end=None) -> str; read_json/write_json/write_csv/search_files.
+Container không có fitz/pymupdf; đọc PDF bằng vk.read_pdf(path), pypdf, pdfplumber, hoặc pdftoppm.
 Sửa Excel: update_xlsx_cells(path, sheet, updates, out_path=None) để bảo toàn layout, sau đó recalc_xlsx(path) và kiểm tra lỗi công thức (#REF!, #DIV/0!, #VALUE!, #NAME?, None).
 Vệ sinh VN/thời gian: decode_vn_bytes(raw) -> (text, enc), parse_vn_number(val), parse_vn_date(val), normalize_nfc(s), strip_vn_accents(s), match_vn_entity(text, candidates); luôn kiểm tra múi giờ (UTC vs UTC+7), mã hóa, trùng lặp, khoảng ngày và phạm vi chính sách trước khi tổng hợp.
 """,
@@ -39,7 +41,7 @@ Bỏ qua văn bản filler; chéo tên Việt/dấu/ID so với danh sách chủ
 Chế độ: HTTP gui.local:8000 khi gui_backend == "gui_api", ngược lại X11 xdotool.
 Hợp đồng gui_act(actions=[...]): mỗi item dùng "type" (KHÔNG dùng "action"); scroll cần integer dy != 0; key dùng "keys": [...]; wait nhận seconds hoặc ms (xử lý local trong Python); click/double_click/triple_click/move/drag (to_x,to_y)/type/screenshot/scroll_stitch. Luôn ưu tiên gui_act hơn curl/xdotool thủ công.
 Quy tắc đệm/an toàn: probe 1 bản ghi trước để khóa luồng click chính xác, sau đó xử lý hàng còn lại hiệu quả; mở menu/dropdown VÀ chọn item trong CÙNG mảng actions (menu bị tắt giữa các lượt); KHÔNG kết hợp click dòng bảng VÀ nút ghi/chấm duyệt cùng batch trước khi khung chi tiết hiển thị ID bản ghi mục tiêu.
-Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Bảng X11 dày đặc: chụp screenshot và batch extract_vision(paths=[...]).
+Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Không lặp cắt các góc trống tìm con dấu không tồn tại; kiểm tra từng bản đã render một lần, quyết định theo chính sách, thực hiện lưu/chấp thuận/từ chối, rồi đọc lại UI/CSDL để xác thực. Bảng X11 dày đặc: chụp screenshot và batch extract_vision(paths=[...]).
 """,
 }
 

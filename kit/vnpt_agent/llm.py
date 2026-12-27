@@ -81,9 +81,9 @@ def choose_model(
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
         return models["pro"], effort, "step 1 or after pin"
 
-    if st.has_image or st.recent_errors >= 1 or st.last_tool == "exec_python":
+    if st.has_image or st.recent_errors >= 1:
         effort = "medium" if st.recent_errors >= 1 else "low"
-        return models["pro"], effort, "image, error, or Python recovery"
+        return models["pro"], effort, "image or error recovery"
 
     if st.last_tool == "extract_vision" or st.after_ocr:
         if st.pro_turns < st.pro_turn_cap:

@@ -290,13 +290,14 @@ class VNPTBuilderAgent(BaseAgent):
                 try:
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
                         client, model, view_messages, tool_schemas,
-                        effort=effort, max_tokens=8192 if last_tool == "exec_python" else 4096,
+                        effort=effort, max_tokens=8192 if ("pro" in model.lower() or last_tool == "exec_python") else 4096,
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason)
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
-                    ctx.saw_rate_limit = isinstance(exc, RateLimitError)
+                    if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
+                        ctx.saw_rate_limit = True
                     continue
                 choices = getattr(response, "choices", None) or []
                 if not choices:

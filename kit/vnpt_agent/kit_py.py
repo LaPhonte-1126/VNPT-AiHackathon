@@ -655,7 +655,7 @@ def assert_enum(val, allowed, label=""):
 
 
 __all__ = [
-    "VNPT_KIT_PY", "HttpSession", "load_session", "http_forms",
+    "HttpSession", "load_session", "http_forms",
     "extract_tables", "discover_write_endpoints", "pager_info",
     "read_json", "write_json", "write_csv", "read_table",
     "read_xlsx_sheets", "update_xlsx_cells", "LAST_RECALC_ERRORS",
