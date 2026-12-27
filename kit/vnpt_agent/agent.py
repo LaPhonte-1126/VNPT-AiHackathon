@@ -19,7 +19,13 @@ from harbor.models.agent.context import AgentContext
 from openai import APIError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from . import llm
-from .context import StateCard, compact_messages, format_history_line, summarize_dropped_with_flash
+from .context import (
+    StateCard,
+    compact_messages,
+    filter_long_output_with_flash,
+    format_history_line,
+    summarize_dropped_with_flash,
+)
 from .gui import GuiState
 from .kit_py import VNPT_KIT_PY
 from .skills import SKILL_KEYS, detect_runtime_skills, render_skill_block, select_skills
@@ -242,6 +248,7 @@ class VNPTBuilderAgent(BaseAgent):
         pro_turns = 0
         last_tool = ""
         last_summary_sig = ""
+        verify_now = False
 
         try:
             for step in range(1, llm.MAX_STEPS + 1):
@@ -251,7 +258,8 @@ class VNPTBuilderAgent(BaseAgent):
                     break
                 route = llm.RouteState(step, "pro" if os.environ.get("VNPT_ROUTE_MODE") == "pro" else "balanced",
                                        last_tool, has_image, recent_errors, pro_turns,
-                                       24, ctx.remaining_sec, after_ocr, after_pin)
+                                       24, ctx.remaining_sec, after_ocr, after_pin, verify_now)
+                verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
                 state_card = {"role": "user", "content": state.render()}
@@ -318,10 +326,25 @@ class VNPTBuilderAgent(BaseAgent):
                         messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": f"JSON arguments không hợp lệ: {exc}"})
                         recent_errors += 1
                         continue
+                    prev_writes = state.writes_2xx
                     result = await dispatch_tool(fn, args, ctx)
                     tool_calls.append({"name": fn, "arguments": args})
                     observations.append({"tool": fn, "ok": result.ok, "text": result.text[:2000]})
-                    messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": result.text})
+                    history.append(format_history_line(step, "tool", result.text))
+                    shown_text = result.text
+                    if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
+                            and len(result.text) > 8000 and not ctx.saw_rate_limit
+                            and ctx.remaining_sec >= 90 and models.get("flash")):
+                        await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                        filtered, f_pt, f_ct = await filter_long_output_with_flash(
+                            client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
+                        if filtered:
+                            shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ tại /tmp/work/history.jsonl]"
+                            ctx.last_prompt_tokens += f_pt
+                            ctx.last_completion_tokens += f_ct
+                    messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
+                    if (prev_writes == 0 and state.writes_2xx > 0) or (fn == "finish" and not result.done):
+                        verify_now = True
                     new_skills = detect_runtime_skills(result.text, injected_skills)
                     if new_skills:
                         messages.append({"role": "user", "content": render_skill_block(new_skills, gui_backend=gui_backend)})
@@ -329,7 +352,6 @@ class VNPTBuilderAgent(BaseAgent):
                         state.loaded_skills = [key for key in SKILL_KEYS if key in injected_skills]
                     if result.image_url:
                         pending_images.append(result.image_url)
-                    history.append(format_history_line(step, "tool", result.text))
                     last_tool = fn
                     after_ocr = result.is_ocr
                     after_pin = result.is_pin

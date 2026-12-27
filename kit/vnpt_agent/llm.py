@@ -58,6 +58,7 @@ class RouteState:
     remaining_sec: float = 540.0
     after_ocr: bool = False
     after_pin: bool = False
+    verify_now: bool = False
 
 
 def choose_model(
@@ -73,9 +74,9 @@ def choose_model(
         if st.recent_errors < 2 and not st.has_image:
             return models["swift"], "", "pro-turn cap with low remaining time"
 
-    if st.step == 1 or st.after_pin:
+    if st.step == 1 or st.after_pin or (st.verify_now and st.pro_turns < st.pro_turn_cap):
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
-        return models["pro"], effort, "step 1 or after pin"
+        return models["pro"], effort, "step 1, after pin, or verification turn"
 
     if st.has_image or st.recent_errors >= 1 or st.last_tool == "exec_python":
         effort = "medium" if st.recent_errors >= 1 else "low"

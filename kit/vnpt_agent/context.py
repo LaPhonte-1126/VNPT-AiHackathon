@@ -28,7 +28,7 @@ class StateCard:
         self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
 
     def render(self) -> str:
-        lines = ["[STATE CARD]", f"writes_2xx={int(self.writes_2xx)}"]
+        lines = ["[STATE CARD]", f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"]
         if self.pinned:
             lines.append("pinned=" + "; ".join(f"{k}={v}" for k, v in self.pinned.items()))
         if self.verified_endpoints:
@@ -296,6 +296,35 @@ def compact_messages(
     return result, stats
 
 
+async def _call_flash_extract(
+    client,
+    model: str,
+    system_prompt: str,
+    user_text: str,
+    *,
+    max_tokens: int = 500,
+    timeout_sec: float = 12.0,
+) -> tuple[str, int, int]:
+    try:
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_text},
+                ],
+                max_tokens=max_tokens,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            ),
+            timeout=timeout_sec,
+        )
+        text = str(response.choices[0].message.content or "").strip()
+        usage = getattr(response, "usage", None)
+        return text, int(getattr(usage, "prompt_tokens", 0) or 0), int(getattr(usage, "completion_tokens", 0) or 0)
+    except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError, ValueError):
+        return "", 0, 0
+
+
 async def summarize_dropped_with_flash(
     client,
     model: str,
@@ -320,26 +349,27 @@ async def summarize_dropped_with_flash(
     if state_summary.strip():
         parts.append("[STATE CARD HIỆN TẠI]\n" + state_summary.strip()[:600])
     parts.append("[LƯỢT CŨ BỊ NÉN]\n" + dropped_preview)
-    try:
-        response = await asyncio.wait_for(
-            client.chat.completions.create(
-                model=model,
-                messages=[
-                    {"role": "system", "content": prompt},
-                    {"role": "user", "content": "\n\n".join(parts)},
-                ],
-                max_tokens=500,
-                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
-            ),
-            timeout=timeout_sec,
-        )
-        text = str(response.choices[0].message.content or "").strip()
-        usage = getattr(response, "usage", None)
-        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
-        return text, prompt_tokens, completion_tokens
-    except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError, ValueError):
+    return await _call_flash_extract(client, model, prompt, "\n\n".join(parts), max_tokens=500, timeout_sec=timeout_sec)
+
+
+async def filter_long_output_with_flash(
+    client,
+    model: str,
+    tool_name: str,
+    text: str,
+    *,
+    goal: str = "",
+    timeout_sec: float = 10.0,
+) -> tuple[str, int, int]:
+    if not text or len(text) <= 8000:
         return "", 0, 0
+    prompt = (
+        "Lọc đầu ra công cụ quá dài theo mục tiêu đề bài. Chỉ TRÍCH NGUYÊN VĂN các đoạn/dòng/khóa JSON "
+        "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
+        "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
+    )
+    user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text[:24000]}"
+    return await _call_flash_extract(client, model, prompt, user_text, max_tokens=700, timeout_sec=timeout_sec)
 
 
 def format_history_line(step: int, role: str, content: str) -> str:

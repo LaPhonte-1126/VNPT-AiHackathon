@@ -86,7 +86,7 @@ def build_tool_schemas(*, has_gui: bool) -> list[dict]:
             "paths": {"type": "array", "items": {"type": "string"}},
             "prompt": {"type": "string"}, "high_precision": {"type": "boolean", "default": False}},
             ["paths"]),
-        _fn("pin_fact", "Ghim một sự kiện nghiệp vụ.", {
+        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
             "key": {"type": "string"}, "fact": {"type": "string"}},
             ["key", "fact"]),
         _fn("finish", "Kết thúc khi đã kiểm chứng.", {"summary": {"type": "string"}}, ["summary"]),
@@ -104,9 +104,8 @@ def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
     del has_gui, has_web
     return (
         "Làm việc dựa trên bằng chứng thật, không suy đoán. "
-        "Gom các bước đọc/xử lý/kiểm tra độc lập vào 1 lần `exec_python` (chạy `/tmp/solve.py`, đã có sẵn `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến). "
-        "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa. "
-        "Luôn xác minh kết quả thực tế (tệp `/app/output` và số lần ghi DB/API thành công) trước khi gọi `finish`."
+        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> lập kế hoạch (`vnpt_kit.save_plan` nếu ghi hàng loạt) -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> đối chiếu lại kết quả thực tế (tệp `/app/output` và số lần ghi DB/API) trước khi gọi `finish`. "
+        "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa."
     )
 
 
