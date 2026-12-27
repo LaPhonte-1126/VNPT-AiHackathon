@@ -92,7 +92,7 @@ def build_tool_schemas(*, has_gui: bool) -> list[dict]:
             "paths": {"type": "array", "items": {"type": "string"}},
             "prompt": {"type": "string"}, "high_precision": {"type": "boolean", "default": False}},
             ["paths"]),
-        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
+        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; cùng một key (ví dụ 'plan') có thể bị ghi đè để theo dõi tiến độ [ ]/[x] (<= 2000 ký tự mỗi key, chia sang key khác nếu dài hơn); nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
             "key": {"type": "string"}, "fact": {"type": "string"}},
             ["key", "fact"]),
         _fn("finish", "Kết thúc khi đã kiểm chứng.", {"summary": {"type": "string"}}, ["summary"]),
@@ -110,7 +110,7 @@ def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
     del has_gui, has_web
     return (
         "Làm việc dựa trên bằng chứng thật, không suy đoán. "
-        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> lập kế hoạch (`vnpt_kit.save_plan` nếu ghi hàng loạt) -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> đối chiếu lại kết quả thực tế (tệp `/app/output` và số lần ghi DB/API) trước khi gọi `finish`. "
+        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> sau khi thu thập dữ liệu và **trước** khi ghi hàng loạt/thực hiện, gọi `pin_fact(key='plan', ...)` với danh sách quyết định từng mục (`[ ]` chưa làm) làm kế hoạch duy nhất hiển thị trong `[STATE CARD]` -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> sau khi ghi/xác thực, ghi đè `pin_fact(key='plan', ...)` đánh dấu `[x]` đã xong (`vnpt_kit.save_plan` chỉ giữ lại tùy chọn cho tải trọng hàng loạt lớn) -> đọc lại `/app/output` và trạng thái DB/API trước khi gọi `finish`. "
         "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa."
     )
 
@@ -405,7 +405,13 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     fact = str(args.get("fact", "")).strip()
     if not key or not fact or fact in ("(đã ghim)", "đã ghim"):
         return ToolResult("pin_fact bị từ chối: key/fact rỗng hoặc placeholder.", ok=False)
-    ctx.state.pinned[key[:120]] = fact[:1200]
+    ctx.state.pinned[key[:120]] = fact[:2000]
+    if len(fact) > 2000:
+        return ToolResult(
+            f"đã ghim {key} (cảnh báo: bị cắt còn 2000/{len(fact)} ký tự; chia sang key khác để không mất dữ liệu)",
+            ok=True,
+            is_pin=True,
+        )
     return ToolResult(f"đã ghim {key}", ok=True, is_pin=True)
 
 

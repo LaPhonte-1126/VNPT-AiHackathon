@@ -24,7 +24,7 @@ class StateCard:
     has_web_or_gui: bool = False
 
     def __post_init__(self) -> None:
-        self.pinned = {str(k): str(v)[:1200] for k, v in list(self.pinned.items())[:120]}
+        self.pinned = {str(k): str(v)[:2000] for k, v in list(self.pinned.items())[:120]}
         self.verified_endpoints = list(dict.fromkeys(str(p) for p in self.verified_endpoints))[:24]
         self.output_files = sorted(set(str(p) for p in self.output_files))
         self.recent_actions = [str(v)[:300] for v in self.recent_actions[-12:]]
@@ -37,7 +37,9 @@ class StateCard:
             header += f" | step={self.step} | remaining_sec={int(self.remaining_sec)}"
         lines = ["[STATE CARD]", header]
         if self.pinned:
-            lines.append("pinned=" + "; ".join(f"{k}={v}" for k, v in self.pinned.items()))
+            lines.append("pinned:")
+            for k, v in self.pinned.items():
+                lines.append(f"- {k}: {v}")
         if self.verified_endpoints:
             lines.append("verified_endpoints=" + ", ".join(self.verified_endpoints))
         if self.output_files:
