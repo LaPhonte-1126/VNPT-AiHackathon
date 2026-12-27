@@ -417,7 +417,9 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
         return ToolResult(f"tool không hỗ trợ: {name}", ok=False)
     try:
         result = await handler(args, ctx)
-    except (asyncio.TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
+    except KeyError as exc:
+        result = ToolResult(f"Thiếu tham số bắt buộc cho {name}: {exc}", ok=False)
+    except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
     if name != "pin_fact":
         entry = f"{name}({'ok' if result.ok else 'err'}): {result.text.splitlines()[0][:60]}"
