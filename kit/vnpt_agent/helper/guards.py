@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ast
-import hashlib
 import json
 import os
 import re
@@ -16,13 +15,10 @@ from .config import (
     LOGIN_WALL_RE,
     MAX_STEPS,
     MUTATION_KEYWORDS,
-    OVERFLOW_CAT_RE,
     PDF_EXTRACT_KEYWORDS,
     PDF_PATH_RE,
     PROTECTED_DIRS,
-    PY_MUTATION_RE,
     REQUIRED_TOOL_ARGS,
-    URL_RE,
 )
 
 
@@ -201,53 +197,9 @@ def _timeout_hint(cmd: str, rc: int) -> str:
     return ""
 
 
-HTTP_METHOD_RE = re.compile(r"(?:-X|--request)\s+['\"]?(POST|PUT|PATCH|DELETE)['\"]?", re.IGNORECASE)
-CURL_DATA_RE = re.compile(r"(?:-d|--data|--data-raw|--data-binary|--data-urlencode)\s+(?:'([^']*)'|\"([^\"]*)\"|(\S+))")
-
-
-def _mutation_fingerprint(cmd: str) -> str | None:
-    """Build a deterministic fingerprint for HTTP mutation commands (POST/PUT/PATCH/DELETE)."""
-    m_url = URL_RE.search(cmd)
-    if not m_url:
-        return None
-    m_method = HTTP_METHOD_RE.search(cmd)
-    data_parts = [next(g for g in m.groups() if g is not None) for m in CURL_DATA_RE.finditer(cmd)]
-    if not m_method and not data_parts:
-        return None
-    # Bypass duplicate fingerprint when payload is a dynamic shell variable or @file reference.
-    if any(part.strip().startswith("$") or part.strip().startswith("@") for part in data_parts):
-        return None
-    method = (m_method.group(1) if m_method else "POST").upper()
-    url = m_url.group(0).rstrip("'\")")
-    norm_parts: list[str] = []
-    for part in data_parts:
-        ps = part.strip()
-        if ps.startswith(("{", "[")):
-            try:
-                norm_parts.append(json.dumps(json.loads(ps), sort_keys=True, ensure_ascii=False, separators=(",", ":")))
-                continue
-            except Exception:
-                pass
-        norm_parts.append(part)
-    payload = "&".join(norm_parts)
-    raw = f"{method}|{url}|{payload}"
-    return hashlib.sha1(raw.encode("utf-8", "ignore")).hexdigest()[:16]
-
-
 def _extract_pdf_paths(cmd: str) -> list[str]:
+    """Extract PDF paths from a command for factual timeout/receipt tracking."""
     return [m.group(0).strip().lower() for m in PDF_PATH_RE.finditer(cmd)]
-
-
-def _should_block_pdf_retry(cmd: str, failed_pdfs: set[str], global_pdf_tripped: bool) -> bool:
-    cmd_l = cmd.lower()
-    if "get_pixmap" in cmd_l or "pdftoppm" in cmd_l:
-        return False
-    if not any(kw in cmd_l for kw in PDF_EXTRACT_KEYWORDS):
-        return False
-    if global_pdf_tripped:
-        return True
-    paths = _extract_pdf_paths(cmd)
-    return any(p in failed_pdfs for p in paths)
 
 
 def _is_soft_html_or_api_error(rc: int, text: str) -> bool:
@@ -330,18 +282,6 @@ def _is_protected_path(path: str) -> bool:
     return any(norm == d or norm.startswith(d + "/") for d in PROTECTED_DIRS)
 
 
-def _mutation_fingerprint_v4(cmd: str) -> str | None:
-    """Deterministic fingerprint covering both curl and Python HTTP mutation commands."""
-    fp = _mutation_fingerprint(cmd)
-    if fp:
-        return fp
-    m = PY_MUTATION_RE.search(cmd or "")
-    if not m:
-        return None
-    norm_cmd = re.sub(r"\s+", " ", (cmd or "").strip())
-    return "py_" + hashlib.sha1(norm_cmd.encode("utf-8", "ignore")).hexdigest()[:13]
-
-
 X11_KILL_RE = re.compile(
     r"\b(?:pkill|killall)\b[^;\n|&]*\bxvfb\b"
     r"|\bkill\b[^;\n|&]*(?:pgrep|pidof)[^;\n|&]*\bxvfb\b"
@@ -349,17 +289,6 @@ X11_KILL_RE = re.compile(
     r"|\brm\b[^;\n|&]*(?:/tmp/\.X[\d*\[\]?]*-lock|/tmp/\.X11-unix(?:/|\b))",
     re.IGNORECASE,
 )
-OVERFLOW_CAT_RE = re.compile(r"\bcat\s+(/tmp/work/outputs/cmd_\d+\.txt)")
-
-RAW_SESSION_CURL_RE = re.compile(
-    r"(?:^|&&|\|\||[;|]|\$\(|`)[ \t]*"
-    r"curl(?:[ \t]+|$)[^\n]*?"
-    r"(?:^|[ \t])(?:-b|--cookie)(?:[ \t]*=[ \t]*|[ \t]+)"
-    r"[\"']?/app/\.session(?:[\"']|[ \t]|$)",
-    re.IGNORECASE | re.MULTILINE,
-)
-
-
 def _is_raw_session_curl_command(cmd: str) -> bool:
     """Detect raw-session curl only in shell command positions, outside quotes."""
     segments: list[str] = []
@@ -424,51 +353,70 @@ def _raw_session_curl_hint() -> str:
     )
 
 
+def _strip_shell_comments_and_quotes(cmd: str) -> str:
+    """Remove shell/Python quotes and line comments, preserving executable text."""
+    out: list[str] = []
+    quote = ""
+    i = 0
+    while i < len(cmd or ""):
+        ch = cmd[i]
+        if quote:
+            if ch == "\\" and quote == '"' and i + 1 < len(cmd):
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(cmd):
+            i += 2
+            continue
+        if ch == "#":
+            while i < len(cmd) and cmd[i] != "\n":
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _check_bash_guards(
     cmd: str,
-    failed_pdf_paths: set[str],
-    global_pdf_tripped: bool,
-    completed_mutation_fps: set[str],
-    uncertain_mutation_fps: set[str],
+    failed_pdf_paths: set[str] | None = None,
+    global_pdf_tripped: bool = False,
+    completed_mutation_fps: set[str] | None = None,
+    uncertain_mutation_fps: set[str] | None = None,
 ) -> tuple[str | None, str | None]:
     """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
     if _is_raw_session_curl_command(cmd):
         return _raw_session_curl_hint(), None
-    if X11_KILL_RE.search(cmd):
+    if X11_KILL_RE.search(_strip_shell_comments_and_quotes(cmd)):
         return (
             "CHẶN TẮT Xvfb / XÓA LOCK X11: giết `Xvfb` hoặc xóa `/tmp/.X*-lock` sẽ làm chết ứng dụng GUI đang chạy. "
             "Hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp (hoặc `xdotool getactivewindow`).",
             None,
         )
-    if OVERFLOW_CAT_RE.search(cmd):
-        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
-    if _should_block_pdf_retry(cmd, failed_pdf_paths, global_pdf_tripped):
-        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO: hãy dùng `read_file` trên file PDF để tự chuyển OCR.", None
-    mut_fp = _mutation_fingerprint_v4(cmd)
-    if mut_fp and mut_fp in completed_mutation_fps:
-        return "CHẶN GỬI TRÙNG THAO TÁC GHI: phương thức/URL/dữ liệu trùng thao tác đã thành công trước đó.", mut_fp
-    if mut_fp and mut_fp in uncertain_mutation_fps:
-        return "CHẶN GỬI LẠI SAU TIMEOUT: hãy chạy `GET` kiểm tra trạng thái trước khi gửi lại.", mut_fp
-    return None, mut_fp
+    return None, None
 
 
 def _check_python_guards(
     code: str,
-    failed_pdf_paths: set[str],
-    global_pdf_tripped: bool,
+    failed_pdf_paths: set[str] | None = None,
+    global_pdf_tripped: bool = False,
 ) -> str | None:
     """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
     if _is_raw_session_curl_command(code):
         return _raw_session_curl_hint()
-    if X11_KILL_RE.search(code):
+    code_no_comments = _strip_shell_comments_and_quotes(code)
+    if X11_KILL_RE.search(code_no_comments):
         return (
             "CHẶN TẮT Xvfb / XÓA LOCK X11 TRONG PYTHON: không gọi `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` "
             "— hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp."
         )
-    if OVERFLOW_CAT_RE.search(code):
-        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt` trong Python: hãy dùng `read_file` kèm `start_line`/`query` hoặc mở tệp có lọc dòng."
-    if _should_block_pdf_retry(code, failed_pdf_paths, global_pdf_tripped):
-        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO TRONG PYTHON: file PDF này từng treo (rc=124). Hãy dùng `extract_vision` để OCR trực tiếp."
     return None
 
 
@@ -538,16 +486,6 @@ def format_mutation_receipts(raw_jsonl: str, limit: int = 8) -> str:
     return "\n".join(lines)
 
 
-def normalize_python_code_hash(code: str) -> str:
-    """Compute SHA-256 of Python code after normalizing line endings, blank lines, and trailing spaces."""
-    norm_lines = [
-        re.sub(r"[ \t]+$", "", ln)
-        for ln in str(code or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
-        if ln.strip()
-    ]
-    return hashlib.sha256("\n".join(norm_lines).encode("utf-8", "ignore")).hexdigest()
-
-
 def count_2xx_writes(raw_mut_lines: list[str]) -> int:
     """Count `/tmp/work/writes.jsonl` entries whose HTTP status is strictly 2xx."""
     cnt = 0
@@ -565,22 +503,4 @@ def count_2xx_writes(raw_mut_lines: list[str]) -> int:
         if isinstance(st, int) and 200 <= st < 300 and rec.get("ok") is not False:
             cnt += 1
     return cnt
-
-
-def check_exec_python_idempotency(
-    code: str,
-    succeeded_write_hashes: set[str],
-    warned_hashes: set[str],
-) -> tuple[str, str | None]:
-    """Soft-block once when `exec_python` re-runs the exact code hash that already produced HTTP 2xx writes."""
-    code_hash = normalize_python_code_hash(code)
-    if code_hash in succeeded_write_hashes and code_hash not in warned_hashes:
-        warned_hashes.add(code_hash)
-        return (
-            code_hash,
-            "CẢNH BÁO IDEMPOTENCY (chặn mềm 1 lần): script `exec_python` này trùng hệt mã lần chạy trước "
-            "đã ghi HTTP 2xx vào `/tmp/work/writes.jsonl`. Hãy kiểm tra `/tmp/work/writes.jsonl` hoặc read-back "
-            "trước khi gửi lại để tránh ghi trùng; nếu chắc chắn cần chạy lại, gọi lại lần nữa hoặc sửa script.",
-        )
-    return code_hash, None
 

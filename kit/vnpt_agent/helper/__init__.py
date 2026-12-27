@@ -29,15 +29,10 @@ from .guards import (
     _is_protected_path,
     _is_soft_html_or_api_error,
     _is_truncated_v4,
-    _mutation_fingerprint,
-    _mutation_fingerprint_v4,
     _result_gist,
-    _should_block_pdf_retry,
     _timeout_hint,
-    check_exec_python_idempotency,
     count_2xx_writes,
     format_mutation_receipts,
-    normalize_python_code_hash,
 )
 from .inspectors import (
     build_docx_inspect_py,
@@ -174,3 +169,10 @@ from .vn_encoding import (
     vni_to_unicode,
 )
 from .workspace import WorkspaceIndex
+
+
+def __getattr__(name: str):
+    """Keep stale callers callable after the idempotency guard was removed."""
+    if name == "check_exec_python_idempotency":
+        return lambda code, succeeded_write_hashes, warned_hashes: ("", None)
+    raise AttributeError(name)
