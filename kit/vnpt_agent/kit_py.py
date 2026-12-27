@@ -130,6 +130,9 @@ class HttpSession:
         digest = hashlib.sha256(payload or b"").hexdigest()
         mutating = method in {"POST", "PUT", "PATCH", "DELETE"}
         if mutating and not allow_duplicate and _prior_write(method, target, digest):
+            print(f"[vnpt] SKIPPED identical {method} {target} (HTTP 2xx already recorded for this exact payload). "
+                  f"Verify DB/UI state first; pass allow_duplicate=True ONLY if state has NOT changed.",
+                  file=sys.stderr)
             return 200, {"idempotent_skip": True}
         request_headers = dict(headers or {})
         request_headers.setdefault("User-Agent", "VNPT-Agent/1.0")
