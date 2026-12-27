@@ -43,6 +43,8 @@ class RunCtx:
     step: int = 0
     last_action_sig: str = ""
     repeated_action: bool = False
+    last_writes_total: int = 0
+    last_exec_issue: str = ""
 
 
 @dataclass
@@ -256,21 +258,27 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
     rc, out, err = await ctx.exec_fn("python3 /tmp/solve.py", timeout)
     sync_code = (
         "import json,glob,os,urllib.parse\n"
-        "n=0; endpoints=[]\n"
+        "n=0; endpoints=[]; prev_total=" + str(ctx.last_writes_total) + "\n"
+        "total=0; err_tail=0\n"
+        "sizes={}\n"
         "try:\n"
         " with open('/tmp/work/writes.jsonl','r',encoding='utf-8') as f:\n"
-        "  for x in f:\n"
-        "   if not x.strip(): continue\n"
-        "   r=json.loads(x)\n"
+        "  lines=[x for x in f if x.strip()]\n"
+        "  total=len(lines)\n"
+        "  for i,x in enumerate(lines):\n"
+        "   try: r=json.loads(x)\n"
+        "   except ValueError: continue\n"
         "   if r.get('ok') is not False and 200 <= int(r.get('status',0)) < 300:\n"
         "    n+=1; u=urllib.parse.urlsplit(str(r.get('url',''))); endpoint=f\"{r.get('method','')} {u.scheme}://{u.netloc}{u.path}\".strip(); endpoints.append(endpoint)\n"
+        "   if i >= prev_total:\n"
+        "    st=int(r.get('status',0))\n"
+        "    if st >= 400 or st == 0: err_tail += 1\n"
         "except (OSError,ValueError,json.JSONDecodeError): pass\n"
         "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
-        "sizes={}\n"
         "for p in outs:\n"
         " try: sizes[p]=os.path.getsize(p)\n"
         " except OSError: pass\n"
-        "print(json.dumps({'writes':n,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes}))"
+        "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes}))"
     )
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
     if s_rc == 0 and sync_out.strip():
@@ -278,9 +286,33 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         ctx.state.writes_2xx = int(payload.get("writes", 0))
         ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
         ctx.state.output_files = sorted(payload.get("output", []))
-        if isinstance(payload.get("sizes"), dict):
-            ctx.state.output_sizes = {str(k): int(v) for k, v in payload["sizes"].items()}
+        sizes = payload.get("sizes", {})
+        if not isinstance(sizes, dict):
+            sizes = {}
+        sizes = {str(k): int(v) for k, v in sizes.items()}
+        prev_sizes = dict(ctx.state.output_sizes or {})
+        shrunk = ""
+        for p, new_size in sizes.items():
+            if not p.lower().endswith(".json"):
+                continue
+            if not p.startswith("/app/output/"):
+                continue
+            old_size = prev_sizes.get(p)
+            if old_size is not None and old_size >= 100 and new_size <= 80:
+                shrunk = f"[Lưu ý: {p} vừa giảm từ {old_size}B xuống {new_size}B]"
+                break
+        ctx.state.output_sizes = sizes
+        ctx.last_writes_total = int(payload.get("total", 0))
+        err_tail = int(payload.get("err_tail", 0))
+        if err_tail > 0:
+            ctx.last_exec_issue = "http>=400"
+        elif shrunk:
+            ctx.last_exec_issue = "output_shrunk"
+        else:
+            ctx.last_exec_issue = ""
     text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
+    if shrunk:
+        text = (text + "\n" + shrunk).strip() if text else shrunk
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 
 

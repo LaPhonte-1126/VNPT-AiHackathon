@@ -60,6 +60,7 @@ class RouteState:
     after_pin: bool = False
     verify_now: bool = False
     repeated_action: bool = False
+    exec_issue: str = ""
     cooldown_until: dict[str, float] | None = None
 
 
@@ -113,15 +114,10 @@ def choose_model(
             chosen = models["swift"]
             effort = ""
             reason = "vision pro-turn cap reached"
-    elif st.last_tool == "exec_python":
-        if st.pro_turns < st.pro_turn_cap:
-            chosen = models["pro"]
-            effort = "medium" if st.recent_errors >= 1 or st.repeated_action else "low"
-            reason = "python synthesis"
-        else:
-            chosen = models["swift"]
-            effort = ""
-            reason = "python pro-turn cap reached"
+    elif st.exec_issue and st.pro_turns < st.pro_turn_cap:
+        chosen = models["pro"]
+        effort = "medium"
+        reason = f"exec issue ({st.exec_issue})"
     elif st.last_tool == "read_file" and 2 <= st.step <= 5 and not st.after_ocr:
         chosen = models["flash"]
         effort = ""

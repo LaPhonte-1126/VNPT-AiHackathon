@@ -264,7 +264,9 @@ class VNPTBuilderAgent(BaseAgent):
                                        last_tool, has_image, recent_errors, pro_turns,
                                        24, ctx.remaining_sec, after_ocr, after_pin, verify_now,
                                        cooldown_until=cooldown_until,
-                                       repeated_action=ctx.repeated_action)
+                                       repeated_action=ctx.repeated_action,
+                                       exec_issue=ctx.last_exec_issue)
+                ctx.last_exec_issue = ""
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
