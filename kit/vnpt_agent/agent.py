@@ -318,6 +318,7 @@ class VNPTBuilderAgent(BaseAgent):
                 tool_calls = []
                 observations = []
                 pending_images: list[str] = []
+                pending_skills: list[str] = []
                 tool_started = time.monotonic()
                 clean_step = True
                 step_after_pin = False
@@ -359,7 +360,7 @@ class VNPTBuilderAgent(BaseAgent):
                         verify_now = True
                     new_skills = detect_runtime_skills(result.text, injected_skills)
                     if new_skills:
-                        messages.append({"role": "user", "content": render_skill_block(new_skills, gui_backend=gui_backend)})
+                        pending_skills.extend(new_skills)
                         injected_skills.update(new_skills)
                         state.loaded_skills = [key for key in SKILL_KEYS if key in injected_skills]
                     if result.image_url:
@@ -386,6 +387,8 @@ class VNPTBuilderAgent(BaseAgent):
                 after_ocr = step_after_ocr
                 after_pin = step_after_pin
                 has_image = step_has_image
+                if pending_skills:
+                    messages.append({"role": "user", "content": render_skill_block(pending_skills, gui_backend=gui_backend)})
                 for img_url in pending_images:
                     messages.append({"role": "user", "content": [
                         {"type": "text", "text": "Ảnh màn hình / hình ảnh vừa chụp từ tool:"},

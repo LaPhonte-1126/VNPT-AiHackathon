@@ -427,7 +427,8 @@ def _action_target(name: str, args: dict) -> str:
     if name == "extract_vision":
         return ",".join(str(p) for p in (args.get("paths") or []))[:70]
     if name == "gui_act":
-        return ",".join(str(a.get("type", "")) for a in (args.get("actions") or []))[:70]
+        actions = args.get("actions")
+        return ",".join(str(a.get("type", "")) if isinstance(a, dict) else str(a) for a in (actions if isinstance(actions, list) else []))[:70]
     return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:70]
 
 
