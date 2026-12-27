@@ -103,7 +103,6 @@ from .helper import (
     _batch_has_blind_select_submit,
     build_checklist_audit_summary,
     build_full_output_audit_py,
-    check_exec_python_idempotency,
     coerce_gui_actions,
     compact_with_budget,
     count_2xx_writes,
@@ -1922,9 +1921,6 @@ class VNPTBuilderAgent(BaseAgent):
         step_idx: int = 0,
         ws_index: WorkspaceIndex | None = None,
         failed_pdf_paths: set[str] | None = None,
-        global_pdf_tripped: bool = False,
-        completed_mutation_fps: set[str] | None = None,
-        uncertain_mutation_fps: set[str] | None = None,
         overflow_counter: list[int] | None = None,
     ) -> str:
         probe = await self._probe_resources(env)
@@ -1935,12 +1931,9 @@ class VNPTBuilderAgent(BaseAgent):
         if not cmds:
             return "Không có lệnh hợp lệ trong `commands`."
         sem = asyncio.Semaphore(max_c)
-        fpdf = failed_pdf_paths if failed_pdf_paths is not None else set()
-        cmut = completed_mutation_fps if completed_mutation_fps is not None else set()
-        umut = uncertain_mutation_fps if uncertain_mutation_fps is not None else set()
 
         async def _one(idx: int, cmd: str) -> str:
-            blocked, mut_fp = _check_bash_guards(cmd, fpdf, global_pdf_tripped, cmut, umut)
+            blocked, _ = _check_bash_guards(cmd)
             if blocked:
                 return f"--- [{idx}] BLOCKED ---\n{blocked}"
             async with sem:
@@ -1950,17 +1943,11 @@ class VNPTBuilderAgent(BaseAgent):
                 cmd_l = cmd.lower()
                 if rc == 124 and any(kw in cmd_l for kw in PDF_EXTRACT_KEYWORDS):
                     pdfs = _extract_pdf_paths(cmd)
-                    fpdf.update(pdfs)
+                    if failed_pdf_paths is not None:
+                        failed_pdf_paths.update(pdfs)
                 if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_err:
                     if ws_index is not None:
                         ws_index.record_mutation(step_idx, cmd, rc, body)
-                    if mut_fp:
-                        cmut.add(mut_fp)
-                        umut.discard(mut_fp)
-                elif mut_fp and rc == 124:
-                    umut.add(mut_fp)
-                elif rc == 0 and not mut_fp and HTTP_READ_RE.search(cmd) and umut:
-                    umut.clear()
                 extra_p = _error_hint(body)
                 if ws_index is not None and ("filenotfounderror" in body.lower() or "no such file or directory" in body.lower()):
                     extra_p += ws_index.suggest_similar_paths(body)
@@ -2348,33 +2335,23 @@ class VNPTBuilderAgent(BaseAgent):
         self._last_stale_answer_warned_for_mut = stale_answer_warned_for_mut
         self._last_gui_zero_write_warned = bool(gui_zero_write_warned)
         self._last_biz_zero_write_warned = bool(biz_zero_write_warned)
-        incomplete = _incomplete_plan_msg(plan_states)
-        if not finalize_mode and remaining_sec >= 45.0 and finish_audit_bounces < 2 and incomplete:
-            return False, incomplete, False, finish_audit_bounces + 1
         still_running = [f"{j['id']}({j['label'] or 'job'})" for j in bg_jobs.values() if j["status"] == "running"]
         now_hashes = await self._snapshot_hashes(env)
         changed = [k for k, v in initial_hashes.items() if now_hashes.get(k) != v]
         out_check = await self._validate_outputs(env, expected_outputs=expected_outputs)
-        hard_issues, soft_issues = _classify_output_issues(out_check)
+        eff_mut_2xx = mutations_line_count if mutations_2xx_count is None else mutations_2xx_count
+        status_line = f"[Trạng thái: writes_2xx={eff_mut_2xx}, bg_running={len(still_running)}, output={out_check[:140]}]"
+        hard_issues, _ = _classify_output_issues(out_check)
         if (still_running and not finalize_mode) or changed or hard_issues:
             tool_text = (
                 "CẢNH BÁO TỰ KIỂM TRA TRƯỚC KHI FINISH:\n"
                 f"- Tác vụ nền còn chạy: {', '.join(still_running) if still_running else 'không'}\n"
                 f"- Tệp gốc bị đổi/xóa: {changed[:10] if changed else 'không'}\n"
                 f"- Kiểm tra `/app/output`: {out_check}\n"
-                "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa."
+                "Hãy chờ/dừng tác vụ nền hoặc khắc phục lỗi trước khi gọi `finish` lần nữa.\n"
+                f"{status_line}"
             )
             return False, tool_text, False, finish_audit_bounces
-        if soft_issues and soft_out_rejects < 1:
-            self._last_soft_out_rejects = soft_out_rejects + 1
-            tool_text = (
-                "CẢNH BÁO MỀM TRƯỚC KHI FINISH (từ chối 1 lần duy nhất):\n"
-                f"- Kiểm tra `/app/output`: {out_check}\n"
-                "Hãy kiểm tra lại phân trang/nguồn dữ liệu xem kết quả có thực sự rỗng (hoặc dư dòng trống cuối CSV) không. "
-                "Nếu ĐÚNG là rỗng sau khi kiểm chứng, gọi `finish` lại lần nữa để xác nhận chốt."
-            )
-            return False, tool_text, False, finish_audit_bounces
-        soft_confirmed_note = " (đã xác nhận kết quả rỗng)" if soft_issues else ""
         has_output_files = "FILES:" in (out_check or "")
         if action_log is not None:
             if has_output_files and action_log.should_warn_stale_output(
@@ -2388,7 +2365,7 @@ class VNPTBuilderAgent(BaseAgent):
                     f"SAU lần ghi tệp `/app/output/` gần nhất (bước {action_log.last_step('output')}). "
                     "Hãy đọc lại trạng thái thật và cập nhật tệp kết quả trong `/app/output/` nếu cần trước khi gọi `finish`."
                 )
-                return False, tool_text, False, finish_audit_bounces
+                return False, f"{tool_text}\n{status_line}", False, finish_audit_bounces
         elif (
             not finalize_mode
             and remaining_sec > 30.0
@@ -2402,24 +2379,22 @@ class VNPTBuilderAgent(BaseAgent):
                 f"SAU lần ghi tệp `/app/output/` gần nhất (bước {last_answer_write_step}). "
                 "Hãy đọc lại trạng thái thật và cập nhật tệp kết quả trong `/app/output/` nếu cần trước khi gọi `finish`."
             )
-            return False, tool_text, False, finish_audit_bounces
-        eff_mut_2xx = mutations_line_count if mutations_2xx_count is None else mutations_2xx_count
+            return False, f"{tool_text}\n{status_line}", False, finish_audit_bounces
         write_audit = None
         needs_write_audit = (
             remaining_sec >= 45.0
             and eff_mut_2xx == 0
             and not getattr(self, "_last_write_finish_warned", False)
         )
-        needs_ocr_audit = remaining_sec >= 60.0 and not getattr(self, "_last_ocr_finish_warned", False)
         needs_empty_answer_audit = (
             remaining_sec >= 45.0
             and eff_mut_2xx > 0
             and not getattr(self, "_last_empty_ans_after_write_warned", False)
         )
-        if needs_write_audit or needs_ocr_audit or needs_empty_answer_audit:
+        if needs_write_audit or needs_empty_answer_audit:
             audit_py = (
                 "import json, os\n"
-                "result={'failed':0,'ok2':0,'statuses':{},'answer_unknown':False,'answer_all_empty':False,'ocr_txt_count':0}\n"
+                "result={'failed':0,'ok2':0,'statuses':{},'answer_all_empty':False}\n"
                 "p='/tmp/work/writes.jsonl'\n"
                 "if os.path.isfile(p):\n"
                 "  with open(p,encoding='utf-8',errors='replace') as fh:\n"
@@ -2435,20 +2410,13 @@ class VNPTBuilderAgent(BaseAgent):
                 "if os.path.isfile(p):\n"
                 "  try:\n"
                 "    with open(p,encoding='utf-8') as fh: data=json.load(fh)\n"
-                "    def has_unknown(value):\n"
-                "      if isinstance(value,dict): return any(str(k).lower() in ('null','unknown') or has_unknown(v) for k,v in value.items())\n"
-                "      if isinstance(value,list): return any(has_unknown(v) for v in value)\n"
-                "      return isinstance(value,str) and value.lower() in ('null','unknown')\n"
                 "    def empty(value):\n"
                 "      if value is None: return True\n"
                 "      if isinstance(value,str): return not value.strip()\n"
                 "      if isinstance(value,(dict,list)): return not value or all(empty(v) for v in (value.values() if isinstance(value,dict) else value))\n"
                 "      return False\n"
-                "    result['answer_unknown']=has_unknown(data)\n"
                 "    result['answer_all_empty']=isinstance(data,(dict,list)) and empty(data)\n"
                 "  except (ValueError,OSError): pass\n"
-                "d='/tmp/work/ocr'\n"
-                "if os.path.isdir(d): result['ocr_txt_count']=sum(1 for n in os.listdir(d) if n.lower().endswith('.txt') and os.path.isfile(os.path.join(d,n)))\n"
                 "print(json.dumps(result))\n"
             )
             audit_timeout = max(3, min(8, int(remaining_sec - 35)))
@@ -2469,7 +2437,7 @@ class VNPTBuilderAgent(BaseAgent):
                 f"CẢNH BÁO KẾT QUẢ RỖNG: đã có {eff_mut_2xx} lần ghi DB thành công (HTTP 2xx), "
                 "nhưng `/app/output/answer.json` chỉ chứa giá trị rỗng. Hãy đọc lại trạng thái thật từ ứng dụng/API "
                 "và dựng lại `answer.json` bằng dữ liệu thực trước khi gọi `finish`."
-            ), False, finish_audit_bounces
+            f"\n{status_line}"), False, finish_audit_bounces
         if (
             needs_write_audit
             and isinstance(write_audit, dict)
@@ -2482,50 +2450,7 @@ class VNPTBuilderAgent(BaseAgent):
                 "Có ghi thất bại và chưa có HTTP 2xx; hãy dùng `post_json`/`put_json`/`patch_json` nếu status là 415, "
                 "hoặc gọi `discover_write_endpoints`/`http_forms` để tìm endpoint ghi thật nếu gặp 501/404/405."
             )
-            return False, f"CẢNH BÁO GHI DỮ LIỆU TRƯỚC KHI FINISH (từ chối mềm 1 lần): status counts: {count_text}. {detail}", False, finish_audit_bounces
-        if (
-            needs_ocr_audit
-            and isinstance(write_audit, dict)
-            and write_audit.get("answer_unknown")
-        ):
-            self._last_ocr_finish_warned = True
-            if write_audit.get("ocr_txt_count", 0) >= 1:
-                return False, "CẢNH BÁO OCR TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy đối chiếu lại các giá trị `null`/`unknown` trong `answer.json` với văn bản OCR ở `/tmp/work/ocr/*.txt`.", False, finish_audit_bounces
-            return False, "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): hãy kiểm tra các trường log/bảng/dữ liệu nguồn tạo ra khóa hoặc giá trị literal `null`/`unknown` trong `answer.json`.", False, finish_audit_bounces
-        if (
-            surface_type in ("x11", "http_gui", "gui_api")
-            and gui_write_count == 0
-            and gui_state_change_clicks < 2
-            and eff_mut_2xx == 0
-            and bash_write_count == 0
-            and remaining_sec >= 40.0
-            and not gui_zero_write_warned
-        ):
-            self._last_gui_zero_write_warned = True
-            tool_text = (
-                "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): "
-                f"Chưa thấy thao tác nhập/lưu/duyệt nào trên giao diện GUI (`gui_write_count={gui_write_count}`, `gui_state_change_clicks={gui_state_change_clicks}`) — "
-                "nếu đề bài yêu cầu thay đổi/duyệt/từ chối trên ứng dụng thì hãy thực hiện và xác minh trạng thái trên UI trước khi finish; "
-                "nếu chỉ yêu cầu đọc/tra cứu thì có thể finish lại."
-            )
-            return False, tool_text, False, finish_audit_bounces
-        if (
-            surface_type == "biz_only"
-            and eff_mut_2xx == 0
-            and bash_write_count == 0
-            and remaining_sec >= 40.0
-            and not biz_zero_write_warned
-            and finish_audit_bounces == 0
-            and (not has_output_files or not (instruction or "").strip() or _instruction_implies_system_write(instruction))
-        ):
-            self._last_biz_zero_write_warned = True
-            tool_text = (
-                "CẢNH BÁO TRƯỚC KHI FINISH (từ chối mềm 1 lần): "
-                "Chưa thấy thao tác ghi/cập nhật/duyệt (write/submit) nào lên hệ thống/dữ liệu nghiệp vụ — "
-                "nếu đề bài yêu cầu thay đổi/duyệt/từ chối trên API/ứng dụng thì hãy thực hiện và xác minh trạng thái trước khi finish; "
-                "nếu chỉ yêu cầu đọc/tra cứu thì có thể finish lại."
-            )
-            return False, tool_text, False, finish_audit_bounces
+            return False, f"CẢNH BÁO GHI DỮ LIỆU TRƯỚC KHI FINISH (từ chối mềm 1 lần): status counts: {count_text}. {detail}\n{status_line}", False, finish_audit_bounces
         has_out_or_mut = bool("FILES:" in out_check or has_mutations)
         if client is not None and should_run_red_team(
             finish_audit_bounces=finish_audit_bounces,
@@ -2560,16 +2485,17 @@ class VNPTBuilderAgent(BaseAgent):
             self._last_rt_note = rt_note
             if bounce:
                 tool_text = f"KIỂM TRA ĐỐI KHÁNG (RED-TEAM) PHÁT HIỆN LỖI CẦN SỬA:\n{rt_note}"
-                return False, tool_text, True, finish_audit_bounces + 1
-            tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn; red-team: {rt_note}){soft_confirmed_note}. {out_check}. Kết thúc: {summary}"
+                return False, f"{tool_text}\n{status_line}", True, finish_audit_bounces + 1
+            tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn; red-team: {rt_note}). {out_check}. Kết thúc: {summary}\n{status_line}"
             return True, tool_text, False, finish_audit_bounces + 1
         if active_model != pro_model and finish_audit_bounces < 1 and step_idx <= MAX_STEPS - 4 and remaining_sec >= 60.0:
             tool_text = (
                 f"Kiểm tra tệp ĐẠT ({out_check}). Chuyển sang `v-pro` rà soát lần cuối "
-                "(phân trang total, quy chế/ngoại lệ, read-back) trước khi chốt."
+                "(phân trang total, quy chế/ngoại lệ, read-back) trước khi chốt.\n"
+                f"{status_line}"
             )
             return False, tool_text, True, finish_audit_bounces + 1
-        tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn){soft_confirmed_note}. {out_check}. Kết thúc: {summary}"
+        tool_text = f"Tự kiểm tra ĐẠT (dữ liệu gốc nguyên vẹn). {out_check}. Kết thúc: {summary}\n{status_line}"
         return True, tool_text, False, finish_audit_bounces
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
@@ -2820,8 +2746,6 @@ class VNPTBuilderAgent(BaseAgent):
         blocked_gui_keys: set[str] = set()
         blocked_gui_combos: set[frozenset[str]] = set()
         recent_error_sigs: list[str] = []
-        py_write_2xx_hashes: set[str] = set()
-        py_idempotency_warned: set[str] = set()
         gui_inspect_streak = 0
         single_gui_action_streak = 0
         gui_explore_steps = 0
@@ -2848,15 +2772,13 @@ class VNPTBuilderAgent(BaseAgent):
         force_medium_next = False
         pro_cooldown = 0
         pro_turns_used = 0
-        pro_turn_cap = max(0, int(os.environ.get("VNPT_PRO_TURN_CAP", "8") or "8"))
+        pro_turn_cap = max(0, int(os.environ.get("VNPT_PRO_TURN_CAP", "18") or "18"))
         xhigh_turns_used = 0
         xhigh_turn_cap = 2
         medium_turns_used = 0
-        medium_turn_cap = 8
+        medium_turn_cap = 14
         medium_finalize_done = False
         finish_audit_bounces = 0
-        plan_bounce_sig = ""
-        plan_block_count = 0
         escalate_turns_used = 0
         empty_overwrite_warned: set[str] = set()
         gui_zero_write_warned = False
@@ -2870,8 +2792,6 @@ class VNPTBuilderAgent(BaseAgent):
         self._last_rt_note = ""
         failed_pdf_paths: set[str] = set()
         global_pdf_tripped = False
-        completed_mutation_fps: set[str] = set()
-        uncertain_mutation_fps: set[str] = set()
         summary_cache: dict[tuple[str, int, str, str], str] = {}
         vision_cache: dict[tuple[str, int, int, bool, str], tuple[str, str]] = {}
         ocr_file_index: dict[tuple[str, int, int], tuple[bool, str, str]] = {}
@@ -2883,8 +2803,6 @@ class VNPTBuilderAgent(BaseAgent):
         read_file_counts: dict[str, int] = {}
         last_sent_view_ids: set[int] = set()
         last_sent_tool_ids: set[str] = set()
-        py_rewrite_no_mut_streak = 0
-        last_py_save_as = ""
         last_non_gui_out_sig = ""
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
@@ -3260,7 +3178,7 @@ class VNPTBuilderAgent(BaseAgent):
                     medium_turn_cap=medium_turn_cap,
                     medium_finalize_done=medium_finalize_done,
                     escalate_turns_used=escalate_turns_used,
-                    escalate_turn_cap=6,
+                    escalate_turn_cap=10,
                     recent_error_count=_recent_error_count,
                 )
                 if _route_reason in ("escalate", "pro_cooldown", "errors", "loop"):
@@ -3567,8 +3485,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 prefetched_vision[tid] = rtuple  # type: ignore[assignment]
 
                 _turn_had_py = False
-                _turn_py_big_len = 0
-                _turn_py_save_as = ""
                 _turn_mut_delta = 0
                 _turn_out_digest = ""
                 _turn_msg_start = len(messages)
@@ -3632,42 +3548,7 @@ class VNPTBuilderAgent(BaseAgent):
                     immutable_this = False
                     noise_this = False
 
-                    _plan_block = None
-                    _plan_msg = _incomplete_plan_msg(ws_index.plan_states)
-                    _plan_sig_items = tuple(
-                        sorted(
-                            (
-                                str(k),
-                                int(st.get("actionable", 0) or 0),
-                                int(st.get("pending", 0) or 0),
-                                int(st.get("failed", 0) or 0),
-                                tuple(str(x) for x in (st.get("pending_ids") or [])),
-                            )
-                            for k, st in ws_index.plan_states.items()
-                            if int(st.get("actionable", 0) or 0) > 0
-                            and (int(st.get("pending", 0) or 0) > 0 or int(st.get("failed", 0) or 0) > 0)
-                        )
-                    )
-                    _plan_sig = json.dumps(_plan_sig_items, ensure_ascii=False, separators=(",", ":"))
-                    _exec_uses_apply_plan = fn_name == "exec_python" and "apply_plan(" in str(args.get("code") or "")
-                    if (
-                        fn_name in ("write_file", "edit_file", "exec_python", "run_bash")
-                        and _is_answer_json_write_call(fn_name, args)
-                        and not _exec_uses_apply_plan
-                        and not finalize_mode
-                        and rem_sec_now >= 45.0
-                        and _plan_msg
-                        and plan_block_count < 2
-                        and plan_bounce_sig != _plan_sig
-                    ):
-                        _plan_block = _plan_msg
-                        plan_bounce_sig = _plan_sig
-                        plan_block_count += 1
-                        ws_index.record_action(step_idx, "answer.json write soft-blocked (incomplete plan)")
-                    if _plan_block:
-                        tool_text = _plan_block
-                        noise_this = True
-                    elif fn_name == "pin_fact":
+                    if fn_name == "pin_fact":
                         pkey = str(args.get("key", "") or "").strip().lower()
                         if bool(args.get("delete")):
                             if pkey and pkey in pinned_key_to_idx:
@@ -3866,29 +3747,14 @@ class VNPTBuilderAgent(BaseAgent):
                             if _is_out_py
                             else (None, "")
                         )
-                        _py_code_hash, _py_idem_msg = (
-                            ("", None)
-                            if _py_blk_msg
-                            else check_exec_python_idempotency(
-                                str(args.get("code") or ""),
-                                py_write_2xx_hashes,
-                                py_idempotency_warned,
-                            )
-                        )
                         if _py_blk_msg:
                             tool_text = _py_blk_msg
                             ws_index.record_action(step_idx, "exec_python output soft-blocked pending readback")
-                            consecutive_errors = 0
-                        elif _py_idem_msg:
-                            tool_text = _py_idem_msg
-                            ws_index.record_action(step_idx, "exec_python idempotency soft-blocked")
                             consecutive_errors = 0
                         else:
                             rem_py = max(5.0, TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0))
                             prev_muts = len(ws_index.mutations)
                             prev_mut_lines = mutations_line_count
-                            _py_code_len = len(str(args.get("code") or ""))
-                            _py_save = str(args.get("save_as") or "/tmp/solve.py").strip() or "/tmp/solve.py"
                             _py_2xx_out: list[int] = []
                             tool_text, ok_py, noise_py, cmd_counter, mutations_line_count = await self._exec_python(
                                 environment,
@@ -3904,15 +3770,14 @@ class VNPTBuilderAgent(BaseAgent):
                                 global_pdf_tripped=global_pdf_tripped,
                                 py_2xx_writes_out=_py_2xx_out,
                             )
+                            if not tool_text.startswith("CHẶN") and any(path.lower() in str(args.get("code") or "").lower() for path in failed_pdf_paths):
+                                tool_text += "\n(Lưu ý: tệp PDF này từng timeout rc=124; cân nhắc dùng extract_vision hoặc pdftoppm.)"
                             _py_2xx_delta = _py_2xx_out[0] if _py_2xx_out else 0
                             _py_has_readback = _py_2xx_delta > 0 and _exec_python_has_readback(
                                 str(args.get("code") or ""), tool_text
                             )
                             if _py_2xx_delta > 0:
                                 mutations_2xx_count += _py_2xx_delta
-                                if _py_code_hash:
-                                    py_write_2xx_hashes.add(_py_code_hash)
-                                    py_idempotency_warned.discard(_py_code_hash)
                             else:
                                 _py_new_writes = max(0, mutations_line_count - prev_mut_lines)
                                 if (
@@ -3934,8 +3799,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 tool_text += "\n(Mẹo cache: tái dùng trạng thái `/tmp/work/cache` qua `vnpt_kit.save_state`/`load_state` và `load_session()`.)"
                             noise_this = noise_py
                             _turn_had_py = True
-                            _turn_py_big_len = max(_turn_py_big_len, _py_code_len)
-                            _turn_py_save_as = _py_save
                             _verified_mut_inc = _py_2xx_delta
                             _turn_mut_delta += _verified_mut_inc
                             _turn_out_digest = hashlib.sha1((tool_text or "")[:1200].encode("utf-8", "ignore")).hexdigest()[:12]
@@ -4027,9 +3890,7 @@ class VNPTBuilderAgent(BaseAgent):
                             traj_obs.append({"content": tool_text})
                             messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                             continue
-                        blocked_msg, mut_fp = _check_bash_guards(
-                            cmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps,
-                        )
+                        blocked_msg, _ = _check_bash_guards(cmd)
                         if blocked_msg:
                             tool_text = blocked_msg
                             consecutive_errors += 1
@@ -4057,6 +3918,8 @@ class VNPTBuilderAgent(BaseAgent):
                                     ws_index.record_overflow(overflow_path, len(combined))
                                     combined = _truncate(combined) + f"\n(Bản đầy đủ{trunc_tail} tại {overflow_path} — dùng `read_file`/`query`, KHÔNG `cat`.)"
                             tool_text = f"exit_code={rc}\n{combined.strip() or '(empty output)'}"
+                            if any(path.lower() in cmd.lower() for path in failed_pdf_paths):
+                                tool_text += "\n(Lưu ý: tệp PDF này từng timeout rc=124; cân nhắc dùng extract_vision hoặc pdftoppm.)"
                             soft_api_err = _is_soft_html_or_api_error(rc, combined)
                             cmd_l = cmd.lower()
                             is_fnf = "filenotfounderror" in combined.lower() or "no such file or directory" in combined.lower()
@@ -4144,13 +4007,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 )
                             if any(kw in cmd_l for kw in MUTATION_KEYWORDS) and rc == 0 and not soft_api_err:
                                 ws_index.record_mutation(step_idx, cmd, rc, combined)
-                                if mut_fp:
-                                    completed_mutation_fps.add(mut_fp)
-                                    uncertain_mutation_fps.discard(mut_fp)
-                            elif mut_fp and rc == 124:
-                                uncertain_mutation_fps.add(mut_fp)
-                            elif rc == 0 and not mut_fp and HTTP_READ_RE.search(cmd) and uncertain_mutation_fps:
-                                uncertain_mutation_fps.clear()
                             if rc != 0 or soft_api_err:
                                 consecutive_errors += 1
                                 _turn_tool_error = True
@@ -4295,7 +4151,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors = 0
                                     vcmd = str(args.get("verify_cmd") or "").strip()
                                     if vcmd:
-                                        blk_v, vmut_fp = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        blk_v, _ = _check_bash_guards(vcmd)
                                         if blk_v:
                                             tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
                                         else:
@@ -4310,13 +4166,6 @@ class VNPTBuilderAgent(BaseAgent):
                                                 ws_index.record_mutation(step_idx, vcmd, vrc, vbody)
                                                 bash_write_count += 1
                                                 action_log.record(step_idx, fn_name, "write", target="api")
-                                                if vmut_fp:
-                                                    completed_mutation_fps.add(vmut_fp)
-                                                    uncertain_mutation_fps.discard(vmut_fp)
-                                            elif vmut_fp and vrc == 124:
-                                                uncertain_mutation_fps.add(vmut_fp)
-                                            elif vrc == 0 and not vmut_fp and HTTP_READ_RE.search(vcmd) and uncertain_mutation_fps:
-                                                uncertain_mutation_fps.clear()
                                             if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
                                                 failed_pdf_paths.update(_extract_pdf_paths(vcmd))
                                             ws_index.record_action(step_idx, f"verify rc={vrc} {vcmd[:30]} => {_result_gist(vbody, 40)}")
@@ -4392,7 +4241,7 @@ class VNPTBuilderAgent(BaseAgent):
                                     consecutive_errors = 0
                                     vcmd = str(args.get("verify_cmd") or "").strip()
                                     if vcmd:
-                                        blk_v, vmut_fp = _check_bash_guards(vcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps)
+                                        blk_v, _ = _check_bash_guards(vcmd)
                                         if blk_v:
                                             tool_text += f"\nVERIFY_BLOCKED: {blk_v}"
                                         else:
@@ -4407,13 +4256,6 @@ class VNPTBuilderAgent(BaseAgent):
                                                 ws_index.record_mutation(step_idx, vcmd, vrc, vbody)
                                                 bash_write_count += 1
                                                 action_log.record(step_idx, fn_name, "write", target="api")
-                                                if vmut_fp:
-                                                    completed_mutation_fps.add(vmut_fp)
-                                                    uncertain_mutation_fps.discard(vmut_fp)
-                                            elif vmut_fp and vrc == 124:
-                                                uncertain_mutation_fps.add(vmut_fp)
-                                            elif vrc == 0 and not vmut_fp and HTTP_READ_RE.search(vcmd) and uncertain_mutation_fps:
-                                                uncertain_mutation_fps.clear()
                                             if vrc == 124 and any(kw in vcmd_l for kw in PDF_EXTRACT_KEYWORDS):
                                                 failed_pdf_paths.update(_extract_pdf_paths(vcmd))
                                             ws_index.record_action(step_idx, f"verify rc={vrc} {vcmd[:30]} => {_result_gist(vbody, 40)}")
@@ -5346,9 +5188,6 @@ class VNPTBuilderAgent(BaseAgent):
                                 step_idx=step_idx,
                                 ws_index=ws_index,
                                 failed_pdf_paths=failed_pdf_paths,
-                                global_pdf_tripped=global_pdf_tripped,
-                                completed_mutation_fps=completed_mutation_fps,
-                                uncertain_mutation_fps=uncertain_mutation_fps,
                                 overflow_counter=ov_box,
                             )
                             cmd_counter = ov_box[0]
@@ -5358,9 +5197,7 @@ class VNPTBuilderAgent(BaseAgent):
                         jcmd = str(args.get("command") or "")
                         jlabel = str(args.get("label") or "")
                         jmem = max(64, _safe_int(args.get("mem_mb_est"), 256))
-                        blk_j, _ = _check_bash_guards(
-                            jcmd, failed_pdf_paths, global_pdf_tripped, completed_mutation_fps, uncertain_mutation_fps,
-                        )
+                        blk_j, _ = _check_bash_guards(jcmd)
                         if blk_j:
                             tool_text = blk_j
                             consecutive_errors += 1
@@ -5671,31 +5508,6 @@ class VNPTBuilderAgent(BaseAgent):
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 1)
                         force_medium_next = True
-                if _turn_mut_delta > 0 or _turn_used_edit_file:
-                    py_rewrite_no_mut_streak = 0
-                elif _turn_had_py and not _turn_used_edit_file and _turn_py_big_len >= 2500 and (not last_py_save_as or _turn_py_save_as == last_py_save_as):
-                    py_rewrite_no_mut_streak += 1
-                    if py_rewrite_no_mut_streak >= 2:
-                        if task_surface_type == "biz_only":
-                            last_pacing_nudge = (
-                                f"(Đã viết lại script `exec_python` lớn ({_turn_py_big_len} ký tự) tại `{_turn_py_save_as}` "
-                                f"{py_rewrite_no_mut_streak} lượt mà chưa ghi thêm dữ liệu HTTP/DB mới — dùng `edit_file('{_turn_py_save_as}', ...)` "
-                                "để sửa đúng chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
-                            )
-                        else:
-                            last_pacing_nudge = (
-                                f"(Đã viết lại script `exec_python` lớn ({_turn_py_big_len} ký tự) tại `{_turn_py_save_as}` "
-                                f"{py_rewrite_no_mut_streak} lượt liên tiếp — dùng `edit_file('{_turn_py_save_as}', ...)` "
-                                "để sửa cục bộ chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
-                            )
-                        if "edit_file" not in last_pacing_nudge:
-                            last_pacing_nudge += " Dùng `edit_file` để vá đúng chỗ."
-                    if py_rewrite_no_mut_streak >= 3 and consecutive_errors >= 1:
-                        escalate_next = True
-                        pro_cooldown = max(pro_cooldown, 1)
-                        force_medium_next = True
-                if _turn_had_py and _turn_py_save_as:
-                    last_py_save_as = _turn_py_save_as
                 if _turn_out_digest:
                     last_non_gui_out_sig = _turn_out_digest
                 recent_tool_errors.append(bool(_turn_tool_error))
