@@ -59,6 +59,18 @@ class RouteState:
     after_ocr: bool = False
     after_pin: bool = False
     verify_now: bool = False
+    cooldown_until: dict[str, float] | None = None
+
+
+def _alt_pool(selected: str, models: dict[str, str]) -> tuple[str, str]:
+    """Cross-pool alternate for 429 failover: pro<->swift<->flash."""
+    if "pro" in selected.lower() and models.get("swift") != selected:
+        return models["swift"], ""
+    if "swift" in selected.lower() and models.get("pro") != selected:
+        return models["pro"], "low"
+    if "flash" in selected.lower() and models.get("swift") != selected:
+        return models["swift"], ""
+    return "", ""
 
 
 def choose_model(
@@ -66,34 +78,51 @@ def choose_model(
     models: dict[str, str],
 ) -> tuple[str, str, str]:
     """Choose a VNPT model and gateway-safe reasoning effort."""
+    chosen = models["swift"]
+    effort = ""
+    reason = "clean standard turn"
     if st.route_mode == "pro":
+        chosen = models["pro"]
         effort = "xhigh" if st.step == 1 or st.after_pin else ("medium" if st.recent_errors >= 1 or st.has_image else "low")
-        return models["pro"], effort, "forced pro route"
-
-    if st.verify_now:
-        return models["pro"], "medium", "verification turn"
-
-    if st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0:
+        reason = "forced pro route"
+    elif st.verify_now:
+        chosen = models["pro"]
+        effort = "medium"
+        reason = "verification turn"
+    elif st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0:
         if st.recent_errors < 2 and not st.has_image:
-            return models["swift"], "", "pro-turn cap with low remaining time"
-
-    if st.step == 1 or st.after_pin:
+            chosen = models["swift"]
+            effort = ""
+            reason = "pro-turn cap with low remaining time"
+    elif st.step == 1 or st.after_pin:
+        chosen = models["pro"]
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
-        return models["pro"], effort, "step 1 or after pin"
-
-    if st.has_image or st.recent_errors >= 1:
+        reason = "step 1 or after pin"
+    elif st.has_image or st.recent_errors >= 1:
         effort = "medium" if st.recent_errors >= 1 else "low"
-        return models["pro"], effort, "image or error recovery"
-
-    if st.last_tool == "extract_vision" or st.after_ocr:
+        chosen = models["pro"]
+        reason = "image or error recovery"
+    elif st.last_tool == "extract_vision" or st.after_ocr:
         if st.pro_turns < st.pro_turn_cap:
-            return models["pro"], "low", "OCR or vision follow-up"
-        return models["swift"], "", "vision pro-turn cap reached"
+            chosen = models["pro"]
+            effort = "low"
+            reason = "OCR or vision follow-up"
+        else:
+            chosen = models["swift"]
+            effort = ""
+            reason = "vision pro-turn cap reached"
+    elif st.last_tool == "read_file" and st.step >= 2:
+        chosen = models["flash"]
+        effort = ""
+        reason = "pure bulk read"
 
-    if st.last_tool == "read_file" and st.step >= 2:
-        return models["flash"], "", "pure bulk read"
-
-    return models["swift"], "", "clean standard turn"
+    # Cross-pool 429 failover: skip a cooling-down chosen model.
+    if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
+        alt, alt_effort = _alt_pool(chosen, models)
+        if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
+            chosen, effort = alt, alt_effort
+            reason += " (429 failover)"
+    return chosen, effort, reason
 
 
 def _status_code(exc: BaseException) -> int | None:
@@ -112,6 +141,8 @@ async def call_llm(
     remaining_sec: float = 300.0,
     fallback_model: str = "",
     route_reason: str = "",
+    cooldown_until: dict[str, float] | None = None,
+    alt_models: dict[str, str] | None = None,
 ) -> tuple[Any, str, str, float, bool]:
     """Call the chat completions API with bounded retries and timeout fallback."""
     del route_reason
@@ -120,7 +151,7 @@ async def call_llm(
     actual_effort = effort
 
     def timeout_cap() -> float:
-        base = 48.0 if "pro" in model.lower() else 35.0
+        base = 48.0 if "pro" in actual_model.lower() else 35.0
         return min(base, max(12.0, remaining_sec - 20.0))
 
     def sampling_kwargs(selected_model: str) -> dict[str, Any]:
@@ -183,21 +214,24 @@ async def call_llm(
                 except (APITimeoutError, asyncio.TimeoutError, OSError):
                     return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
             raise
-        except RateLimitError as exc:
+        except (RateLimitError, APIError) as exc:
+            is_429 = isinstance(exc, RateLimitError) or _status_code(exc) == 429
+            if not is_429:
+                raise
             if attempt >= 3:
                 raise
             elapsed = time.monotonic() - started
             left = max(0.0, remaining_sec - elapsed)
-            await asyncio.sleep(rate_limit_wait(exc, attempt, left))
-        except APIError as exc:
-            if _status_code(exc) == 429:
-                if attempt >= 3:
-                    raise
-                elapsed = time.monotonic() - started
-                left = max(0.0, remaining_sec - elapsed)
-                await asyncio.sleep(rate_limit_wait(exc, attempt, left))
-                continue
-            raise
+            wait = rate_limit_wait(exc, attempt, left)
+            if cooldown_until is not None:
+                cooldown_until[actual_model] = time.monotonic() + max(wait, 5.0)
+            if attempt < 3 and wait > 10.0 and alt_models:
+                alt, alt_effort = _alt_pool(actual_model, alt_models)
+                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                    actual_model = alt
+                    actual_effort = alt_effort
+                    continue
+            await asyncio.sleep(wait)
 
     raise RuntimeError("LLM retry loop exited unexpectedly")
 

@@ -31,7 +31,7 @@ Vệ sinh VN/thời gian: decode_vn_bytes(raw) -> (text, enc), parse_vn_number(v
 """,
     "ocr": """\
 [SKILL: ocr]
-PDF có văn bản nhúng: dùng vnpt_kit.read_pdf(path). PDF quét hoặc nhiều ảnh: gọi công cụ extract_vision(paths=[...]) TRỰC TIẾP (không gọi trong vnpt_kit), gộp nhiều file trong 1 lệnh.
+PDF có văn bản nhúng: dùng vnpt_kit.read_pdf(path). PDF quét hoặc nhiều ảnh: gọi công cụ extract_vision(paths=[...]) TRỰC TIẾP (không gọi trong vnpt_kit, KHÔNG phải lệnh bash), gộp nhiều file trong 1 lệnh. Nếu pdftotext trả rỗng/chỉ \f trên 1 PDF scan trong lô thì gọi extract_vision một lượt cho cả lô thay vì lặp pdftotext; với lô nhiều trang (>=6 trang), nên dùng high_precision=False trước (nhanh, ít 429), chỉ gọi lại high_precision=True cho vài trang báo [mờ]/[nghi ngờ dấu] hoặc lỗi nhỏ cần soi kỹ.
 Giữ high_precision=False với PDF in sạch để tránh HTTP 429; chỉ bật True với văn bản tay, mờ, con dấu, xoay, chữ số nhỏ.
 Kết quả lưu /tmp/work/ocr/*.txt và được index bởi vnpt_kit.ocr_index() trả về {"by_source": {src: [{page, ocr_path, label, kind, tier, chars}]}, "by_ocr_path": {ocr_txt: {...}}}.
 Bỏ qua văn bản filler; chéo tên Việt/dấu/ID so với danh sách chủ/CSDL qua match_vn_entity; xem 1:1 chữ số mập mờ/con dấu/chữ ký/ô kiểm qua view_image(crop=...) (ít nhất 28px).
@@ -39,6 +39,7 @@ Bỏ qua văn bản filler; chéo tên Việt/dấu/ID so với danh sách chủ
     "gui": """\
 [SKILL: gui]
 Chế độ: HTTP gui.local:8000 khi gui_backend == "gui_api", ngược lại X11 xdotool.
+Trên bài GUI, thao tác qua gui_act tại đúng URL đã xác minh khi probe; KHÔNG tự đoán/dò IP nội bộ hoặc cổng chưa xuất hiện trong đề bài hoặc probe.
 Hợp đồng gui_act(actions=[...]): mỗi item dùng "type" (KHÔNG dùng "action"); scroll cần integer dy != 0; key dùng "keys": [...]; wait nhận seconds hoặc ms (xử lý local trong Python); click/double_click/triple_click/move/drag (to_x,to_y)/type/screenshot/scroll_stitch. Luôn ưu tiên gui_act hơn curl/xdotool thủ công.
 Quy tắc đệm/an toàn: probe 1 bản ghi trước để khóa luồng click chính xác, sau đó xử lý hàng còn lại hiệu quả; mở menu/dropdown VÀ chọn item trong CÙNG mảng actions (menu bị tắt giữa các lượt); KHÔNG kết hợp click dòng bảng VÀ nút ghi/chấm duyệt cùng batch trước khi khung chi tiết hiển thị ID bản ghi mục tiêu.
 Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Không lặp cắt các góc trống tìm con dấu không tồn tại; kiểm tra từng bản đã render một lần, quyết định theo chính sách, thực hiện lưu/chấp thuận/từ chối, rồi đọc lại UI/CSDL để xác thực. Bảng X11 dày đặc: chụp screenshot và batch extract_vision(paths=[...]).

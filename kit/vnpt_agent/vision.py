@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shlex
+import time
 from typing import Any, Awaitable, Callable
 
 from openai import APIError, APITimeoutError, RateLimitError
@@ -125,10 +126,15 @@ async def extract_vision_batch(
             items.append((path, None, path, "image"))
 
     flash = models.get("v-flash") or models.get("flash")
+    swift = models.get("v-swift") or models.get("swift")
     pro = models.get("v-pro") or models.get("pro")
     model = pro if high_precision and pro else flash or pro
     if not model:
         return "Không tìm thấy model vision.", 0, 0, False, []
+    batch_started = time.monotonic()
+
+    def rem() -> float:
+        return max(0.0, remaining_sec - (time.monotonic() - batch_started))
 
     base_prompt = (
         "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
@@ -141,6 +147,8 @@ async def extract_vision_batch(
     pt = ct = 0
     saw_rate_limit = False
     ocr_paths: list[str] = []
+    ok_count = 0
+    err_429_count = 0
     pack_size = 2 if high_precision else 4
 
     for start in range(0, len(items), pack_size):
@@ -168,24 +176,37 @@ async def extract_vision_batch(
         response_text = ""
         chunk_rate_limited = False
         attempt = 0
+        chunk_model = model
         while attempt <= 1:
             try:
                 response = await asyncio.wait_for(
-                    client.chat.completions.create(model=model, messages=[{"role": "user", "content": content}]),
-                    timeout=min(45.0, max(5.0, remaining_sec)),
+                    client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
+                    timeout=min(45.0, max(5.0, rem())),
                 )
                 response_text = response.choices[0].message.content or ""
                 usage = getattr(response, "usage", None)
                 pt += int(getattr(usage, "prompt_tokens", 0) or 0)
                 ct += int(getattr(usage, "completion_tokens", 0) or 0)
+                chunk_rate_limited = False
                 break
             except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                 if isinstance(exc, RateLimitError) or _is_429(exc):
                     saw_rate_limit = True
                     chunk_rate_limited = True
                     if attempt == 0:
-                        delay = rate_limit_delay_sec(exc, 0, remaining_sec)
-                        if delay > 0 and remaining_sec - delay >= 25:
+                        alt = None
+                        if "pro" in chunk_model.lower():
+                            alt = swift
+                        elif "swift" in chunk_model.lower():
+                            alt = flash or pro
+                        elif "flash" in chunk_model.lower():
+                            alt = swift
+                        if alt and alt != chunk_model and rem() >= 25:
+                            chunk_model = alt
+                            attempt += 1
+                            continue
+                        delay = rate_limit_delay_sec(exc, 0, rem())
+                        if delay > 0 and rem() - delay >= 25:
                             await asyncio.sleep(delay)
                             attempt += 1
                             continue
@@ -194,7 +215,7 @@ async def extract_vision_batch(
         parsed = (_parse_packed_ocr_response(response_text, len(valid))
                   if len(valid) > 1 else [strip_ocr_chatter(response_text)])
 
-        for i, missing in enumerate(parsed if not chunk_rate_limited else parsed):
+        for i, missing in enumerate(parsed):
             if missing or chunk_rate_limited:
                 continue
             source, page, image_path, raw = valid[i]
@@ -204,8 +225,8 @@ async def extract_vision_batch(
             ]
             try:
                 response = await asyncio.wait_for(
-                    client.chat.completions.create(model=model, messages=[{"role": "user", "content": single}]),
-                    timeout=min(45.0, max(5.0, remaining_sec)),
+                    client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
+                    timeout=min(45.0, max(5.0, rem())),
                 )
                 parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
                 usage = getattr(response, "usage", None)
@@ -217,9 +238,16 @@ async def extract_vision_batch(
                 parsed[i] = None
 
         for i, (source, page, image_path, raw) in enumerate(valid):
-            text = parsed[i] or "(Không đọc được)"
+            if chunk_rate_limited:
+                text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
+                err_429_count += 1
+            else:
+                text = parsed[i] or "(Không đọc được)"
+                if text != "(Không đọc được)":
+                    ok_count += 1
             tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
-            if pro and remaining_sec >= 25 and any(tag in text.lower() for tag in tags):
+            if (not chunk_rate_limited and pro and rem() >= 25
+                    and any(tag in text.lower() for tag in tags)):
                 try:
                     response = await asyncio.wait_for(
                         client.chat.completions.create(
@@ -230,7 +258,7 @@ async def extract_vision_batch(
                                 {"type": "image_url", "image_url": {"url": _url(raw)}},
                             ]}],
                         ),
-                        timeout=min(45.0, max(5.0, remaining_sec)),
+                        timeout=min(45.0, max(5.0, rem())),
                     )
                     reocr = strip_ocr_chatter(response.choices[0].message.content or "")
                     if reocr:
@@ -248,7 +276,7 @@ async def extract_vision_batch(
             ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
             await upload_text_fn(ocr_path, text)
             ocr_paths.append(ocr_path)
-            tier = "v-pro" if model == pro and pro else "v-swift"
+            tier = "v-pro" if chunk_model == pro and pro else "v-swift"
             record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
                       "kind": "ocr", "tier": tier, "chars": len(text)}
             index["by_ocr_path"][ocr_path] = record
@@ -262,4 +290,5 @@ async def extract_vision_batch(
         await upload_text_fn("/tmp/work/ocr/index.json", json.dumps(index, ensure_ascii=False, indent=2))
     except (OSError, ValueError):
         pass
-    return "\n\n".join(blocks), pt, ct, saw_rate_limit, ocr_paths
+    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}]"
+    return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths

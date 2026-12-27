@@ -249,6 +249,7 @@ class VNPTBuilderAgent(BaseAgent):
         last_tool = ""
         last_summary_sig = ""
         verify_now = False
+        cooldown_until: dict[str, float] = {}
 
         try:
             for step in range(1, llm.MAX_STEPS + 1):
@@ -259,7 +260,8 @@ class VNPTBuilderAgent(BaseAgent):
                     break
                 route = llm.RouteState(step, "pro" if os.environ.get("VNPT_ROUTE_MODE") == "pro" else "balanced",
                                        last_tool, has_image, recent_errors, pro_turns,
-                                       24, ctx.remaining_sec, after_ocr, after_pin, verify_now)
+                                       24, ctx.remaining_sec, after_ocr, after_pin, verify_now,
+                                       cooldown_until=cooldown_until)
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
@@ -296,7 +298,8 @@ class VNPTBuilderAgent(BaseAgent):
                         client, model, view_messages, tool_schemas,
                         effort=effort, max_tokens=max_out,
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
-                        route_reason=reason)
+                        route_reason=reason,
+                        cooldown_until=cooldown_until, alt_models=models)
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
