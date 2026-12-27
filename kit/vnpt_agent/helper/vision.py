@@ -20,6 +20,16 @@ from .probe import _safe_int
 from .workspace import WorkspaceIndex
 
 
+def _rate_limit_delay_sec(attempt: int) -> float:
+    return min(
+        62.0,
+        max(
+            RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)],
+            61.0 - (time.time() % 60.0),
+        ),
+    ) + random.uniform(0.25, 1.0)
+
+
 _OCR_PREAMBLE_RE = re.compile(
     r"^(?:"
     r"chào bạn\b[^.\n]{0,60}(?:hình ảnh|ảnh (?:bạn )?cung cấp)|"
@@ -353,7 +363,8 @@ async def extract_vision_batch(
         "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ). "
         "QUAN TRỌNG: Đọc theo đúng hình nét trên ảnh — KHÔNG tự sửa dấu thanh hoặc chuẩn hóa tên riêng ít gặp sang từ/tên phổ biến hơn; "
         "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán. "
-        "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán."
+        "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán. "
+        "Trong ô bảng, đọc kỹ dấu ✓/✗ mờ theo từng hàng/cột và ghi rõ `có`/`không` hoặc `✓`/`✗`; nếu chữ xoay ngược 180° không đọc được, đánh dấu `[xoay]` thay vì đoán."
     )
     if prompt_extra:
         base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
@@ -425,7 +436,13 @@ async def extract_vision_batch(
         save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
         return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True, "ok", ""
 
-    async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool, str, str]:
+    async def _ocr_one(
+        label: str,
+        img_path: str,
+        ckey: tuple[str, int, int, bool, str],
+        *,
+        model_override: str | None = None,
+    ) -> tuple[str, int, int, bool, str, str]:
         f_key = (ckey[0], ckey[1], ckey[2])
         prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
         cached = _cached_result(label, ckey)
@@ -453,11 +470,12 @@ async def extract_vision_batch(
                     "cache",
                 )
         async with sem:
-            data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
+            use_high_res = high_precision or bool(model_override and "pro" in model_override.lower())
+            data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if use_high_res else 1400)
             if not data_url:
                 return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False, "failed", "error:image_read"
-            candidates = [vision_model]
-            if models.get("swift") and models["swift"] != vision_model:
+            candidates = [model_override or vision_model]
+            if model_override is None and models.get("swift") and models["swift"] != vision_model:
                 candidates.append(models["swift"])
             last_err = ""
             saw_rate_limited = False
@@ -549,7 +567,7 @@ async def extract_vision_batch(
                         if is_rl:
                             saw_rate_limited = True
                             if att_v < 2:
-                                delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0))) + random.uniform(0.25, 1.0)
+                                delay = _rate_limit_delay_sec(att_v)
                                 if rem_try >= delay + 30.0:
                                     await asyncio.sleep(delay)
                                     continue
@@ -595,6 +613,7 @@ async def extract_vision_batch(
 
             parsed: list[str | None] | None = None
             pt = ct = 0
+            rate_limited_error = ""
             if len(valid) >= 2:
                 pack_prompt = (
                     f"{base_prompt}\n\n"
@@ -617,22 +636,52 @@ async def extract_vision_batch(
                 }
                 if "pro" not in vision_model.lower():
                     kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                try:
-                    resp = await asyncio.wait_for(
-                        client.chat.completions.create(**kwargs),
-                        timeout=min(45.0 if "pro" in vision_model.lower() else 35.0, rem_try),
-                    )
-                    raw_content = resp.choices[0].message.content or ""
-                    parsed = _parse_packed_ocr_response(raw_content, len(valid))
-                    usage = getattr(resp, "usage", None)
-                    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-                    ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                except Exception:
-                    parsed = None
+                for pack_attempt in range(2):
+                    rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.chat.completions.create(**kwargs),
+                            timeout=min(45.0 if "pro" in vision_model.lower() else 35.0, rem_try),
+                        )
+                        raw_content = resp.choices[0].message.content or ""
+                        parsed = _parse_packed_ocr_response(raw_content, len(valid))
+                        usage = getattr(resp, "usage", None)
+                        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                        rate_limited_error = ""
+                        break
+                    except Exception as exc:
+                        is_rl = (
+                            isinstance(exc, RateLimitError)
+                            or (isinstance(exc, APIStatusError) and exc.status_code == 429)
+                            or "429" in str(exc)
+                        )
+                        if not is_rl:
+                            parsed = None
+                            rate_limited_error = ""
+                            break
+                        rate_limited_error = f"{type(exc).__name__}: {exc}"
+                        if pack_attempt == 0:
+                            delay = _rate_limit_delay_sec(pack_attempt)
+                            if rem_try >= delay + 30.0:
+                                await asyncio.sleep(delay)
+                                continue
+                        break
 
         fallback_indices: list[int] = []
         token_shares: dict[int, tuple[int, int]] = {}
+        if rate_limited_error:
+            for chunk_index, (label, _img_path, _ckey), _data_url in valid:
+                results_by_index[chunk_index] = (
+                    f"=== {label} ===\n(Lỗi trích xuất vision: {rate_limited_error})",
+                    0,
+                    0,
+                    False,
+                    "rate_limited",
+                    "rate_limited:429",
+                )
+            return [results_by_index[i] for i in range(len(chunk))]
+
         if parsed is not None:
             pt_each, pt_extra = divmod(pt, len(valid))
             ct_each, ct_extra = divmod(ct, len(valid))
@@ -645,6 +694,21 @@ async def extract_vision_batch(
                     token_shares[chunk_index] = (item_pt, item_ct)
                     continue
                 used_is_pro = "pro" in vision_model.lower()
+                if (
+                    not used_is_pro
+                    and models.get("pro")
+                    and ("[mờ]" in content.lower() or "[nghi ngờ dấu]" in content.lower())
+                    and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
+                ):
+                    pro_result = await _ocr_one(label, _img_path, ckey, model_override=models["pro"])
+                    if pro_result[3]:
+                        results_by_index[chunk_index] = (
+                            pro_result[0],
+                            pro_result[1] + item_pt,
+                            pro_result[2] + item_ct,
+                            *pro_result[3:],
+                        )
+                        continue
                 used_tier = "v-pro" if used_is_pro else "v-swift"
                 results_by_index[chunk_index] = await _store_ocr_result(
                     label, ckey, content, item_pt, item_ct, used_is_pro, used_tier
