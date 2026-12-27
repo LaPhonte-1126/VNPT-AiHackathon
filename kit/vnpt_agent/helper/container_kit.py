@@ -602,15 +602,7 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
                         if f_el.text:
                             formulas[ref] = "=" + f_el.text.lstrip("=")
                         elif f_el.attrib.get("t") == "shared":
-                            si_attr = f_el.attrib.get("si")
-                            master = None
-                            if si_attr is not None:
-                                for other in row_el.findall(f"{ns_m}c"):
-                                    of = other.find(f"{ns_m}f")
-                                    if of is not None and of.attrib.get("t") == "shared" and of.attrib.get("si") == si_attr and of.text:
-                                        master = "=" + of.text.lstrip("=")
-                                        break
-                            formulas[ref] = master if master is not None else ""
+                            formulas[ref] = ""
                     ctype = c_el.attrib.get("t", "")
                     if ctype == "inlineStr":
                         val: Any = "".join(t.text or "" for t in c_el.iter(f"{ns_m}t"))
@@ -1640,22 +1632,24 @@ def _pager_has_next(raw: str, page: int) -> bool:
     parser.feed(raw)
     parser.close()
     for href, rel, label in parser.links:
-        parsed = urllib.parse.urlsplit(href)
+        href_s = (href or "").strip()
+        if not href_s or href_s == "#" or href_s.lower().startswith("javascript:") or href_s.lower().startswith("mailto:"):
+            continue
+        parsed = urllib.parse.urlsplit(href_s)
         query = urllib.parse.parse_qs(parsed.query)
         next_page = any(
             str(value).isdigit() and int(value) == page + 1
             for key in ("page", "trang", "p")
             for value in query.get(key, [])
-        ) or bool(re.search(r"/page/" + str(page + 1) + r"(?:/|$|\?)", parsed.path or "")) or bool(re.search(r"\?p=" + str(page + 1) + r"(?:&|$)", href))
+        )
         disabled = "disabled" in (rel or "").lower() or "disabled" in (label or "").lower()
         if disabled:
             continue
         is_next = ("next" in (rel or "").lower().split()) or bool(re.search(r"\b(?:next|tiếp|sau)\b", label or "", re.I)) or (rel or "").lower().strip() == "next"
-        if next_page and (is_next or (parsed.path and parsed.path.strip() and href and href != "#")):
-            if href and href.strip() and href.strip() != "#":
-                return True
+        compact = (label or "").strip() == str(page + 1)
+        if next_page and (is_next or compact):
+            return True
     return False
-
 
 def pager_info(html_text):
     raw = html_text or ""
@@ -2853,7 +2847,7 @@ class HttpSession:
                 break
             if total is not None and len(all_items) >= int(total):
                 break
-        if next_url and len(seen_urls) >= max_pages:
+        if next_url and len(seen_urls) >= max_pages and not (total is not None and len(all_items) >= int(total)):
             print(f"[vnpt_kit WARN] get_all_pages truncated at max_pages={max_pages}; result may be partial ({len(all_items)} items fetched).", file=sys.stderr)
         return last_status, all_items
 
@@ -3098,7 +3092,7 @@ def apply_plan(name, write_fn, read_fn=None):
             continue
         item_id = str(r.get("id", r.get("sku", r.get("code", ""))))
         prior_status = str(r.get("status") or "").lower()
-        if prior_status in ("verified", "skip", "skipped", "refused"):
+        if prior_status in ("verified", "skip", "skipped"):
             if prior_status == "verified":
                 res["written"].append(r.get("id"))
             elif prior_status in ("skip", "skipped"):
