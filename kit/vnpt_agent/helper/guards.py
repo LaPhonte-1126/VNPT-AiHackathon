@@ -214,6 +214,9 @@ def _mutation_fingerprint(cmd: str) -> str | None:
     data_parts = [next(g for g in m.groups() if g is not None) for m in CURL_DATA_RE.finditer(cmd)]
     if not m_method and not data_parts:
         return None
+    # Bypass duplicate fingerprint when payload is a dynamic shell variable or @file reference.
+    if any(part.strip().startswith("$") or part.strip().startswith("@") for part in data_parts):
+        return None
     method = (m_method.group(1) if m_method else "POST").upper()
     url = m_url.group(0).rstrip("'\")")
     norm_parts: list[str] = []
@@ -346,6 +349,7 @@ X11_KILL_RE = re.compile(
     r"|\brm\b[^;\n|&]*(?:/tmp/\.X[\d*\[\]?]*-lock|/tmp/\.X11-unix(?:/|\b))",
     re.IGNORECASE,
 )
+OVERFLOW_CAT_RE = re.compile(r"\bcat\s+(/tmp/work/outputs/cmd_\d+\.txt)")
 
 RAW_SESSION_CURL_RE = re.compile(
     r"(?:^|&&|\|\||[;|]|\$\(|`)[ \t]*"

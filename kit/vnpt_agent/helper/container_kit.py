@@ -586,8 +586,14 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
                     rnum = int(c_digits) if c_digits else max_row + 1
                 if rnum > max_row:
                     max_row = rnum
+                col_idx = 0
                 for c_el in row_el.findall(f"{ns_m}c"):
                     ref = c_el.attrib.get("r", "")
+                    if not ref:
+                        col_idx += 1
+                        ref = f"{_col_letter(col_idx)}{rnum}"
+                    else:
+                        col_idx = _col_idx(ref) + 1
                     ci = _col_idx(ref) + 1
                     if ci > max_col:
                         max_col = ci
@@ -596,7 +602,15 @@ def read_xlsx_sheets(path: str, sheet: str | None = None) -> dict[str, dict[str,
                         if f_el.text:
                             formulas[ref] = "=" + f_el.text.lstrip("=")
                         elif f_el.attrib.get("t") == "shared":
-                            formulas[ref] = "=SHARED"
+                            si_attr = f_el.attrib.get("si")
+                            master = None
+                            if si_attr is not None:
+                                for other in row_el.findall(f"{ns_m}c"):
+                                    of = other.find(f"{ns_m}f")
+                                    if of is not None and of.attrib.get("t") == "shared" and of.attrib.get("si") == si_attr and of.text:
+                                        master = "=" + of.text.lstrip("=")
+                                        break
+                            formulas[ref] = master if master is not None else ""
                     ctype = c_el.attrib.get("t", "")
                     if ctype == "inlineStr":
                         val: Any = "".join(t.text or "" for t in c_el.iter(f"{ns_m}t"))
@@ -1630,12 +1644,16 @@ def _pager_has_next(raw: str, page: int) -> bool:
         query = urllib.parse.parse_qs(parsed.query)
         next_page = any(
             str(value).isdigit() and int(value) == page + 1
-            for key in ("page", "trang")
+            for key in ("page", "trang", "p")
             for value in query.get(key, [])
-        )
-        is_next = "next" in rel.lower().split() or bool(re.search(r"\b(?:next|tiếp|sau)\b", label, re.I))
-        if next_page and is_next:
-            return True
+        ) or bool(re.search(r"/page/" + str(page + 1) + r"(?:/|$|\?)", parsed.path or "")) or bool(re.search(r"\?p=" + str(page + 1) + r"(?:&|$)", href))
+        disabled = "disabled" in (rel or "").lower() or "disabled" in (label or "").lower()
+        if disabled:
+            continue
+        is_next = ("next" in (rel or "").lower().split()) or bool(re.search(r"\b(?:next|tiếp|sau)\b", label or "", re.I)) or (rel or "").lower().strip() == "next"
+        if next_page and (is_next or (parsed.path and parsed.path.strip() and href and href != "#")):
+            if href and href.strip() and href.strip() != "#":
+                return True
     return False
 
 
@@ -2835,6 +2853,8 @@ class HttpSession:
                 break
             if total is not None and len(all_items) >= int(total):
                 break
+        if next_url and len(seen_urls) >= max_pages:
+            print(f"[vnpt_kit WARN] get_all_pages truncated at max_pages={max_pages}; result may be partial ({len(all_items)} items fetched).", file=sys.stderr)
         return last_status, all_items
 
 
@@ -3020,6 +3040,7 @@ def _match(live, want):
 
 
 def save_plan(name, rows):
+    rows = list(rows)
     bad = [r for r in rows if not isinstance(r, dict) or "id" not in r or ("skip" not in r and r.get("action") != "skip" and ("baseline" not in r or "target" not in r))]
     if bad:
         raise ValueError(f"save_plan: each row needs id + (baseline,target | skip=reason): {bad[:2]}")
@@ -3062,7 +3083,10 @@ def apply_plan(name, write_fn, read_fn=None):
     except FileNotFoundError:
         plan = []
     wrapped = isinstance(plan, dict) and isinstance(plan.get("items"), list)
-    items = plan["items"] if wrapped else plan
+    if not wrapped and isinstance(plan, list):
+        plan = {"_vnpt_plan": True, "key": safe_key, "items": plan}
+        wrapped = True
+    items = plan["items"] if (isinstance(plan, dict) and isinstance(plan.get("items"), list)) else plan
     if not isinstance(items, list):
         items = []
     if wrapped:
@@ -3073,6 +3097,15 @@ def apply_plan(name, write_fn, read_fn=None):
         if not isinstance(r, dict):
             continue
         item_id = str(r.get("id", r.get("sku", r.get("code", ""))))
+        prior_status = str(r.get("status") or "").lower()
+        if prior_status in ("verified", "skip", "skipped", "refused"):
+            if prior_status == "verified":
+                res["written"].append(r.get("id"))
+            elif prior_status in ("skip", "skipped"):
+                res["skipped"].append(r.get("id"))
+            elif prior_status == "refused":
+                res["refused"].append((r.get("id"), None))
+            continue
         status, readback_ok, error = "failed", None, "invalid plan item"
         failure_stage = "write"
         prior_ctx = dict(_ACTIVE_PLAN_CTX)
