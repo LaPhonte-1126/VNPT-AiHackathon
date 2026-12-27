@@ -1775,15 +1775,40 @@ def _looks_login_auth_html(body_text: str, content_type: str = "") -> bool:
     content_lowered = (content_type or "").lower()
     if "html" not in content_lowered and not re.search(r"<!doctype html|<html\b|<form\b|<input\b", lowered, re.I):
         return False
-    password_input = bool(re.search(r"<input\b[^>]*\btype\s*=\s*[\"']password[\"']", lowered, re.I))
-    login_action = bool(re.search(r"\baction\s*=\s*[\"'][^\"']*/login(?:[/?#][^\"']*)?[\"']", lowered, re.I))
-    login_indicators = bool(re.search(r"đăng nhập|chưa đăng nhập|login|unauthorized|sign in", lowered, re.I))
-    form_blocks = re.findall(r"<form\b.*?</form\s*>", lowered, re.I | re.S)
-    form_login_context = any(
-        re.search(r"đăng nhập|chưa đăng nhập|login|unauthorized|sign in|<input\b[^>]*\btype\s*=\s*[\"']password[\"']", block, re.I)
-        for block in form_blocks
+    if re.search(
+        r"đã\s*lưu|lưu\s*thành\s*công|cập\s*nhật\s*thành\s*công|successfully|operation\s+succeeded|successfully\s+saved|saved|updated",
+        lowered,
+        re.I,
+    ):
+        return False
+
+    explicit_unauth = re.findall(
+        r"<(?:title|h1|p)\b[^>]*>(.*?)</(?:title|h1|p)\s*>",
+        text,
+        re.I | re.S,
     )
-    return login_indicators and (password_input or login_action or form_login_context)
+    explicit_text = " ".join(re.sub(r"<[^>]+>", " ", block) for block in explicit_unauth)
+    if re.search(r"chưa\s*đăng\s*nhập|unauthorized|authentication required|please sign in|vui lòng đăng nhập", explicit_text, re.I):
+        return True
+
+    login_indicators = r"đăng nhập|login|log in|sign in|đăng ký|authentication"
+    heading_text = " ".join(
+        re.sub(r"<[^>]+>", " ", block)
+        for block in re.findall(r"<(?:title|h1)\b[^>]*>(.*?)</(?:title|h1)\s*>", text, re.I | re.S)
+    )
+    for form_match in re.finditer(r"<form\b([^>]*)>(.*?)</form\s*>", text, re.I | re.S):
+        attrs = form_match.group(1)
+        block = form_match.group(2)
+        action_match = re.search(r"\baction\s*=\s*[\"']([^\"']*)[\"']", attrs, re.I)
+        action = (action_match.group(1) if action_match else "").lower()
+        login_action = bool(re.search(r"/(?:login|signin)(?:[/?#]|$)", action, re.I))
+        password_input = bool(re.search(r"<input\b[^>]*\btype\s*=\s*[\"']password[\"']", block, re.I))
+        if not (login_action or password_input):
+            continue
+        own_text = re.sub(r"<[^>]+>", " ", block)
+        if login_action or re.search(login_indicators, own_text, re.I) or re.search(login_indicators, heading_text, re.I):
+            return True
+    return False
 
 
 def _looks_uncommitted_200(body_text: str, content_type: str = "") -> bool:

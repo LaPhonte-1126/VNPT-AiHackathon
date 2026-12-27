@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from typing import Any
 
 from .compaction import _is_soft_api_error
@@ -347,12 +348,68 @@ X11_KILL_RE = re.compile(
 )
 
 RAW_SESSION_CURL_RE = re.compile(
-    r"\bcurl\b[^\n]*"
-    r"(?:"
-    r"(?:^|[\s])(?:-b|--cookie)(?:\s+|=)\s*[\"']?/app/\.session(?:[\"']|[\s]|$)"
-    r")",
-    re.IGNORECASE,
+    r"(?:^|&&|\|\||[;|]|\$\(|`)[ \t]*"
+    r"curl(?:[ \t]+|$)[^\n]*?"
+    r"(?:^|[ \t])(?:-b|--cookie)(?:[ \t]*=[ \t]*|[ \t]+)"
+    r"[\"']?/app/\.session(?:[\"']|[ \t]|$)",
+    re.IGNORECASE | re.MULTILINE,
 )
+
+
+def _is_raw_session_curl_command(cmd: str) -> bool:
+    """Detect raw-session curl only in shell command positions, outside quotes."""
+    segments: list[str] = []
+    start = 0
+    quote = ""
+    i = 0
+    while i < len(cmd or ""):
+        ch = cmd[i]
+        if quote:
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch in ("\n", ";", "|", "&") or (ch == "$" and i + 1 < len(cmd) and cmd[i + 1] == "(") or ch == "`":
+            segments.append(cmd[start:i])
+            if ch == "$":
+                i += 2
+            elif ch == "`":
+                i += 1
+            else:
+                i += 1
+                if i < len(cmd) and cmd[i] in ("|", "&"):
+                    i += 1
+            start = i
+            continue
+        i += 1
+    segments.append(cmd[start:])
+
+    for segment in segments:
+        stripped = segment.strip()
+        if not stripped:
+            continue
+        try:
+            tokens = shlex.split(stripped, posix=True)
+        except ValueError:
+            tokens = stripped.split()
+        if not tokens or tokens[0].lower() != "curl":
+            continue
+        for idx, token in enumerate(tokens[1:], start=1):
+            normalized = token.strip("\"'")
+            if normalized in ("-b", "--cookie"):
+                if idx + 1 < len(tokens) and tokens[idx + 1].strip("\"'") == "/app/.session":
+                    return True
+            if normalized in ("-b=/app/.session", "--cookie=/app/.session"):
+                return True
+            if normalized.startswith("-b") and normalized[2:].strip("=") == "/app/.session":
+                return True
+            if normalized.startswith("--cookie") and normalized[len("--cookie"):].strip("=") == "/app/.session":
+                return True
+    return False
 
 
 def _raw_session_curl_hint() -> str:
@@ -371,7 +428,7 @@ def _check_bash_guards(
     uncertain_mutation_fps: set[str],
 ) -> tuple[str | None, str | None]:
     """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
-    if RAW_SESSION_CURL_RE.search(cmd):
+    if _is_raw_session_curl_command(cmd):
         return _raw_session_curl_hint(), None
     if X11_KILL_RE.search(cmd):
         return (
@@ -397,7 +454,7 @@ def _check_python_guards(
     global_pdf_tripped: bool,
 ) -> str | None:
     """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
-    if RAW_SESSION_CURL_RE.search(code):
+    if _is_raw_session_curl_command(code):
         return _raw_session_curl_hint()
     if X11_KILL_RE.search(code):
         return (
@@ -501,7 +558,7 @@ def count_2xx_writes(raw_mut_lines: list[str]) -> int:
         if not isinstance(rec, dict):
             continue
         st = rec.get("status")
-        if isinstance(st, int) and 200 <= st < 300:
+        if isinstance(st, int) and 200 <= st < 300 and rec.get("ok") is not False:
             cnt += 1
     return cnt
 
