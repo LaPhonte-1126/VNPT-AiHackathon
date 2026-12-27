@@ -77,8 +77,8 @@ class StepLatencyTracker:
         """Dynamic per-call timeout derived from measured per-model latency and recent timeouts."""
         key = model_bucket(model_name)
         buf = self._model_samples.get(key) or []
-        base = 38.0 if key == "pro" else 28.0
-        cap_hi = 55.0 if key == "pro" else 42.0
+        base = 32.0 if key == "pro" else 24.0
+        cap_hi = 45.0 if key == "pro" else 32.0
         if len(buf) >= 2:
             ordered = sorted(buf)
             p75 = ordered[min(len(ordered) - 1, int(0.75 * (len(ordered) - 1)))]
@@ -87,7 +87,7 @@ class StepLatencyTracker:
             est = base
         to_n = self._model_timeouts.get(key, 0)
         if to_n > 0:
-            est = min(cap_hi + 10.0, est + 8.0 * min(2, to_n))
+            est = min(cap_hi, est + 4.0 * min(2, to_n))
         rem_safe = max(12.0, (soft_budget - 10.0) - elapsed)
         return round(min(est, rem_safe), 1)
 
@@ -288,6 +288,8 @@ def select_turn_decision(
     medium_turns_used: int = 0,
     medium_turn_cap: int = 8,
     medium_finalize_done: bool = False,
+    escalate_turns_used: int = 0,
+    escalate_turn_cap: int = 6,
 ) -> tuple[str, bool, bool, str, str]:
     """Single source of truth for per-turn model AND reasoning effort selection.
 
@@ -357,22 +359,43 @@ def select_turn_decision(
         return models["pro"], True, False, _pick_pro_effort(), "mode_pro"
 
     if mode == "swift":
-        if escalate_next or consecutive_errors >= 2:
+        hard_error_ceiling = max(pro_turn_cap + 4, 12)
+        if (
+            consecutive_errors >= 2
+            and pro_turns_used < hard_error_ceiling
+        ) or (
+            escalate_next
+            and (
+                consecutive_errors >= 2
+                or escalate_turns_used < escalate_turn_cap
+            )
+            and pro_turns_used < hard_error_ceiling
+        ):
             return models["pro"], True, False, _pick_pro_effort(), "swift_escalate"
         return models["swift"], False, False, "low", "mode_swift"
 
     pro_reason = ""
-    if escalate_next:
-        pro_reason = "escalate"
-    elif pro_cooldown_active:
+    hard_error_ceiling = max(pro_turn_cap + 4, 12)
+    if (
+        pro_cooldown_active
+        and pro_turns_used < pro_turn_cap
+        and escalate_turns_used < escalate_turn_cap
+    ):
         pro_reason = "pro_cooldown"
-    elif consecutive_errors >= 2:
+    elif escalate_next:
+        if consecutive_errors < 2 and escalate_turns_used >= escalate_turn_cap:
+            pro_reason = ""
+        elif consecutive_errors >= 2 and pro_turns_used >= hard_error_ceiling:
+            pro_reason = ""
+        else:
+            pro_reason = "escalate"
+    if not pro_reason and consecutive_errors >= 2 and pro_turns_used < hard_error_ceiling:
         pro_reason = "errors"
-    elif unproductive_loop:
+    elif not pro_reason and unproductive_loop:
         pro_reason = "loop"
-    elif saw_image_next and visual_detail_needed:
+    elif not pro_reason and saw_image_next and visual_detail_needed:
         pro_reason = "visual_detail"
-    elif is_gui_surface and saw_image_next and last_tool_name is not None and last_tool_name != "extract_vision":
+    elif not pro_reason and is_gui_surface and saw_image_next and last_tool_name is not None and last_tool_name != "extract_vision":
         # Empirical evidence (verify_arch_gui vs verify_final_gui): gateway adds ~10.5s/turn
         # to all models, so keeping screenshot-driven GUI turns on v-swift increases steps,
         # tokens, and loops. Use v-pro (effort=low by default) whenever deciding from a live
@@ -442,6 +465,18 @@ def select_turn_model(
     gui_large_diff: bool = False,
     prompt_chars: int = 0,
     flash_ctx_threshold_chars: int = 20000,
+    escalate_turns_used: int = 0,
+    escalate_turn_cap: int = 6,
+    pro_turns_used: int = 0,
+    pro_turn_cap: int = 8,
+    remaining_sec: float = 540.0,
+    step_idx: int = 0,
+    plan_pinned: bool = False,
+    xhigh_turns_used: int = 0,
+    xhigh_turn_cap: int = 2,
+    medium_turns_used: int = 0,
+    medium_turn_cap: int = 8,
+    medium_finalize_done: bool = False,
 ) -> tuple[str, bool, bool]:
     """Backward-compatible 3-tuple wrapper around `select_turn_decision`."""
     m, use_pro, force_tool, _, _ = select_turn_decision(
@@ -462,5 +497,17 @@ def select_turn_model(
         gui_large_diff=gui_large_diff,
         prompt_chars=prompt_chars,
         flash_ctx_threshold_chars=flash_ctx_threshold_chars,
+        escalate_turns_used=escalate_turns_used,
+        escalate_turn_cap=escalate_turn_cap,
+        pro_turns_used=pro_turns_used,
+        pro_turn_cap=pro_turn_cap,
+        remaining_sec=remaining_sec,
+        step_idx=step_idx,
+        plan_pinned=plan_pinned,
+        xhigh_turns_used=xhigh_turns_used,
+        xhigh_turn_cap=xhigh_turn_cap,
+        medium_turns_used=medium_turns_used,
+        medium_turn_cap=medium_turn_cap,
+        medium_finalize_done=medium_finalize_done,
     )
     return m, use_pro, force_tool

@@ -1722,12 +1722,22 @@ atexit.register(_warn_pager)
 
 
 def _log_write(
-    method: str, url: str, status: int, body_bytes: bytes | None, resp_text: str, pairs: list | None = None
+    method: str,
+    url: str,
+    status: int,
+    body_bytes: bytes | None,
+    resp_text: str,
+    pairs: list | None = None,
+    suspected_login_html: bool = False,
 ) -> None:
     m = method.upper()
     if m not in ("POST", "PUT", "PATCH", "DELETE"):
         return
-    ok = 200 <= status < 400 and not (status == 200 and _looks_uncommitted_200(resp_text))
+    ok = (
+        200 <= status < 400
+        and not (status == 200 and _looks_uncommitted_200(resp_text))
+        and not suspected_login_html
+    )
     rec = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "method": m,
@@ -1739,6 +1749,8 @@ def _log_write(
         "err_preview": "" if ok else re.sub(r"\s+", " ", (resp_text or "")).strip()[:200],
         "response_preview": re.sub(r"\s+", " ", (resp_text or "")).strip()[:120] if ok else "",
     }
+    if suspected_login_html:
+        rec["suspected_login_html"] = True
     if _ACTIVE_PLAN_CTX.get("plan_key"):
         rec["plan_key"] = _ACTIVE_PLAN_CTX["plan_key"]
     if _ACTIVE_PLAN_CTX.get("item_id"):
@@ -1755,6 +1767,23 @@ def _log_write(
 
 
 _record_mutation = _log_write
+
+
+def _looks_login_auth_html(body_text: str, content_type: str = "") -> bool:
+    text = body_text or ""
+    lowered = text.lower()
+    content_lowered = (content_type or "").lower()
+    if "html" not in content_lowered and not re.search(r"<!doctype html|<html\b|<form\b|<input\b", lowered, re.I):
+        return False
+    password_input = bool(re.search(r"<input\b[^>]*\btype\s*=\s*[\"']password[\"']", lowered, re.I))
+    login_action = bool(re.search(r"\baction\s*=\s*[\"'][^\"']*/login(?:[/?#][^\"']*)?[\"']", lowered, re.I))
+    login_indicators = bool(re.search(r"đăng nhập|chưa đăng nhập|login|unauthorized|sign in", lowered, re.I))
+    form_blocks = re.findall(r"<form\b.*?</form\s*>", lowered, re.I | re.S)
+    form_login_context = any(
+        re.search(r"đăng nhập|chưa đăng nhập|login|unauthorized|sign in|<input\b[^>]*\btype\s*=\s*[\"']password[\"']", block, re.I)
+        for block in form_blocks
+    )
+    return login_indicators and (password_input or login_action or form_login_context)
 
 
 def _looks_uncommitted_200(body_text: str, content_type: str = "") -> bool:
@@ -2199,7 +2228,25 @@ class HttpSession:
                         )
                     else:
                         _note_pager(full_url, txt)
-                _record_mutation(m, full_url, resp.status, body, txt, pairs=pairs)
+                suspected_login_html = (
+                    200 <= resp.status < 300
+                    and _looks_login_auth_html(txt, resp.headers.get("Content-Type", ""))
+                )
+                if suspected_login_html:
+                    print(
+                        f"[vnpt_kit WARN] HTTP {resp.status} returned an HTML login/auth form for {full_url}; "
+                        "the write is not confirmed. Check session cookie and read back the target.",
+                        file=sys.stderr,
+                    )
+                _record_mutation(
+                    m,
+                    full_url,
+                    resp.status,
+                    body,
+                    txt,
+                    pairs=pairs,
+                    suspected_login_html=suspected_login_html,
+                )
                 return resp.status, self._decode_body(txt, parse_json, url=full_url, status=resp.status)
         except urllib.error.HTTPError as e:
             txt = "" if m == "HEAD" else e.read().decode("utf-8", "replace")

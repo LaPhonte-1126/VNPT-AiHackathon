@@ -346,6 +346,22 @@ X11_KILL_RE = re.compile(
     re.IGNORECASE,
 )
 
+RAW_SESSION_CURL_RE = re.compile(
+    r"\bcurl\b[^\n]*"
+    r"(?:"
+    r"(?:^|[\s])(?:-b|--cookie)(?:\s+|=)\s*[\"']?/app/\.session(?:[\"']|[\s]|$)"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _raw_session_curl_hint() -> str:
+    return (
+        "CHẶN `curl` dùng sai cookie jar: `/app/.session` là raw `Cookie:` header, không phải Netscape cookie jar. "
+        "Hãy dùng `curl -H \"Cookie: $(cat /app/.session)\"` hoặc "
+        "`vnpt_kit.HttpSession.from_session_file('/app/.session')`."
+    )
+
 
 def _check_bash_guards(
     cmd: str,
@@ -355,6 +371,8 @@ def _check_bash_guards(
     uncertain_mutation_fps: set[str],
 ) -> tuple[str | None, str | None]:
     """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
+    if RAW_SESSION_CURL_RE.search(cmd):
+        return _raw_session_curl_hint(), None
     if X11_KILL_RE.search(cmd):
         return (
             "CHẶN TẮT Xvfb / XÓA LOCK X11: giết `Xvfb` hoặc xóa `/tmp/.X*-lock` sẽ làm chết ứng dụng GUI đang chạy. "
@@ -379,6 +397,8 @@ def _check_python_guards(
     global_pdf_tripped: bool,
 ) -> str | None:
     """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
+    if RAW_SESSION_CURL_RE.search(code):
+        return _raw_session_curl_hint()
     if X11_KILL_RE.search(code):
         return (
             "CHẶN TẮT Xvfb / XÓA LOCK X11 TRONG PYTHON: không gọi `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` "

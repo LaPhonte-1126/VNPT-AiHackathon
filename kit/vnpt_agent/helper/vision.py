@@ -110,6 +110,7 @@ async def extract_vision_batch(
     skipped_paths: list[str] = []
     coverage: list[dict[str, Any]] = []
     capped_note = ""
+    remaining_pdf_ranges: list[str] = []
 
     def add_coverage(path: str, status: str, *, page: int | None = None, reason: str = "") -> None:
         entry: dict[str, Any] = {"path": path, "status": status}
@@ -191,7 +192,8 @@ async def extract_vision_batch(
                 else:
                     scan_pages.append(pg_num)
             if eff_end < requested_end and not scan_pages:
-                capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+                remaining_pdf_ranges.append(f"{p}: trang {eff_end + 1}..{requested_end}")
+                capped_note = f"\n(Đã giới hạn tới trang {eff_end} mỗi lượt — gọi thêm `extract_vision(paths=[{p!r}], page_start={eff_end + 1}, page_end={requested_end})` để đọc tiếp trang {eff_end + 1}..{requested_end}.)"
             if not scan_pages:
                 continue
             ocr_dir = f"/tmp/vnpt_pdf_{uuid.uuid4().hex[:8]}"
@@ -220,16 +222,23 @@ async def extract_vision_batch(
                 if len(items) >= max_items:
                     skipped_paths.append(f"{p}#p{pg_num}")
                     add_coverage(p, "skipped", page=pg_num, reason="item_limit")
+                    remaining_pdf_ranges.append(f"{p}: trang {pg_num}..{requested_end}")
                     break
                 label = f"{p} (trang {pg_num})"
                 items.append((label, img_p, (f"{p}#p{pg_num}", sz, mtime, high_precision, prompt_hash)))
             if eff_end < requested_end:
-                capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — truyền `page_start={eff_end + 1}` để đọc tiếp.)"
+                remaining_pdf_ranges.append(f"{p}: trang {eff_end + 1}..{requested_end}")
+                capped_note = f"\n(Đã giới hạn tối đa {max_items} ảnh/trang mỗi lượt — gọi thêm `extract_vision(paths=[{p!r}], page_start={eff_end + 1}, page_end={requested_end})` để đọc tiếp trang {eff_end + 1}..{requested_end}.)"
         else:
             items.append((p, p, (p, sz, mtime, high_precision, prompt_hash)))
     if skipped_paths:
-        preview = ", ".join(skipped_paths[:10]) + (f" (+{len(skipped_paths) - 10})" if len(skipped_paths) > 10 else "")
-        capped_note += f"\n(CHƯA xử lý {len(skipped_paths)} mục: {preview} — gọi thêm `extract_vision` cho các mục này.)"
+        remaining_files = [p for p in skipped_paths if "#p" not in p]
+        if remaining_files:
+            preview = ", ".join(remaining_files)
+            capped_note += f"\n(CHƯA xử lý các tệp còn lại: {preview} — gọi thêm `extract_vision(paths=[{', '.join(repr(p) for p in remaining_files)}])`.)"
+    if remaining_pdf_ranges:
+        unique_ranges = list(dict.fromkeys(remaining_pdf_ranges))
+        capped_note += "\n(CHƯA xử lý phần PDF còn lại: " + "; ".join(unique_ranges) + " — gọi `extract_vision` với đúng `page_start`/`page_end` tương ứng.)"
 
     if not items:
         warning = coverage_warning()
