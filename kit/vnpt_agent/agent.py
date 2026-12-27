@@ -350,7 +350,7 @@ class VNPTBuilderAgent(BaseAgent):
                             client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
                         ctx.saw_rate_limit = ctx.saw_rate_limit or saw_429
                         if filtered:
-                            shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ tại /tmp/work/history.jsonl]"
+                            shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
                             ctx.last_prompt_tokens += f_pt
                             ctx.last_completion_tokens += f_ct
                         else:

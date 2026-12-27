@@ -149,6 +149,8 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
             return [], "mỗi action phải là object"
         action = dict(item)
         kind = str(action.get("type") or action.get("action") or "screenshot").strip().lower()
+        if kind == "left_click":
+            kind = "click"
         if kind not in ("screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "wait", "scroll_stitch"):
             return [], f"action không hỗ trợ: {kind}"
         action["type"] = kind
