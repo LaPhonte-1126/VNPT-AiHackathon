@@ -635,6 +635,16 @@ def apply_plan(plan_path, apply_fn):
     return plan
 
 
+def ocr_index() -> dict:
+    try:
+        data = read_json("/tmp/work/ocr/index.json")
+        if isinstance(data, dict):
+            return {"by_source": data.get("by_source", {}), "by_ocr_path": data.get("by_ocr_path", {})}
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return {"by_source": {}, "by_ocr_path": {}}
+
+
 def enum_of(items, field) -> list[str]:
     return sorted({str(item[field]) for item in items if isinstance(item, dict) and item.get(field) is not None})
 
@@ -652,6 +662,6 @@ __all__ = [
     "recalc_xlsx", "write_xlsx", "read_pdf", "read_docx", "read_xml",
     "search_files", "decode_vn_bytes", "normalize_nfc", "strip_vn_accents",
     "match_vn_entity", "parse_vn_number", "parse_vn_date", "save_plan",
-    "plan_summary", "apply_plan", "enum_of", "assert_enum",
+    "plan_summary", "apply_plan", "ocr_index", "enum_of", "assert_enum",
 ]
 '''

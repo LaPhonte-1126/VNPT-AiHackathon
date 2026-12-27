@@ -19,10 +19,11 @@ from harbor.models.agent.context import AgentContext
 from openai import APIError, APITimeoutError, AsyncOpenAI, RateLimitError
 
 from . import llm
-from .context import StateCard, compact_messages, format_history_line
+from .context import StateCard, compact_messages, format_history_line, summarize_dropped_with_flash
 from .gui import GuiState
 from .kit_py import VNPT_KIT_PY
-from .tools import RunCtx, build_surface_skills, build_system_prompt, build_tool_schemas, dispatch_tool
+from .skills import SKILL_KEYS, detect_runtime_skills, render_skill_block, select_skills
+from .tools import RunCtx, build_system_prompt, build_tool_schemas, dispatch_tool
 from .trajectory import TrajectoryWriter
 
 
@@ -162,10 +163,18 @@ class VNPTBuilderAgent(BaseAgent):
                 return {}
         return {}
 
-    async def _probe_env(self, env: BaseEnvironment) -> tuple[str, bool, str, str]:
+    async def _probe_env(self, env: BaseEnvironment) -> tuple[str, bool, str, str, list[str]]:
         code = (
             "import os,glob,json\n"
-            "print(json.dumps({'app':sorted(glob.glob('/app/*')),'session':os.path.isfile('/app/.session'),"
+            "app=sorted(glob.glob('/app/*'))[:80]\n"
+            "files=[]\n"
+            "for root,dirs,names in os.walk('/app/files') if os.path.isdir('/app/files') else []:\n"
+            " dirs.sort(); names.sort()\n"
+            " for name in names:\n"
+            "  files.append(os.path.join(root,name))\n"
+            "  if len(files)>=80: break\n"
+            " if len(files)>=80: break\n"
+            "print(json.dumps({'app':app,'files':files,'session':os.path.isfile('/app/.session'),"
             "'gui':os.path.isfile('/app/.gui_token'),'display':os.environ.get('DISPLAY','')}))"
         )
         rc, out, _ = await self._exec(env, "python3 -c " + shlex.quote(code), 30)
@@ -179,7 +188,8 @@ class VNPTBuilderAgent(BaseAgent):
         display = str(probe.get("display") or "").strip()
         backend = "gui_api" if probe.get("gui") else ("x11" if display else "")
         text = "probe " + json.dumps(probe, ensure_ascii=False)
-        return text, bool(probe.get("session")), backend, (display or ":99")
+        app_files = [str(path) for path in probe.get("files", [])]
+        return text, bool(probe.get("session")), backend, (display or ":99"), app_files
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         base_url = self.model_connection.resolved_base_url
@@ -192,7 +202,7 @@ class VNPTBuilderAgent(BaseAgent):
         if trace_full:
             trace_full.parent.mkdir(parents=True, exist_ok=True)
 
-        probe_text, has_web, gui_backend, x11_display = await self._probe_env(environment)
+        probe_text, has_web, gui_backend, x11_display, app_files = await self._probe_env(environment)
         initial_hashes = await self._snapshot_hashes(environment)
         state = StateCard()
         gui_state = GuiState()
@@ -206,13 +216,17 @@ class VNPTBuilderAgent(BaseAgent):
                      lambda path: self._read_bytes(environment, path),
                      gui_backend, x11_display, state, gui_state,
                      initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web)
-        surface_skills = build_surface_skills(
+        skill_keys = select_skills(
             has_web=has_web,
             gui_backend=gui_backend,
+            app_files=app_files,
             probe_text=probe_text,
             instruction=instruction,
         )
-        intro = instruction + "\n" + probe_text + ("\n\n" + surface_skills if surface_skills else "")
+        injected_skills = set(skill_keys)
+        state.loaded_skills = list(skill_keys)
+        skill_block = render_skill_block(skill_keys, gui_backend=gui_backend)
+        intro = instruction + "\n" + probe_text + ("\n\n" + skill_block if skill_block else "")
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": build_system_prompt()},
             {"role": "user", "content": intro},
@@ -227,6 +241,7 @@ class VNPTBuilderAgent(BaseAgent):
         has_image = False
         pro_turns = 0
         last_tool = ""
+        last_summary_sig = ""
 
         try:
             for step in range(1, llm.MAX_STEPS + 1):
@@ -242,7 +257,18 @@ class VNPTBuilderAgent(BaseAgent):
                 state_card = {"role": "user", "content": state.render()}
                 view_messages = [messages[0], messages[1], state_card] + messages[2:]
                 view_messages, cstats = compact_messages(view_messages, max_tokens=26000,
-                                                         keep_recent=6, tools=tool_schemas)
+                                                         keep_recent_turns=6, tools=tool_schemas)
+                dropped_preview = cstats.get("dropped_preview", "")
+                summary_sig = hashlib.sha256(dropped_preview.encode("utf-8")).hexdigest() if dropped_preview else ""
+                if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
+                        and not ctx.saw_rate_limit and ctx.remaining_sec >= 90 and models.get("flash")):
+                    summary_text, s_pt, s_ct = await summarize_dropped_with_flash(
+                        client, models["flash"], dropped_preview, timeout_sec=12.0)
+                    last_summary_sig = summary_sig
+                    if summary_text:
+                        view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})
+                        ctx.last_prompt_tokens += s_pt
+                        ctx.last_completion_tokens += s_ct
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
                     await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                 llm_started = time.monotonic()
@@ -290,6 +316,11 @@ class VNPTBuilderAgent(BaseAgent):
                     tool_calls.append({"name": fn, "arguments": args})
                     observations.append({"tool": fn, "ok": result.ok, "text": result.text[:2000]})
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": result.text})
+                    new_skills = detect_runtime_skills(result.text, injected_skills)
+                    if new_skills:
+                        messages.append({"role": "user", "content": render_skill_block(new_skills, gui_backend=gui_backend)})
+                        injected_skills.update(new_skills)
+                        state.loaded_skills = [key for key in SKILL_KEYS if key in injected_skills]
                     if result.image_url:
                         pending_images.append(result.image_url)
                     history.append(format_history_line(step, "tool", result.text))

@@ -1,9 +1,14 @@
 """Minimal, factual context card and bounded message compaction."""
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass, field
 from typing import Any
+
+from openai import APIError, APITimeoutError, RateLimitError
+
+
 @dataclass
 class StateCard:
     pinned: dict[str, str] = field(default_factory=dict)
@@ -12,23 +17,20 @@ class StateCard:
     output_files: list[str] = field(default_factory=list)
     recent_actions: list[str] = field(default_factory=list)
     ocr_files: list[str] = field(default_factory=list)
+    loaded_skills: list[str] = field(default_factory=list)
+
     def __post_init__(self) -> None:
-        self.pinned = {
-            str(key): str(value)[:1200]
-            for key, value in list(self.pinned.items())[:120]
-        }
-        self.verified_endpoints = list(dict.fromkeys(str(path) for path in self.verified_endpoints))[:12]
-        self.output_files = sorted(set(str(path) for path in self.output_files))
-        self.recent_actions = [str(line)[:300] for line in self.recent_actions[-8:]]
-        self.ocr_files = list(dict.fromkeys(str(path) for path in self.ocr_files))
+        self.pinned = {str(k): str(v)[:1200] for k, v in list(self.pinned.items())[:120]}
+        self.verified_endpoints = list(dict.fromkeys(str(p) for p in self.verified_endpoints))[:24]
+        self.output_files = sorted(set(str(p) for p in self.output_files))
+        self.recent_actions = [str(v)[:300] for v in self.recent_actions[-8:]]
+        self.ocr_files = list(dict.fromkeys(str(p) for p in self.ocr_files))
+        self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
+
     def render(self) -> str:
-        lines = [
-            "[STATE CARD]",
-            f"writes_2xx={int(self.writes_2xx)}",
-        ]
+        lines = ["[STATE CARD]", f"writes_2xx={int(self.writes_2xx)}"]
         if self.pinned:
-            pinned = "; ".join(f"{key}={value}" for key, value in self.pinned.items())
-            lines.append(f"pinned={pinned}")
+            lines.append("pinned=" + "; ".join(f"{k}={v}" for k, v in self.pinned.items()))
         if self.verified_endpoints:
             lines.append("verified_endpoints=" + ", ".join(self.verified_endpoints))
         if self.output_files:
@@ -37,9 +39,12 @@ class StateCard:
             lines.append("ocr_files=" + ", ".join(self.ocr_files))
         if self.recent_actions:
             lines.append("recent_actions=" + " | ".join(self.recent_actions))
+        if self.loaded_skills:
+            lines.append("loaded_skills=" + ", ".join(self.loaded_skills))
         return "\n".join(lines)
+
+
 def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> int:
-    """Simple calibrated character estimate; images cost a fixed allowance."""
     chars = 0
     for message in messages:
         content = message.get("content")
@@ -53,14 +58,14 @@ def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> in
                     chars += len(str(part.get("text") or ""))
                 elif part.get("type") == "image_url":
                     chars += int(800 * 3.2)
-        tool_calls = message.get("tool_calls")
-        if tool_calls:
-            chars += len(json.dumps(tool_calls, ensure_ascii=False))
+        if message.get("tool_calls"):
+            chars += len(json.dumps(message["tool_calls"], ensure_ascii=False))
     if tools:
         chars += len(json.dumps(tools, ensure_ascii=False))
     return int(chars / 3.2)
+
+
 def strip_oldest_image(messages: list[dict]) -> bool:
-    """Remove one oldest image block as an emergency gateway image fallback."""
     for message in messages:
         content = message.get("content")
         if not isinstance(content, list):
@@ -70,166 +75,262 @@ def strip_oldest_image(messages: list[dict]) -> bool:
                 del content[index]
                 return True
     return False
+
+
 def _copy_messages(messages: list[dict]) -> list[dict]:
-    copied: list[dict] = []
+    copied = []
     for message in messages:
         item = dict(message)
-        content = item.get("content")
-        if isinstance(content, list):
-            item["content"] = [
-                dict(part) if isinstance(part, dict) else part
-                for part in content
-            ]
+        if isinstance(item.get("content"), list):
+            item["content"] = [dict(p) if isinstance(p, dict) else p for p in item["content"]]
         if isinstance(item.get("tool_calls"), list):
-            item["tool_calls"] = [
-                dict(call) if isinstance(call, dict) else call
-                for call in item["tool_calls"]
-            ]
+            item["tool_calls"] = [dict(c) if isinstance(c, dict) else c for c in item["tool_calls"]]
         copied.append(item)
     return copied
+
+
 def _content_text(message: dict) -> str:
     content = message.get("content")
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "text":
-                parts.append(str(part.get("text") or ""))
-        return "\n".join(parts)
+        return "\n".join(str(p.get("text") or "") for p in content
+                          if isinstance(p, dict) and p.get("type") == "text")
     return ""
+
+
 def _strip_old_images_keep_recent(messages: list[dict], keep: int = 2) -> int:
-    positions: list[tuple[dict, int]] = []
+    positions = []
     for message in messages:
         content = message.get("content")
         if isinstance(content, list):
-            for index, part in enumerate(content):
-                if isinstance(part, dict) and part.get("type") == "image_url":
-                    positions.append((message, index))
-    keep_positions = set(
-        (id(message), index)
-        for message, index in positions[-keep:]
-    )
-    remove_positions: dict[int, list[int]] = {}
-    for message, index in positions:
-        if (id(message), index) not in keep_positions:
-            remove_positions.setdefault(id(message), []).append(index)
+            positions.extend((message, i) for i, p in enumerate(content)
+                             if isinstance(p, dict) and p.get("type") == "image_url")
+    keep_ids = {(id(m), i) for m, i in positions[-keep:]}
     removed = 0
     for message in messages:
-        indices = remove_positions.get(id(message), [])
         content = message.get("content")
         if isinstance(content, list):
-            for index in sorted(indices, reverse=True):
-                if 0 <= index < len(content):
-                    del content[index]
+            for i in range(len(content) - 1, -1, -1):
+                if (id(message), i) not in keep_ids and isinstance(content[i], dict) and content[i].get("type") == "image_url":
+                    del content[i]
                     removed += 1
     return removed
-def _truncate_tool_output(message: dict) -> bool:
-    content = message.get("content")
-    if not isinstance(content, str) or len(content) <= 1200:
-        return False
-    text = content
-    removed = len(text) - 800
-    message["content"] = (
-        text[:500]
-        + f"\n[đã rút gọn {removed} ký tự; bản đầy đủ ở /tmp/work/history.jsonl]"
-        + text[-300:]
-    )
-    return True
+
+
+def _compact_json(value: Any, limit: int = 300) -> str:
+    try:
+        text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        text = str(value)
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
+    if len(content) <= limit:
+        return content, False
+    try:
+        parsed = json.loads(content)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        parsed = None
+
+    if isinstance(parsed, dict):
+        lines = ["dict", "top-level_keys=" + _compact_json(list(parsed.keys()), 500)]
+        for key, value in parsed.items():
+            if isinstance(value, (list, dict)):
+                lines.append(f"{key}_length={len(value)}")
+        for key in ("error", "err", "status", "ok", "message", "total", "count", "writes_2xx", "items"):
+            if key in parsed:
+                value = parsed[key]
+                lines.append(f"{key}=" + (f"{len(value)}" if key == "items" and isinstance(value, list) else _compact_json(value)))
+        summary = "\n".join(lines)
+    elif isinstance(parsed, list):
+        lines = [f"list len={len(parsed)}"]
+        if parsed and isinstance(parsed[0], dict):
+            lines.append("first_keys=" + _compact_json(list(parsed[0].keys()), 500))
+        shown = parsed[:2] + ([parsed[-1]] if parsed and parsed[-1] not in parsed[:2] else [])
+        lines.append("items=" + _compact_json(shown))
+        errors = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            bad = item.get("ok") is False or (isinstance(item.get("status"), int) and item["status"] >= 400) or bool(item.get("error")) or bool(item.get("err"))
+            if bad:
+                errors.append(item)
+            if len(errors) == 6:
+                break
+        if errors:
+            lines.append("error_items=" + _compact_json(errors))
+        summary = "\n".join(lines)
+    else:
+        signals = ("traceback", "error", "exception", "http 4", "http 5", "status=", "exit_code",
+                   "writes_2xx", "total", "count", "/app/output", "chặn:", "failed", "ok=false")
+        middle = []
+        seen = set()
+        for line in content[320:max(320, len(content) - 240)].splitlines():
+            low = line.lower()
+            clean = line.strip()
+            if clean and clean not in seen and any(s in low for s in signals):
+                seen.add(clean)
+                middle.append(clean)
+            if len(middle) >= 10:
+                break
+        summary = "\n".join(p for p in (content[:320].rstrip(), "\n".join(middle), content[-240:].lstrip()) if p)
+
+    removed = len(content) - len(summary)
+    suffix = f"\n[đã tóm tắt gọn {removed} ký tự; bản đầy đủ ở /tmp/work/history.jsonl]"
+    if len(summary) + len(suffix) > limit:
+        summary = summary[:max(0, limit - len(suffix))].rstrip()
+    return summary + suffix, True
+
+
+def _identify_turns(messages: list[dict]) -> list[list[int]]:
+    turns = []
+    i = 0
+    screenshot_prefix = "ảnh màn hình / hình ảnh vừa chụp"
+    while i < len(messages):
+        message = messages[i]
+        if message.get("role") == "assistant":
+            group = [i]
+            i += 1
+            while i < len(messages) and messages[i].get("role") == "tool":
+                group.append(i)
+                i += 1
+            if i < len(messages) and messages[i].get("role") == "user":
+                text = _content_text(messages[i]).lstrip()
+                if text.lower().startswith(screenshot_prefix):
+                    group.append(i)
+                    i += 1
+            turns.append(group)
+        else:
+            turns.append([i])
+            i += 1
+    return turns
+
+
 def compact_messages(
     messages: list[dict],
     *,
     max_tokens: int = 26000,
-    keep_recent: int = 6,
+    keep_recent_turns: int = 6,
     protected_ocr_chars: int = 6000,
     tools: list[dict] | None = None,
-) -> tuple[list[dict], dict[str, int]]:
-    """Compact old context while preserving task, OCR, and tool-call structure."""
+    **legacy,
+) -> tuple[list[dict], dict[str, int | str]]:
+    if "keep_recent" in legacy:
+        keep_recent_turns = int(legacy["keep_recent"])
     result = _copy_messages(messages)
-    original_tokens = estimate_tokens(result, tools)
-    stats = {
-        "original_tokens": original_tokens,
-        "compacted_tokens": original_tokens,
-        "stripped_images": 0,
+    stats: dict[str, int | str] = {
+        "original_tokens": estimate_tokens(result, tools),
+        "compacted_tokens": 0,
+        "stripped_images": _strip_old_images_keep_recent(result),
         "truncated_tool_outputs": 0,
         "dropped_messages": 0,
+        "dropped_turns": 0,
+        "dropped_preview": "",
         "inserted_marker": 0,
     }
 
-    stats["stripped_images"] = _strip_old_images_keep_recent(result)
-
-    recent_start = max(0, len(result) - max(0, keep_recent))
+    turns = _identify_turns(result)
     protected = set()
     if len(result) > 0:
         protected.add(0)
     if len(result) > 1:
         protected.add(1)
-    for index in range(recent_start, len(result)):
-        protected.add(index)
+    if keep_recent_turns > 0:
+        for turn in turns[-keep_recent_turns:]:
+            protected.update(turn)
+
     for index, message in enumerate(result):
         text = _content_text(message)
-        pinned_text = text.lower()
-        if (
-            message.get("role") == "user"
-            and index not in (0, 1)
-            and ("[state card]" in pinned_text or "[pin" in pinned_text or "pinned=" in pinned_text)
+        low = text.lower()
+        if message.get("role") == "user" and (
+            "[skill:" in low or "[state card]" in low or "[pin" in low
+            or "pinned=" in low or "[tóm tắt ngữ cảnh cũ" in low
         ):
             protected.add(index)
-        if (
-            message.get("role") == "tool"
-            and len(text) <= protected_ocr_chars
-            and "/tmp/work/ocr/" in text
-        ):
+        if message.get("role") == "tool" and len(text) <= protected_ocr_chars and "/tmp/work/ocr/" in text:
             protected.add(index)
 
-    # Truncate ONLY old non-protected tool outputs (never chop the active/recent turns or small OCR!)
     for index, message in enumerate(result):
-        if index not in protected and message.get("role") == "tool" and _truncate_tool_output(message):
-            stats["truncated_tool_outputs"] += 1
+        if index not in protected and message.get("role") == "tool":
+            content = _content_text(message)
+            summary, changed = _summarize_tool_output(content)
+            if changed:
+                message["content"] = summary
+                stats["truncated_tool_outputs"] = int(stats["truncated_tool_outputs"]) + 1
 
-    # Group contiguous assistant(tool_calls)+tool replies into atomic turns so dropping never orphans a tool reply.
     if estimate_tokens(result, tools) > max_tokens:
-        drop_indices: list[int] = []
-        i = 2
-        while i < len(result):
-            if i in protected:
-                i += 1
-                continue
-            group = [i]
-            if result[i].get("role") == "assistant" and result[i].get("tool_calls"):
-                j = i + 1
-                while j < len(result) and result[j].get("role") == "tool":
-                    group.append(j)
-                    j += 1
-            if any(g in protected for g in group):
-                i = group[-1] + 1
-                continue
-            drop_indices.extend(group)
-            i = group[-1] + 1
-            if estimate_tokens(
-                [message for k, message in enumerate(result) if k not in set(drop_indices)],
-                tools,
-            ) <= max_tokens:
+        dropped_indices = set()
+        dropped_turns = []
+        for turn in turns:
+            remaining = [m for i, m in enumerate(result) if i not in dropped_indices]
+            if estimate_tokens(remaining, tools) <= max_tokens:
                 break
-        if drop_indices:
-            drop_set = set(drop_indices)
-            marker_index = min(drop_indices)
-            result = [message for k, message in enumerate(result) if k not in drop_set]
-            marker = {
-                "role": "user",
-                "content": "[ngữ cảnh đã gọn; lịch sử đầy đủ tại /tmp/work/history.jsonl]",
-            }
+            if any(i in protected for i in turn):
+                continue
+            dropped_indices.update(turn)
+            dropped_turns.append(turn)
+
+        if dropped_indices:
+            preview_parts = []
+            for turn in dropped_turns:
+                for index in turn:
+                    text = _content_text(result[index])
+                    if text:
+                        preview_parts.append(text)
+            preview = "\n".join(preview_parts)
+            if len(preview) > 10000:
+                preview = preview[:10000]
+            marker_index = min(dropped_indices)
+            result = [m for i, m in enumerate(result) if i not in dropped_indices]
+            marker = {"role": "user", "content":
+                      f"[ngữ cảnh cũ đã gọn {len(dropped_turns)} lượt; lịch sử đầy đủ tại /tmp/work/history.jsonl]"}
             result.insert(min(marker_index, len(result)), marker)
+            stats["dropped_messages"] = len(dropped_indices)
+            stats["dropped_turns"] = len(dropped_turns)
+            stats["dropped_preview"] = preview
             stats["inserted_marker"] = 1
-            stats["dropped_messages"] = len(drop_indices)
 
     stats["compacted_tokens"] = estimate_tokens(result, tools)
     return result, stats
 
 
-def format_history_line(step: int, role: str, content: str) -> str:
-    """Serialize one transcript entry as a compact JSONL line."""
-    return json.dumps(
-        {"step": int(step), "role": role, "content": str(content)},
-        ensure_ascii=False,
+async def summarize_dropped_with_flash(
+    client,
+    model: str,
+    dropped_preview: str,
+    *,
+    timeout_sec: float = 12.0,
+) -> tuple[str, int, int]:
+    if not dropped_preview:
+        return "", 0, 0
+    prompt = (
+        "Chỉ trích xuất CHÍNH XÁC sự kiện, con số, ID, đường dẫn file, endpoint, "
+        "HTTP status và lỗi có trong đoạn văn dưới đây; không suy đoán, không diễn giải "
+        "hoặc thêm thông tin; tối đa 10 dòng gạch đầu dòng ngắn."
     )
+    try:
+        response = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": dropped_preview},
+                ],
+                max_tokens=500,
+                extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+            ),
+            timeout=timeout_sec,
+        )
+        text = str(response.choices[0].message.content or "").strip()
+        usage = getattr(response, "usage", None)
+        prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+        return text, prompt_tokens, completion_tokens
+    except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError, ValueError):
+        return "", 0, 0
+
+
+def format_history_line(step: int, role: str, content: str) -> str:
+    return json.dumps({"step": int(step), "role": role, "content": str(content)}, ensure_ascii=False)

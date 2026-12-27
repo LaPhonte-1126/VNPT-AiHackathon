@@ -196,7 +196,19 @@ def _api_payload(action: dict) -> list[dict]:
     if kind == "scroll":
         return [{"type": "scroll", "x": int(action.get("x", 0)), "y": int(action.get("y", 0)), "dy": int(action["dy"])}]
     if kind == "wait":
-        return [{"type": "wait", "seconds": max(0.05, min(float(action.get("seconds", 0.35)), 20.0))}]
+        if action.get("seconds") is not None:
+            sec = action.get("seconds")
+        else:
+            try:
+                sec = float(action.get("ms", 350)) / 1000.0
+            except (TypeError, ValueError):
+                sec = 0.35
+        try:
+            sec = float(sec)
+        except (TypeError, ValueError):
+            sec = 0.35
+        sec = max(0.05, min(sec, 20.0))
+        return [{"type": "__local_wait__", "seconds": sec}]
     return []
 
 
@@ -208,8 +220,12 @@ def _api_script(payloads: list[dict], take_shot: bool) -> str:
         "hdr={'Authorization':'Bearer '+tok,'Content-Type':'application/json'}\n"
         f"items={json.dumps(payloads)!r}\n"
         "for i,item in enumerate(items):\n"
-        " req=urllib.request.Request('http://gui.local:8000/v1/action',data=json.dumps(item).encode(),headers=hdr,method='POST')\n"
-        " with urllib.request.urlopen(req,timeout=20) as r: print('ACT['+str(i)+']:',r.read().decode('utf-8','replace')[:300])\n"
+        " if item.get('type')=='__local_wait__':\n"
+        "  time.sleep(item.get('seconds',0.35))\n"
+        "  print('ACT['+str(i)+']: wait '+str(item.get('seconds',0.35)))\n"
+        " else:\n"
+        "  req=urllib.request.Request('http://gui.local:8000/v1/action',data=json.dumps(item).encode(),headers=hdr,method='POST')\n"
+        "  with urllib.request.urlopen(req,timeout=20) as r: print('ACT['+str(i)+']:',r.read().decode('utf-8','replace')[:300])\n"
         " time.sleep(0.08)\n"
         f"if {take_shot!r}:\n"
         " req=urllib.request.Request('http://gui.local:8000/v1/screenshot',headers={'Authorization':'Bearer '+tok})\n"
@@ -302,7 +318,18 @@ async def execute_gui(
                 cmd_items.append(f"xdotool mousemove {int(action.get('x', 0))} {int(action.get('y', 0))}")
                 cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dy), 20))} {btn}")
             elif kind == "wait":
-                cmd_items.append(f"sleep {max(0.05, min(float(action.get('seconds', 0.35)), 20.0))}")
+                if action.get("seconds") is not None:
+                    xsec = action.get("seconds")
+                else:
+                    try:
+                        xsec = float(action.get("ms", 350)) / 1000.0
+                    except (TypeError, ValueError):
+                        xsec = 0.35
+                try:
+                    xsec = float(xsec)
+                except (TypeError, ValueError):
+                    xsec = 0.35
+                cmd_items.append(f"sleep {max(0.05, min(xsec, 20.0))}")
             if take_screenshot:
                 cmd_items.append("sleep 0.15")
                 cmd_items.append("import -window root /tmp/x11_shot.png")

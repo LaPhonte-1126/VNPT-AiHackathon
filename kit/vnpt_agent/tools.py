@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import ast
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from .context import StateCard
 from .gui import GuiState, execute_gui, read_image_data_url
+from .skills import detect_runtime_skills, render_skill_block, select_skills
 from .vision import extract_vision_batch
 
 
@@ -89,7 +92,7 @@ def build_tool_schemas(*, has_gui: bool) -> list[dict]:
         _fn("finish", "Kết thúc khi đã kiểm chứng.", {"summary": {"type": "string"}}, ["summary"]),
     ]
     if has_gui:
-        tools.insert(7, _fn("gui_act", "Thực thi desktop; actions dùng type và scroll dùng dy!=0.", {
+        tools.insert(7, _fn("gui_act", "Thực thi desktop; actions dùng type và scroll dùng dy!=0; wait nhận seconds/ms cục bộ.", {
             "actions": {"type": "array", "items": {"type": "object"}},
             "take_screenshot": {"type": "boolean", "default": True}},
             ["actions"]))
@@ -107,44 +110,6 @@ def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
     )
 
 
-def build_surface_skills(*, has_web: bool, gui_backend: str, probe_text: str, instruction: str) -> str:
-    """Compact separate instructions loaded only for surfaces relevant to this task."""
-    blob = (probe_text + " " + instruction).lower()
-    blocks: list[str] = []
-    if has_web or any(k in blob for k in ("http://", "https://", "api", "session", "portal", "web")):
-        blocks.append(
-            "[SKILL: WEB/API] Dùng `vnpt_kit.HttpSession.from_session_file('/app/.session')` "
-            "(hoặc `curl -H \"Cookie: $(cat /app/.session)\"`, KHÔNG dùng `-b /app/.session`). "
-            "Tải PDF/XLSX/ảnh bằng `download`/`get_bytes` (không dùng `get`). "
-            "Kiểm `discover_write_endpoints`/`http_forms` trước khi đoán endpoint ghi; "
-            "`get_all_pages` tự phân trang; `save_plan`/`apply_plan` quản lý danh sách mục ghi; "
-            "đọc lại trạng thái thật sau khi ghi 2xx."
-        )
-    if any(ext in blob for ext in (".xlsx", ".xls", ".csv", ".docx", ".xml", ".json", ".log")):
-        blocks.append(
-            "[SKILL: FILES/VN] Đọc XLSX qua `vnpt_kit.read_xlsx_sheets(path)` trả "
-            "`{sheet: {max_row, max_col, cells, formulas, merged_cells}}`; "
-            "đọc dạng dòng qua `read_table(path)`; sửa ô giữ định dạng qua `update_xlsx_cells` + `recalc_xlsx`. "
-            "Số/ngày/mã hóa tiếng Việt dùng `parse_vn_number`, `parse_vn_date`, `decode_vn_bytes`, `match_vn_entity`."
-        )
-    if any(ext in blob for ext in (".pdf", ".png", ".jpg", ".jpeg", "ocr", "scan", "chứng từ", "hóa đơn")):
-        blocks.append(
-            "[SKILL: OCR/PDF] PDF có text dùng `vnpt_kit.read_pdf(path)`. "
-            "PDF scan hoặc nhiều ảnh gọi trực tiếp tool `extract_vision(paths=[...])` (KHÔNG nằm trong `vnpt_kit`); "
-            "chỉ bật `high_precision=True` khi chữ viết tay/mờ/con dấu; "
-            "kết quả lưu ở `/tmp/work/ocr/*.txt` kèm `vnpt_kit.ocr_index()`."
-        )
-    if gui_backend:
-        mode_note = "HTTP `gui.local:8000`" if gui_backend == "gui_api" else "X11 `xdotool`"
-        blocks.append(
-            f"[SKILL: GUI ({mode_note})] Dùng `gui_act(actions=[...])`; mỗi phần tử trong `actions` bắt buộc dùng `\"type\"` "
-            "(không dùng `\"action\"`), `scroll` đặt `dy != 0`, `key` dùng mảng `\"keys\"`. "
-            "Gộp nhiều thao tác chắc chắn vào 1 mảng `actions`; mở menu/dropdown và chọn mục trong cùng 1 lượt; "
-            "nhìn ảnh lưới 100px và xác minh trạng thái UI/DB thật sau khi lưu/duyệt."
-        )
-    return "\n".join(blocks)
-
-
 def _path_protected(path: str) -> bool:
     normalized = os.path.normpath(str(path).replace("\\", "/")).replace("\\", "/")
     return any(normalized == root or normalized.startswith(root + "/") for root in PROTECTED_DIRS)
@@ -152,26 +117,95 @@ def _path_protected(path: str) -> bool:
 
 def _targets_protected_write(name: str, text: str) -> bool:
     """Block obvious mutations/deletions of PROTECTED_DIRS without blocking read access."""
-    compact = text.replace("\\", "/")
-    hit_roots = [root for root in PROTECTED_DIRS if root in compact]
-    if not hit_roots:
-        return False
-    low = compact.lower()
     if name == "run_bash":
-        write_ops = ("rm ", "rm\t", "mv ", "unlink ", "truncate ", "sed -i", "tee ", "chmod ", "chown ")
-        if any(op in low for op in write_ops):
-            return True
-        if any((">" + r) in low or ("> " + r) in low or (">>" + r) in low or (">> " + r) in low for r in hit_roots):
-            return True
+        for command in re.split(r";|&&|\|\||\||\n", text):
+            try:
+                tokens = shlex.split(command, posix=True)
+            except ValueError:
+                tokens = command.replace(">>", " >> ").replace(">", " > ").split()
+            if not tokens:
+                continue
+            executable = os.path.basename(tokens[0])
+            targets = tokens[1:]
+            if executable == "sed" and "-i" in targets:
+                targets = targets[targets.index("-i") + 1:]
+            if executable in {"rm", "mv", "unlink", "truncate", "tee", "chmod", "chown", "sed"} and any(_path_protected(t) for t in targets):
+                if executable != "sed" or "-i" in tokens[1:]:
+                    return True
+            for index, token in enumerate(tokens):
+                if token in (">", ">>") and index + 1 < len(tokens) and _path_protected(tokens[index + 1]):
+                    return True
+                if token.startswith(">") and token not in (">", ">>") and _path_protected(token.lstrip(">")):
+                    return True
         return False
-    # exec_python: allow open(p, 'r') / read_pdf / read_xlsx_sheets; block destructive calls referencing protected dirs
-    py_writes = ("os.remove", "os.unlink", "os.rename", "os.replace", "shutil.rmtree", "shutil.move", "write_bytes(", "write_text(")
-    if any(op in low for op in py_writes):
-        return True
-    for mode in ("'w'", '"w"', "'wb'", '"wb"', "'a'", '"a"', "'ab'", '"ab"', "'x'", '"x"', "'r+'", '"r+"'):
-        if mode in low and "open(" in low:
-            return True
-    return False
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    values: dict[str, str] = {}
+
+    def resolve(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return values.get(node.id)
+        return None
+
+    def is_protected(node: ast.AST | None) -> bool:
+        path = resolve(node)
+        return path is not None and _path_protected(path)
+
+    def dotted(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return dotted(node.value) + "." + node.attr
+        return ""
+
+    class Visitor(ast.NodeVisitor):
+        blocked = False
+
+        def visit_Call(self, node: ast.Call) -> None:
+            func = node.func
+            call_name = dotted(func)
+            args = node.args
+            if call_name == "open" and args:
+                mode_node = args[1] if len(args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+                mode = resolve(mode_node) if mode_node is not None else "r"
+                if is_protected(args[0]) and mode is not None and any(char in mode for char in "wax+"):
+                    self.blocked = True
+            elif isinstance(func, ast.Attribute) and func.attr in {"write_text", "write_bytes", "unlink"}:
+                target = func.value
+                if isinstance(target, ast.Call) and dotted(target.func) in {"Path", "pathlib.Path"} and target.args and is_protected(target.args[0]):
+                    self.blocked = True
+                elif isinstance(target, ast.Name) and values.get(target.id) is not None and _path_protected(values[target.id]):
+                    self.blocked = True
+            elif call_name in {"os.remove", "os.unlink", "shutil.rmtree"} and args and is_protected(args[0]):
+                self.blocked = True
+            elif call_name in {"os.rename", "os.replace", "shutil.move"} and len(args) >= 2 and (is_protected(args[0]) or is_protected(args[1])):
+                self.blocked = True
+            self.generic_visit(node)
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            self.generic_visit(node.value)
+            value = resolve(node.value)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if value is None:
+                        values.pop(target.id, None)
+                    else:
+                        values[target.id] = value
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if node.value is not None:
+                self.generic_visit(node.value)
+                value = resolve(node.value)
+                if isinstance(node.target, ast.Name) and value is not None:
+                    values[node.target.id] = value
+
+    visitor = Visitor()
+    visitor.visit(tree)
+    return visitor.blocked
 
 
 def _blocks_xvfb(text: str) -> bool:
@@ -218,22 +252,24 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
     timeout = max(5, min(int(args.get("timeout_sec", 45)), 180))
     rc, out, err = await ctx.exec_fn("python3 /tmp/solve.py", timeout)
     sync_code = (
-        "import json,glob,os\n"
-        "n=0\n"
+        "import json,glob,os,urllib.parse\n"
+        "n=0; endpoints=[]\n"
         "try:\n"
         " with open('/tmp/work/writes.jsonl','r',encoding='utf-8') as f:\n"
         "  for x in f:\n"
         "   if not x.strip(): continue\n"
         "   r=json.loads(x)\n"
-        "   if r.get('ok') is not False and 200 <= int(r.get('status',0)) < 300: n+=1\n"
+        "   if r.get('ok') is not False and 200 <= int(r.get('status',0)) < 300:\n"
+        "    n+=1; u=urllib.parse.urlsplit(str(r.get('url',''))); endpoint=f\"{r.get('method','')} {u.scheme}://{u.netloc}{u.path}\".strip(); endpoints.append(endpoint)\n"
         "except (OSError,ValueError,json.JSONDecodeError): pass\n"
         "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
-        "print(json.dumps({'writes':n,'output':outs}))"
+        "print(json.dumps({'writes':n,'endpoints':list(dict.fromkeys(endpoints)),'output':outs}))"
     )
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
     if s_rc == 0 and sync_out.strip():
         payload = json.loads(sync_out.strip().splitlines()[-1])
         ctx.state.writes_2xx = int(payload.get("writes", 0))
+        ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
         ctx.state.output_files = sorted(payload.get("output", []))
     text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
@@ -295,7 +331,7 @@ async def _view_image(args: dict, ctx: RunCtx) -> ToolResult:
 
 
 async def _extract_vision(args: dict, ctx: RunCtx) -> ToolResult:
-    summary, pt, ct, saw = await extract_vision_batch(
+    summary, pt, ct, saw, ocr_paths = await extract_vision_batch(
         ctx.client, ctx.models, ctx.exec_fn, ctx.upload_text_fn, ctx.read_bytes_fn,
         [str(p) for p in args["paths"]],
         prompt=str(args.get("prompt", "")),
@@ -305,11 +341,7 @@ async def _extract_vision(args: dict, ctx: RunCtx) -> ToolResult:
     ctx.last_prompt_tokens += pt
     ctx.last_completion_tokens += ct
     ctx.saw_rate_limit = ctx.saw_rate_limit or saw
-    ocr_files = [
-        f"/tmp/work/ocr/{os.path.basename(path)}"
-        for path in args["paths"]
-    ]
-    ctx.state.ocr_files = list(dict.fromkeys(ctx.state.ocr_files + ocr_files))
+    ctx.state.ocr_files = list(dict.fromkeys(ctx.state.ocr_files + ocr_paths))
     return ToolResult(summary, ok=bool(summary), is_ocr=True)
 
 
@@ -384,6 +416,10 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     if handler is None:
         return ToolResult(f"tool không hỗ trợ: {name}", ok=False)
     try:
-        return await handler(args, ctx)
+        result = await handler(args, ctx)
     except (asyncio.TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
-        return ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
+        result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
+    if name != "pin_fact":
+        entry = f"{name}({'ok' if result.ok else 'err'}): {result.text.splitlines()[0][:60]}"
+        ctx.state.recent_actions = (ctx.state.recent_actions + [entry])[-8:]
+    return result

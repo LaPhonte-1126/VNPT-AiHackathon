@@ -95,7 +95,7 @@ async def extract_vision_batch(
     prompt: str = "",
     high_precision: bool = False,
     remaining_sec: float = 300.0,
-) -> tuple[str, int, int, bool]:
+) -> tuple[str, int, int, bool, list[str]]:
     unique = list(dict.fromkeys(paths))
     items: list[tuple[str, int | None, str, str]] = []
 
@@ -128,7 +128,7 @@ async def extract_vision_batch(
     pro = models.get("v-pro") or models.get("pro")
     model = pro if high_precision and pro else flash or pro
     if not model:
-        return "Không tìm thấy model vision.", 0, 0, False
+        return "Không tìm thấy model vision.", 0, 0, False, []
 
     base_prompt = (
         "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
@@ -140,6 +140,7 @@ async def extract_vision_batch(
     blocks, segments = [], {}
     pt = ct = 0
     saw_rate_limit = False
+    ocr_paths: list[str] = []
     pack_size = 2 if high_precision else 4
 
     for start in range(0, len(items), pack_size):
@@ -246,6 +247,7 @@ async def extract_vision_batch(
             page_number = page or 1
             ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
             await upload_text_fn(ocr_path, text)
+            ocr_paths.append(ocr_path)
             tier = "v-pro" if model == pro and pro else "v-swift"
             record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
                       "kind": "ocr", "tier": tier, "chars": len(text)}
@@ -260,4 +262,4 @@ async def extract_vision_batch(
         await upload_text_fn("/tmp/work/ocr/index.json", json.dumps(index, ensure_ascii=False, indent=2))
     except (OSError, ValueError):
         pass
-    return "\n\n".join(blocks), pt, ct, saw_rate_limit
+    return "\n\n".join(blocks), pt, ct, saw_rate_limit, ocr_paths
