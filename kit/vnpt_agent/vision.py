@@ -175,6 +175,7 @@ async def extract_vision_batch(
 
         response_text = ""
         chunk_rate_limited = False
+        chunk_had_429 = False
         attempt = 0
         chunk_model = model
         while attempt <= 1:
@@ -193,6 +194,7 @@ async def extract_vision_batch(
                 if isinstance(exc, RateLimitError) or _is_429(exc):
                     saw_rate_limit = True
                     chunk_rate_limited = True
+                    chunk_had_429 = True
                     if attempt == 0:
                         alt = None
                         if "pro" in chunk_model.lower():
@@ -215,6 +217,7 @@ async def extract_vision_batch(
         parsed = (_parse_packed_ocr_response(response_text, len(valid))
                   if len(valid) > 1 else [strip_ocr_chatter(response_text)])
 
+        single_429_indices: set[int] = set()
         for i, missing in enumerate(parsed):
             if missing or chunk_rate_limited:
                 continue
@@ -235,10 +238,11 @@ async def extract_vision_batch(
             except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                 if isinstance(exc, RateLimitError) or _is_429(exc):
                     saw_rate_limit = True
+                    single_429_indices.add(i)
                 parsed[i] = None
 
         for i, (source, page, image_path, raw) in enumerate(valid):
-            if chunk_rate_limited:
+            if chunk_rate_limited or i in single_429_indices:
                 text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
                 err_429_count += 1
             else:
@@ -246,7 +250,8 @@ async def extract_vision_batch(
                 if text != "(Không đọc được)":
                     ok_count += 1
             tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
-            if (not chunk_rate_limited and pro and rem() >= 25
+            if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
+                    and pro and rem() >= 25
                     and any(tag in text.lower() for tag in tags)):
                 try:
                     response = await asyncio.wait_for(

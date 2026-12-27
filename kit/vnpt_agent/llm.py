@@ -152,7 +152,8 @@ async def call_llm(
 
     def timeout_cap() -> float:
         base = 48.0 if "pro" in actual_model.lower() else 35.0
-        return min(base, max(12.0, remaining_sec - 20.0))
+        left = max(0.0, remaining_sec - (time.monotonic() - started))
+        return min(base, max(12.0, left - 20.0))
 
     def sampling_kwargs(selected_model: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
