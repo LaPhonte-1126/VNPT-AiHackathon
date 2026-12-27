@@ -101,10 +101,6 @@ class StepLatencyTracker:
         else:
             self._ewma = self._alpha * val + (1.0 - self._alpha) * self._ewma
 
-    @property
-    def sample_count(self) -> int:
-        return len(self._samples)
-
     def estimate_sec(self) -> float:
         """Conservative latency estimate blending recent median and EWMA, clamped to [2, 45]s."""
         if not self._samples:
@@ -140,11 +136,6 @@ class StepLatencyTracker:
     ) -> float:
         reserve = self.finalize_reserve_sec(soft_budget, closing_turns=closing_turns, margin_sec=margin_sec)
         return round(max(0.0, soft_budget - reserve), 1)
-
-    def min_verifier_sec(self) -> float:
-        """Minimum remaining seconds worth spending on an LLM red-team verifier call."""
-        return round(max(45.0, 2.5 * self.estimate_sec()), 1)
-
 
 def is_uncertain_ocr(content: str, *, min_chars: int = 20) -> bool:
     """True when a fast `v-swift` OCR pass shows concrete uncertainty warranting `v-pro` escalation."""
@@ -414,6 +405,8 @@ def select_turn_decision(
         pro_reason = "gui_transition"
     elif gui_prefer_pro and (saw_image_next or is_gui_surface) and last_tool_name is not None and last_tool_name != "extract_vision":
         pro_reason = "gui_prefer_pro"
+    elif not pro_reason and last_tool_name == "exec_python" and pro_turns_used < pro_turn_cap and remaining_sec >= 60.0:
+        pro_reason = "pro_py_step"
     elif last_tool_name in ("edit_file", "write_file") and consecutive_errors >= 1:
         lp = str((last_tool_args or {}).get("path", "")).lower()
         if lp.endswith(".py"):
@@ -441,7 +434,11 @@ def select_turn_decision(
         pro_reason = "pro_finalize"
 
     if pro_reason:
-        return models["pro"], True, False, _pick_pro_effort(), pro_reason
+        if pro_reason == "pro_py_step":
+            effort = "medium" if (consecutive_errors >= 1 or recent_error_count >= 1) else "low"
+        else:
+            effort = _pick_pro_effort()
+        return models["pro"], True, False, effort, pro_reason
 
     flash_model = models.get("flash") or ""
     if (

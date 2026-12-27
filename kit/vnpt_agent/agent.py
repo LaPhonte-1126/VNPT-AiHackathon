@@ -253,28 +253,6 @@ def _instruction_implies_system_write(instruction: str) -> bool:
     return False
 
 
-def _incomplete_plan_msg(plan_states: dict[str, dict[str, Any]] | None) -> str | None:
-    """Describe actionable plans that still have pending or failed work."""
-    if not plan_states:
-        return None
-    items = []
-    for key, state in plan_states.items():
-        actionable = int(state.get("actionable", 0) or 0)
-        pending = int(state.get("pending", 0) or 0)
-        failed = int(state.get("failed", 0) or 0)
-        if actionable > 0 and (pending > 0 or failed > 0):
-            ids = state.get("pending_ids") or []
-            items.append(
-                f"{key}: done_verified={int(state.get('done_verified', 0) or 0)}/{actionable}, "
-                f"pending={pending}, failed={failed}, pending_ids={list(ids)}"
-            )
-    return (
-        "Kế hoạch còn mục cần xử lý: " + "; ".join(items)
-        + ". Hoàn tất hoặc cập nhật trạng thái; nếu ghi trực tiếp không dùng `apply_plan`, hãy xác minh read-back trước khi chốt."
-        if items else None
-    )
-
-
 def _build_writes_stat_py(since_line: int) -> str:
     """Build container-side Python snippet summarizing /tmp/work/writes.jsonl without losing rows >20."""
     offset = max(0, int(since_line))
@@ -1416,11 +1394,14 @@ class VNPTBuilderAgent(BaseAgent):
             "messages": working_messages,
             "tools": tools if tools is not None else TOOL_SCHEMAS,
             "tool_choice": "required" if force_tool else "auto",
-            "temperature": 0,
+            "temperature": float(os.environ.get("VNPT_PRO_TEMP" if "pro" in model.lower() else "VNPT_SWIFT_TEMP", "0") or "0"),
             "stream": False,
             "max_tokens": 8192 if use_pro_effort or allow_long_output else 4096,
             "parallel_tool_calls": True,
         }
+        _top_p = os.environ.get("VNPT_TOP_P", "").strip()
+        if _top_p:
+            kwargs["top_p"] = float(_top_p)
         if use_pro_effort and "pro" in model.lower():
             kwargs["reasoning_effort"] = reasoning_effort
         elif "flash" in model.lower():
@@ -2451,6 +2432,23 @@ class VNPTBuilderAgent(BaseAgent):
                 "hoặc gọi `discover_write_endpoints`/`http_forms` để tìm endpoint ghi thật nếu gặp 501/404/405."
             )
             return False, f"CẢNH BÁO GHI DỮ LIỆU TRƯỚC KHI FINISH (từ chối mềm 1 lần): status counts: {count_text}. {detail}\n{status_line}", False, finish_audit_bounces
+        if (
+            surface_type in ("biz_only", "x11", "http_gui", "gui_api")
+            and eff_mut_2xx == 0
+            and gui_write_count == 0
+            and gui_state_change_clicks < 2
+            and bash_write_count == 0
+            and remaining_sec >= 40.0
+            and not (gui_zero_write_warned or biz_zero_write_warned)
+            and finish_audit_bounces == 0
+        ):
+            self._last_gui_zero_write_warned = True
+            self._last_biz_zero_write_warned = True
+            return False, (
+                f"CHƯA GHI DỮ LIỆU (writes_2xx=0, gui_write_count={gui_write_count}, bash_write_count={bash_write_count}) "
+                "dù bài có hệ thống web/GUI. Nếu đề yêu cầu lập phiếu/cập nhật/duyệt/từ chối trên hệ thống thì hãy thực hiện "
+                f"và đọc lại xác minh trước khi gọi `finish`; nếu chỉ yêu cầu đọc/tra cứu thì gọi `finish` lại để chốt.\n{status_line}"
+            ), False, finish_audit_bounces
         has_out_or_mut = bool("FILES:" in out_check or has_mutations)
         if client is not None and should_run_red_team(
             finish_audit_bounces=finish_audit_bounces,
