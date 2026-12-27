@@ -256,6 +256,7 @@ def compact_messages(
             if message.get("role") == "user" and (
                 "[skill:" in low or "[state card]" in low or "[pin" in low
                 or "pinned=" in low or "[tóm tắt ngữ cảnh cũ" in low
+                or "[ngữ cảnh cũ đã gọn" in low
             ):
                 guarded.add(index)
             if message.get("role") == "tool" and len(text) <= protected_ocr_chars and "/tmp/work/ocr/" in text:

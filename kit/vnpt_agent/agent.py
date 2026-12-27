@@ -77,6 +77,8 @@ class VNPTBuilderAgent(BaseAgent):
         packages = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing]
         configured = os.environ.get("VNPT_WHEELHOUSE_DIR", "").strip()
         wheelhouse = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[1] / ".wheelcache" / "py312-linux"
+        if not configured and not pathlib.Path(str(wheelhouse) + ".tar").is_file() and not wheelhouse.is_dir():
+            wheelhouse = pathlib.Path("/opt/vnpt_wheels/py312-linux")
         tar_path = pathlib.Path(str(wheelhouse) + ".tar")
         temporary_tar = None
         try:
@@ -103,7 +105,7 @@ class VNPTBuilderAgent(BaseAgent):
                         missing = set(json.loads(vout.strip().splitlines()[-1]))
                     except (json.JSONDecodeError, ValueError, TypeError):
                         pass
-            if missing:
+            if missing and os.environ.get("VNPT_OFFLINE", "").lower() not in ("1", "true", "yes"):
                 still_pkgs = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing]
                 still = "python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-cache-dir " + " ".join(shlex.quote(p) for p in still_pkgs)
                 orc, _, _ = await self._exec(environment, still, 120)
@@ -334,6 +336,8 @@ class VNPTBuilderAgent(BaseAgent):
                 step_after_ocr = False
                 step_has_image = False
                 step_repeated = False
+                if not raw_calls:
+                    ctx.last_action_sig = ""
                 for call in raw_calls:
                     fn = call.function.name if hasattr(call, "function") else call["function"]["name"]
                     raw_args = call.function.arguments if hasattr(call, "function") else call["function"]["arguments"]
@@ -341,6 +345,7 @@ class VNPTBuilderAgent(BaseAgent):
                         args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
                     except (json.JSONDecodeError, ValueError, TypeError) as exc:
                         args = {}
+                        ctx.last_action_sig = ""
                         messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": f"JSON arguments không hợp lệ: {exc}"})
                         recent_errors += 1
                         continue

@@ -1,23 +1,33 @@
-# Tiến hóa harness so với baseline (`main` `a42bfbb`)
+# So sánh baseline và harness hiện tại (`clean-rewrite`)
 
-Tóm tắt ngắn gọn các mốc chính và bằng chứng đo — chỉ giữ kết luận còn hiệu lực. Vận hành chi tiết xem [NOTES.md](file:///C:/prc/VNPT/NOTES.md).
+Tóm tắt các mốc đo thực tế trên bộ 100 bài public. Chi tiết vận hành xem `NOTES.md`.
 
-## 1. Bảng so sánh (`100/100` task public vs `REF_CODEX`)
+## 1. Bảng các mốc chính
 
-| Mốc | Kiến trúc / Model chính | Portal | `exact_both` | `exact_out` | `exact_db` | Ghi chú |
-| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| Baseline `terminus-2` | 1 tool bash, `v-swift`, không nén | — | — | — | — | dự phóng `~61.9M`, `d3` `776K` |
-| `b0002` | Harness đời đầu, `98.7% v-pro` | `47.3` | `36/100` | `42/100` | `60/100` | `35.87M`, `MOD_NOT_FOUND=50` |
-| `b0011` | `balanced` (`64.3% v-swift` cũ) | `29.5` | `20/100` | `26/100` | `56/100` | `19.82M`, `exc=5` |
-| `ref_pro_100` | Wave 8, `100% v-pro` (`87.3% low`) | chưa nộp | **`44/100`** | `48/100` | `68/100` | `29.77M`, `exc=0` |
-| `b0014` (`14` bài `d1`) | Wave 9–11, `100% v-pro` | dừng | **`7/14` `d1`** | **`10/14` `d1`** | **`8/14` `d1`** | vs Wave 8 `d1`: `4/14`, `5/14`, `5/14` |
-| `b0016` (`8` bài `d1`) | Wave 14 `balanced` (`v-flash 42.5%`) | dừng | `2/8` `d1` | `4/8` `d1` | `2/8` `d1` | `607.4K` (`+21.6%` vs `b0014`) |
-| `main` `a42bfbb` (`b0017`) | Wave 15–16, `mode=pro` (`xhigh/med/low`) | đang chạy | — | — | — | `ALL_OFFLINE_CHECKS_PASS` (`22.7ms`) |
+| Mốc | Kiến trúc / Model | Portal | Ghi chú chính |
+| :--- | :--- | :---: | :--- |
+| Baseline `terminus-2` | 1 tool bash, `v-swift`, không nén | — | dự phóng `~61.9M`, `d3` `776K` |
+| `b0002` | Harness cũ, `98.7% v-pro` | `47.3` | `35.87M`, thiếu gói `50` lần |
+| `b0011` | Harness cũ `balanced` (`64.3% v-swift` tắt thinking) | `29.5` | `19.82M`, `exc=5` |
+| `b0020` | Harness cũ (`23` tệp, `16.654L`), `balanced` | **`53.4`** | `34.15M` (`v-pro 16.18M`), `22/100` chạm giờ |
+| `clean-rewrite` | **`10` tệp phẳng (~`3.200L`, `-81%`), `0` `except Exception`** | chuẩn bị chạy | `VNPT_SWIFT_THINKING=1`, failover `429` chéo pool, `7/8` smoke nặng đạt chuẩn (`3` vượt `ref_codex_100`) |
 
-## 2. Kết luận còn hiệu lực sau thực nghiệm
+## 2. Kết quả smoke `clean-rewrite` (đối chiếu dữ liệu gốc & `confirmed_ref/`)
 
-- **Đã loại bỏ:** (1) thả `v-swift` tắt thinking không kế hoạch (`b0011`: `47.3→29.5`); (2) bật `enable_thinking=True` cho `v-flash` ở vòng tool-calling (`b0015`: `32` lượt lặp `8K` token và đè `policy`); (3) giao `exec_python` lõi cho `v-flash` tắt thinking (`b0016`: `both 2/8 vs 5/8`, `+21.6%` token so với `b0014` `100% v-pro`).
-- **Đang áp dụng trên `b0017` (`main` `a42bfbb`):**
-  - `mode=pro`: `v-pro xhigh` lập kế hoạch bước `1`/`2` + `policy` (`cap=2`), `medium` bước khó/sửa lỗi/GUI chuyển màn/chốt đầu (`cap=8`), `low` thực thi thường & GUI ảnh thường (`"high"` trả HTTP 500).
-  - Hạ tầng & phòng lỗi gốc (Wave 8–16): `vnpt_kit.py` offline + giải mã TCVN3/VNI + `ocr/index.json` + `merged_cells`/`row/@r` XLSX + `IDEMPOTENT_SKIP` (`POST`/`PUT`/`PATCH` đã `2xx`) + `post_many` fail-fast `405/415/501` + bỏ chặn mềm giả khi `POST`+`GET` chung bước + cảnh báo `"null"`/`"unknown"` cả không OCR + chặn `answer.json` rỗng sau khi ghi DB + vá `WinError 206`/`APITimeoutError`/`429` theo `v1.2`/marker nén code `\n# [rút gọn ...]`.
-  - Riêng `balanced` đã thu hẹp `v-flash` chỉ cho lượt đọc/quét/OCR thuần (không giao `exec_python`).
+| Bài | Nhóm | Kết quả | So với `ref_codex_100` |
+| :--- | :--- | :--- | :--- |
+| `d1.nhap-kho-theo-giao-hang.s0105` | `d1` + ảnh | `db=29/29`, `7/7` lệch, `266s` | Vượt (`ref` sót số `210` trên ảnh) |
+| `d1.cap-nhat-gia-hang-loat.s0101` | `d1` khó | `db=28/28`, `answer.json` khớp, `8m14s` | Khớp 100% |
+| `d1.duyet-phieu-chi-gui.s0104` | HTTP GUI | `db=5/5` (`4/4` dòng), `7m22s` | Khớp 100% |
+| `d2.duyet-chi-quy.s0100` | X11 GUI | `db=5/5`, `PC1238-05=THIEU_CHUNG_TU` | Khớp 100% |
+| `d3.khoi-phuc-sao-luu.s0105` | `d3` + PDF/ảnh | Đúng cả quyền lẫn chuỗi `goi_01.tar.gz`, `6m36s` | Vượt (`ref` sai cả quyền lẫn chuỗi) |
+| `d5.ho-so-du-thau.s0100` | `d5` OCR `24` PDF | `4/4` PDF SHA-256, `answer.json`, `db=2`, `6m21s` | Khớp 100% |
+| `d6.cong-tac-phi.s0100` | `d6` + PDF | `db=7`, đúng 3 hồ sơ Kế toán, `124s` | Vượt (`ref` rỗng DB) |
+| `d5.doi-chieu-ba-ben.s0101/.s0100` | `d5` đối chiếu | Bắt gốc lặp `v-swift` (`x4–x5`) & `pt=47.9K` | Đang sửa & re-smoke |
+
+## 3. Thay đổi kiến trúc chính so với bản cũ
+
+- **Rút gọn từ gốc:** `23` tệp (`16.654L`) → `10` tệp phẳng (~`3.200L`, `-81%`), **`0` `except Exception`**, bỏ `loop_breaker` cứng và regex kiểm soát đầu ra.
+- **Định tuyến & chống `429`:** `balanced` mặc định, `VNPT_SWIFT_THINKING=1` (`v-flash` tắt thinking), `max_tokens=8192` cho `v-pro`/`v-swift`, failover chéo pool `pro↔swift↔flash` kèm `cooldown_until`, OCR song song `Semaphore(2)`.
+- **Ngữ cảnh & công cụ:** `skills.py` nạp theo nhu cầu bề mặt, `pin_fact` giữ cố định trong `StateCard` ở cuối prompt (kèm `step`, `remaining_sec`, `recent_actions`, nhắc `writes_2xx=0` khi `<=180s`), `v-flash` lọc đầu ra dài (`>8K`), `kit_py.py` bắt form xác nhận HTML 2 bước khi `POST 200`.
+- **Sẵn sàng Vòng 2 Docker:** `pick_models()` không phụ thuộc thứ tự `VNPTAI_MODELS` (`v-flash` đứng đầu ở Vòng 2), không ghi ngoài `/tmp`/`self.logs_dir`, `setup()` cài 11 gói offline từ `/opt/vnpt_wheels/py312-linux.tar` (`VNPT_OFFLINE=1`).

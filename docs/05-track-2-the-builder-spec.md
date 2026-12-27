@@ -100,3 +100,17 @@ Kiểm tra kết nối bằng: `track2 doctor`.
 - **Mặc định an toàn:** `timeout=120, max_retries=2` (một lời gọi có thể kéo dài tới 6 phút).
 - **Bắt lỗi trong harness:** `try/except openai.APIError` để tự retry, rút gọn ngữ cảnh hoặc fallback model — **nhiệm vụ bị crash harness nhận 0 điểm**.
 - **Hỗ trợ kỹ thuật BTC:** `vnptai@vnpt.vn` hoặc `088 956 1166` (gửi kèm thời điểm, tên model, mã HTTP, nội dung `error`, `id` phản hồi — tuyệt đối không gửi API key).
+
+## 5. Đặc tả Vòng 2 (Private Test — Docker, v1.0 12/2026)
+
+Nguồn: [Tài_liệu_mô_tả_phương_thức_nộp_bài_Track_2_The_Builder_Vòng_2.pdf](Tài_liệu_mô_tả_phương_thức_nộp_bài_Track_2_The_Builder_Vòng_2.pdf).
+
+- **Thời gian & giới hạn nộp:** chỉ nhận trong **`31/12/2026` (`00:00–23:59`)**, tối đa **`3` lần**, tính lần cuối.
+- **2 tệp nộp trên Google Drive (chia sẻ *"Bất kỳ ai có đường liên kết"*, kèm `sha256` trên portal):**
+  - `code.zip` (`<= 1 GB`): gốc gồm `submission.json` (`{"agent_import_path": "vnpt_agent.agent:VNPTBuilderAgent"}`), `vnpt_agent/` (khớp từng file với `/harness/vnpt_agent/` trong image), `Dockerfile`, `requirements.txt` (có `harbor==0.27.0`), `README.md`, `bao_cao_ky_thuat.pdf` (`<= 5` trang). **Không chứa `.env*` hay API key.**
+  - `image.tar.gz` (`<= 2 GB`): đúng `1` image `linux/amd64`, Python `3.12`, `harbor==0.27.0`, `WORKDIR /harness`, đọc được bởi `uid 65534`, không dùng `VOLUME`, tên không bắt đầu bằng `btc-`/`doi/` hay trùng tên có sẵn.
+- **Môi trường chạy harness:** không mạng ngoài, `--read-only`, `--user 65534:65534`, ghi được `/tmp` (`1 GB`), `/work` (`1 GB`, `HOME`), `self.logs_dir`; `2 vCPU`, `4 GB RAM`. Vẫn bắt buộc ghi `trajectory.json` vào `self.logs_dir`.
+- **Thứ tự `VNPTAI_MODELS` Vòng 2 (KHÁC Vòng 1):** `v-flash`, `v-swift`, `v-pro` → `model_connection.model_id` là **`vnptai-hackathon-2026/v-flash`**. Harness bắt buộc tìm theo tên thay vì dùng `model_id` trực tiếp.
+- **Môi trường task:** không mạng ngoài (kể cả PyPI/Debian); gói bổ sung đóng sẵn trong image harness (`wheels/py312-linux.tar`) rồi upload qua `upload_file`. **Task GUI chỉ được làm qua màn hình (ảnh chụp + chuột/bàn phím).**
+- **Hạn mức Vòng 2 (riêng TỪNG task, chung 3 model):** `30` req/phút, `300.000` token/phút, `5` req đồng thời; BTC không chạy lại nếu `429`/`5xx`/hết giờ. Điểm hiệu quả token chỉ tính từ phản hồi thành công.
+- **Lệnh đóng gói & tự kiểm (trong WSL Ubuntu):** `bash src/pack_round2.sh`.
