@@ -1,4 +1,4 @@
-﻿"""Safety guards, error/timeout hints, routing, checkpoints, and transcript formatting."""
+"""Safety guards, error/timeout hints, routing, checkpoints, and transcript formatting."""
 from __future__ import annotations
 
 import ast
@@ -91,23 +91,23 @@ def check_missing_python_imports(
     generic = sorted(p for p in found if p not in alternatives)
     advice = []
     if tips:
-        advice.append("dÃ¹ng " + "; ".join(tips))
+        advice.append("dùng " + "; ".join(tips))
     if generic:
-        advice.append("bá» `" + "`, `".join(generic) + "` hoáº·c thay báº±ng thÆ° viá»‡n chuáº©n Python / `vnpt_kit`")
-    return f"CHáº¶N import thiáº¿u gÃ³i: `{'`, `'.join(sorted(found))}`. " + "; ".join(advice) + "."
+        advice.append("bỏ `" + "`, `".join(generic) + "` hoặc thay bằng thư viện chuẩn Python / `vnpt_kit`")
+    return f"CHẶN import thiếu gói: `{'`, `'.join(sorted(found))}`. " + "; ".join(advice) + "."
 
 
 
 _MOD_HINT_MAP: dict[str, str] = {
-    "openpyxl": "dÃ¹ng `vnpt_kit.read_xlsx_sheets` / `update_xlsx_cells` / `write_xlsx` (thuáº§n stdlib)",
-    "pypdf": "dÃ¹ng `vnpt_kit.read_pdf` (hoáº·c `pdftoppm` + `view_image` náº¿u lÃ  PDF scan)",
-    "pypdf2": "dÃ¹ng `vnpt_kit.read_pdf` (hoáº·c `pdftoppm` + `view_image` náº¿u lÃ  PDF scan)",
-    "fitz": "dÃ¹ng `vnpt_kit.read_pdf` (hoáº·c `pdftoppm` + `view_image` náº¿u lÃ  PDF scan)",
-    "pdfminer": "dÃ¹ng `vnpt_kit.read_pdf` (hoáº·c `pdftoppm` + `view_image` náº¿u lÃ  PDF scan)",
-    "pil": "dÃ¹ng `view_image` trá»±c tiáº¿p trÃªn tá»‡p áº£nh (hoáº·c `convert` CLI náº¿u cáº§n Ä‘á»•i cá»¡)",
-    "pytesseract": "container khÃ´ng cÃ³ OCR python; dÃ¹ng `pdftoppm` + `view_image` (hoáº·c `read_file` trá»±c tiáº¿p)",
-    "requests": "dÃ¹ng `vnpt_kit.HttpSession` (hoáº·c `urllib.request` / `curl`)",
-    "pandas": "dÃ¹ng `vnpt_kit.read_table` + `csv`/`json` stdlib",
+    "openpyxl": "dùng `vnpt_kit.read_xlsx_sheets` / `update_xlsx_cells` / `write_xlsx` (thuần stdlib)",
+    "pypdf": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pypdf2": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "fitz": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pdfminer": "dùng `vnpt_kit.read_pdf` (hoặc `pdftoppm` + `view_image` nếu là PDF scan)",
+    "pil": "dùng `view_image` trực tiếp trên tệp ảnh (hoặc `convert` CLI nếu cần đổi cỡ)",
+    "pytesseract": "container không có OCR python; dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)",
+    "requests": "dùng `vnpt_kit.HttpSession` (hoặc `urllib.request` / `curl`)",
+    "pandas": "dùng `vnpt_kit.read_table` + `csv`/`json` stdlib",
 }
 _MOD_NOT_FOUND_RE = re.compile(r"ModuleNotFoundError:\s*No module named ['\"]([^'\"]+)['\"]")
 
@@ -156,30 +156,30 @@ def _error_hint(combined: str) -> str:
         mod = m.group(1).split(".")[0].strip()
         tip = _MOD_HINT_MAP.get(mod.lower())
         if tip:
-            return f"\nGá»¢I Ã THAY `{mod}`: khÃ´ng cÃ³ gÃ³i nÃ y trong container â€” hÃ£y {tip}."
+            return f"\nGỢI Ý THAY `{mod}`: không có gói này trong container — hãy {tip}."
     cl = (combined or "").lower()
     if ("/flatedecode" in cl or "b'%pdf-'" in cl or "'%pdf-'" in cl) and not ("read_pdf" in cl or "extract_vision" in cl):
-        return "\nGá»¢I Ã PDF: dÃ¹ng `vnpt_kit.read_pdf(path)` hoáº·c `extract_vision(paths=[...])` thay vÃ¬ tá»± phÃ¢n tÃ­ch object PDF thÃ´."
-    if "415" in cl and ("status=415" in cl or "http 415" in cl or "unsupported media type" in cl or "application/json" in cl or "dáº¡ng json" in cl):
-        return "\nGá»¢I Ã HTTP 415: hÃ£y dÃ¹ng `post_json`/`put_json`/`patch_json` Ä‘á»ƒ gá»­i JSON vá»›i `Content-Type: application/json`, khÃ´ng dÃ¹ng `post_form`/`data=`."
+        return "\nGỢI Ý PDF: dùng `vnpt_kit.read_pdf(path)` hoặc `extract_vision(paths=[...])` thay vì tự phân tích object PDF thô."
+    if "415" in cl and ("status=415" in cl or "http 415" in cl or "unsupported media type" in cl or "application/json" in cl or "dạng json" in cl):
+        return "\nGỢI Ý HTTP 415: hãy dùng `post_json`/`put_json`/`patch_json` để gửi JSON với `Content-Type: application/json`, không dùng `post_form`/`data=`."
     if re.search(r"(?:status(?:_code)?\s*[=:]\s*405|http\s*405|method\s+not\s+allowed)", cl):
-        return "\nGá»¢I Ã HTTP 405: kiá»ƒm tra header `Allow`; dÃ¹ng `discover_write_endpoints`/`http_forms` Ä‘á»ƒ tÃ¬m method Ä‘Æ°á»£c há»— trá»£, khÃ´ng Ä‘oÃ¡n HTTP verb."
+        return "\nGỢI Ý HTTP 405: kiểm tra header `Allow`; dùng `discover_write_endpoints`/`http_forms` để tìm method được hỗ trợ, không đoán HTTP verb."
     if ("incorrect header check" in cl or "invalid code lengths" in cl or "error -3 while decompressing" in cl) and any(k in cl for k in ("pdf", "flate", "stream", "zlib")):
-        return "\nGá»¢I Ã PDF: dá»«ng giáº£i nÃ©n zlib/Flate thá»§ cÃ´ng; gá»i trá»±c tiáº¿p `extract_vision(paths=[...])` Ä‘á»ƒ trÃ­ch xuáº¥t PDF."
+        return "\nGỢI Ý PDF: dừng giải nén zlib/Flate thủ công; gọi trực tiếp `extract_vision(paths=[...])` để trích xuất PDF."
     if "keyerror" in cl and ("csv.dictreader" in cl or re.search(r"dict_keys\(\[[^\]]*['\"][^'\"]*[;\t][^'\"]*['\"]", cl)):
-        return "\nGá»¢I Ã CSV: dÃ¹ng `vnpt_kit.read_table(path)` Ä‘á»ƒ tá»± nháº­n dáº¥u phÃ¢n cÃ¡ch `;`/tab/`,` vÃ  mÃ£ hÃ³a tiáº¿ng Viá»‡t."
+        return "\nGỢI Ý CSV: dùng `vnpt_kit.read_table(path)` để tự nhận dấu phân cách `;`/tab/`,` và mã hóa tiếng Việt."
     if "tesseract" in cl and ("not found" in cl or "no such file" in cl):
-        return "\nGá»¢I Ã OCR: container khÃ´ng cÃ³ `tesseract` â€” dÃ¹ng `pdftoppm` + `view_image` (hoáº·c `read_file` trá»±c tiáº¿p)."
+        return "\nGỢI Ý OCR: container không có `tesseract` — dùng `pdftoppm` + `view_image` (hoặc `read_file` trực tiếp)."
     if "syntaxerror" in cl and 'file "<string>"' in cl:
-        return "\nGá»¢I Ã: TrÃ¡nh nhÃ©t Python nhiá»u dÃ²ng vÃ o `python3 -c` (dá»… vá»¡ dáº¥u ngoáº·c). HÃ£y dÃ¹ng `exec_python` hoáº·c `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
+        return "\nGỢI Ý: Tránh nhét Python nhiều dòng vào `python3 -c` (dễ vỡ dấu ngoặc). Hãy dùng `exec_python` hoặc `write_file(path='/tmp/run.py', content=..., verify_cmd='python3 /tmp/run.py')`."
     if "extract_vision" in cl and any(k in cl for k in ("importerror", "modulenotfounderror", "cannot import")):
-        return "\nGá»¢I Ã `extract_vision`: `extract_vision` lÃ  **tool gá»i trá»±c tiáº¿p cá»§a agent** (khÃ´ng pháº£i module Python trong container) â€” hÃ£y gá»i tool `extract_vision(paths=[...])` trá»±c tiáº¿p thay vÃ¬ import."
+        return "\nGỢI Ý `extract_vision`: `extract_vision` là **tool gọi trực tiếp của agent** (không phải module Python trong container) — hãy gọi tool `extract_vision(paths=[...])` trực tiếp thay vì import."
     if ("module 'vnpt_kit' has no attribute" in cl) or ("cannot import name" in cl and "from 'vnpt_kit'" in cl):
-        return f"\nGá»¢I Ã `vnpt_kit`: hÃ m cÃ³ sáºµn (tá»± sinh tá»« mÃ£ nguá»“n) gá»“m {_vnpt_kit_api_summary()}."
-    if any(k in cl for k in ("status=501", "khÃ´ng cÃ³ thao tÃ¡c nÃ y", "khÃ´ng cÃ³ tÃ i nguyÃªn nÃ y")):
-        return "\nGá»¢I Ã API: endpoint vá»«a gá»i khÃ´ng tá»“n táº¡i/chÆ°a há»— trá»£ â€” dá»«ng Ä‘oÃ¡n Ä‘Æ°á»ng dáº«n REST; kiá»ƒm tra `discover_write_endpoints`/`http_forms` hoáº·c handler trong JS trÆ°á»›c khi ghi."
+        return f"\nGỢI Ý `vnpt_kit`: hàm có sẵn (tự sinh từ mã nguồn) gồm {_vnpt_kit_api_summary()}."
+    if any(k in cl for k in ("status=501", "không có thao tác này", "không có tài nguyên này")):
+        return "\nGỢI Ý API: endpoint vừa gọi không tồn tại/chưa hỗ trợ — dừng đoán đường dẫn REST; kiểm tra `discover_write_endpoints`/`http_forms` hoặc handler trong JS trước khi ghi."
     if "[vnpt_kit warn]" in cl and re.search(r"status(?:_code)?\s*[=:]\s*(?:400|404)\b", cl):
-        return "\nGá»¢I Ã HTTP 400/404: kiá»ƒm tra URL hÃ nh Ä‘á»™ng vÃ  trÆ°á»ng báº¯t buá»™c/CSRF trá»±c tiáº¿p tá»« HTML tháº­t qua `http_forms(html)` hoáº·c `discover_write_endpoints(html)` thay vÃ¬ Ä‘oÃ¡n URL REST."
+        return "\nGỢI Ý HTTP 400/404: kiểm tra URL hành động và trường bắt buộc/CSRF trực tiếp từ HTML thật qua `http_forms(html)` hoặc `discover_write_endpoints(html)` thay vì đoán URL REST."
     return ""
 
 
@@ -189,14 +189,14 @@ def _timeout_hint(cmd: str, rc: int) -> str:
     cmd_l = cmd.lower()
     if any(kw in cmd_l for kw in PDF_EXTRACT_KEYWORDS):
         return (
-            "\nGá»¢I Ã TIMEOUT PDF: Tá»‡p PDF bá»‹ treo khi trÃ­ch text (cÃ³ thá»ƒ quÃ¡ náº·ng hoáº·c lá»—i cáº¥u trÃºc). "
-            "Dá»ªNG thá»­ láº¡i `pdftotext`/`pypdf`/`pdfplumber`; hÃ£y kiá»ƒm tra kÃ­ch thÆ°á»›c báº±ng `ls -lh`, "
-            "sau Ä‘Ã³ thá»­ `pdftoppm -f 1 -l 3 -r 100` + `view_image` hoáº·c chuyá»ƒn sang pháº§n dá»¯ liá»‡u khÃ¡c."
+            "\nGỢI Ý TIMEOUT PDF: Tệp PDF bị treo khi trích text (có thể quá nặng hoặc lỗi cấu trúc). "
+            "DỪNG thử lại `pdftotext`/`pypdf`/`pdfplumber`; hãy kiểm tra kích thước bằng `ls -lh`, "
+            "sau đó thử `pdftoppm -f 1 -l 3 -r 100` + `view_image` hoặc chuyển sang phần dữ liệu khác."
         )
     if any(kw in cmd_l for kw in MUTATION_KEYWORDS):
         return (
-            "\nCáº¢NH BÃO TIMEOUT POST/GHI: Lá»‡nh ghi dá»¯ liá»‡u bá»‹ quÃ¡ giá» â€” cÃ³ thá»ƒ mÃ¡y chá»§ ÄÃƒ xá»­ lÃ½ xong hoáº·c Ä‘ang ngháº½n. "
-            "HÃƒY kiá»ƒm tra láº¡i danh sÃ¡ch/tráº¡ng thÃ¡i báº±ng GET trÆ°á»›c khi gá»­i láº¡i Ä‘á»ƒ trÃ¡nh táº¡o trÃ¹ng."
+            "\nCẢNH BÁO TIMEOUT POST/GHI: Lệnh ghi dữ liệu bị quá giờ — có thể máy chủ ĐÃ xử lý xong hoặc đang nghẽn. "
+            "HÃY kiểm tra lại danh sách/trạng thái bằng GET trước khi gửi lại để tránh tạo trùng."
         )
     return ""
 
@@ -213,8 +213,6 @@ def _mutation_fingerprint(cmd: str) -> str | None:
     m_method = HTTP_METHOD_RE.search(cmd)
     data_parts = [next(g for g in m.groups() if g is not None) for m in CURL_DATA_RE.finditer(cmd)]
     if not m_method and not data_parts:
-        return None
-    if any(part.strip().startswith("$") or part.strip().startswith("@") for part in data_parts):
         return None
     # Bypass duplicate fingerprint when payload is a dynamic shell variable or @file reference.
     if any(part.strip().startswith("$") or part.strip().startswith("@") for part in data_parts):
@@ -274,17 +272,17 @@ def _checkpoint_prompt(
 ) -> str | None:
     if is_gui:
         return (
-            f"[RÃ€ SOÃT GUI BÆ¯á»šC {step_idx}/{MAX_STEPS}] áº¢nh cÅ© Ä‘Ã£ Ä‘Æ°á»£c rÃºt gá»n. HÃ£y xem láº¡i áº£nh má»›i nháº¥t, "
-            "Ä‘á»‘i chiáº¿u má»¥c `GUI khÃ´ng Ä‘á»•i/láº·p` vÃ  `[TÃ³m táº¯t Ä‘Ã£ lÃ m]` á»Ÿ cuá»‘i prompt Ä‘á»ƒ KHÃ”NG láº·p láº¡i tá»a Ä‘á»™/phÃ­m cÅ©; "
-            'lÆ°u ngay cÃ¡c mÃ£ phiáº¿u/sá»‘ liá»‡u Ä‘Ã£ Ä‘á»c vÃ  tráº¡ng thÃ¡i Ä‘Ã£ xá»­ lÃ½ báº±ng `pin_fact(key="gui_state", ...)` trÆ°á»›c khi tiáº¿p tá»¥c.'
+            f"[RÀ SOÁT GUI BƯỚC {step_idx}/{MAX_STEPS}] Ảnh cũ đã được rút gọn. Hãy xem lại ảnh mới nhất, "
+            "đối chiếu mục `GUI không đổi/lặp` và `[Tóm tắt đã làm]` ở cuối prompt để KHÔNG lặp lại tọa độ/phím cũ; "
+            'lưu ngay các mã phiếu/số liệu đã đọc và trạng thái đã xử lý bằng `pin_fact(key="gui_state", ...)` trước khi tiếp tục.'
         )
     if has_mutations:
         return None
-    if "NO_OUTPUT_DIR" in out_check or "(rá»—ng)" in out_check:
+    if "NO_OUTPUT_DIR" in out_check or "(rỗng)" in out_check:
         return (
-            f"[RÃ€ SOÃT BÆ¯á»šC {step_idx}/{MAX_STEPS}] ChÆ°a cÃ³ tá»‡p Ä‘áº§u ra trong `/app/output/` "
-            "vÃ  chÆ°a cÃ³ thao tÃ¡c ghi dá»¯ liá»‡u thÃ nh cÃ´ng. HÃ£y tá»•ng há»£p dá»¯ liá»‡u Ä‘Ã£ cÃ³, "
-            "bá» qua nhÃ¡nh phá»¥ vÃ  chá»‘t phÆ°Æ¡ng Ã¡n hoÃ n thÃ nh trong 15 bÆ°á»›c tá»›i."
+            f"[RÀ SOÁT BƯỚC {step_idx}/{MAX_STEPS}] Chưa có tệp đầu ra trong `/app/output/` "
+            "và chưa có thao tác ghi dữ liệu thành công. Hãy tổng hợp dữ liệu đã có, "
+            "bỏ qua nhánh phụ và chốt phương án hoàn thành trong 15 bước tới."
         )
     return None
 
@@ -313,13 +311,13 @@ def _format_transcript_entry(step_idx: int, fn_name: str, args: dict[str, Any], 
         if k == "content" and isinstance(v, str) and len(v) > 240:
             compact_args[k] = f"<{len(v)} chars>"
         elif isinstance(v, str) and len(v) > 400:
-            compact_args[k] = v[:400] + "â€¦"
+            compact_args[k] = v[:400] + "…"
         else:
             compact_args[k] = v
     out_clip = (
         result_text
         if len(result_text) <= 8000
-        else f"{result_text[:8000]} (Ä‘Ã£ cáº¯t 8000/{len(result_text)} kÃ½ tá»±)"
+        else f"{result_text[:8000]} (đã cắt 8000/{len(result_text)} ký tự)"
     )
     return json.dumps(
         {"step": step_idx, "tool": fn_name, "args": compact_args, "out": out_clip},
@@ -420,8 +418,8 @@ def _is_raw_session_curl_command(cmd: str) -> bool:
 
 def _raw_session_curl_hint() -> str:
     return (
-        "CHáº¶N `curl` dÃ¹ng sai cookie jar: `/app/.session` lÃ  raw `Cookie:` header, khÃ´ng pháº£i Netscape cookie jar. "
-        "HÃ£y dÃ¹ng `curl -H \"Cookie: $(cat /app/.session)\"` hoáº·c "
+        "CHẶN `curl` dùng sai cookie jar: `/app/.session` là raw `Cookie:` header, không phải Netscape cookie jar. "
+        "Hãy dùng `curl -H \"Cookie: $(cat /app/.session)\"` hoặc "
         "`vnpt_kit.HttpSession.from_session_file('/app/.session')`."
     )
 
@@ -436,22 +434,21 @@ def _check_bash_guards(
     """Return (blocked_message, mutation_fp) for run_bash / run_parallel / start_job."""
     if _is_raw_session_curl_command(cmd):
         return _raw_session_curl_hint(), None
-    scan = _strip_shell_comments_and_quotes(cmd)
-    if X11_KILL_RE.search(scan):
+    if X11_KILL_RE.search(cmd):
         return (
-            "CHáº¶N Táº®T Xvfb / XÃ“A LOCK X11: giáº¿t `Xvfb` hoáº·c xÃ³a `/tmp/.X*-lock` sáº½ lÃ m cháº¿t á»©ng dá»¥ng GUI Ä‘ang cháº¡y. "
-            "HÃ£y giá»¯ nguyÃªn `DISPLAY` vÃ  dÃ¹ng `x11_gui` trá»±c tiáº¿p (hoáº·c `xdotool getactivewindow`).",
+            "CHẶN TẮT Xvfb / XÓA LOCK X11: giết `Xvfb` hoặc xóa `/tmp/.X*-lock` sẽ làm chết ứng dụng GUI đang chạy. "
+            "Hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp (hoặc `xdotool getactivewindow`).",
             None,
         )
-    if OVERFLOW_CAT_RE.search(scan):
-        return "CHáº¶N Láº¶P `cat /tmp/work/outputs/cmd_*.txt`: hÃ£y dÃ¹ng `read_file` kÃ¨m `start_line`/`query`.", None
+    if OVERFLOW_CAT_RE.search(cmd):
+        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt`: hãy dùng `read_file` kèm `start_line`/`query`.", None
     if _should_block_pdf_retry(cmd, failed_pdf_paths, global_pdf_tripped):
-        return "CHáº¶N Cá»¨NG THá»¬ Láº I PDF Bá»Š TREO: hÃ£y dÃ¹ng `read_file` trÃªn file PDF Ä‘á»ƒ tá»± chuyá»ƒn OCR.", None
+        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO: hãy dùng `read_file` trên file PDF để tự chuyển OCR.", None
     mut_fp = _mutation_fingerprint_v4(cmd)
     if mut_fp and mut_fp in completed_mutation_fps:
-        return "CHáº¶N Gá»¬I TRÃ™NG THAO TÃC GHI: phÆ°Æ¡ng thá»©c/URL/dá»¯ liá»‡u trÃ¹ng thao tÃ¡c Ä‘Ã£ thÃ nh cÃ´ng trÆ°á»›c Ä‘Ã³.", mut_fp
+        return "CHẶN GỬI TRÙNG THAO TÁC GHI: phương thức/URL/dữ liệu trùng thao tác đã thành công trước đó.", mut_fp
     if mut_fp and mut_fp in uncertain_mutation_fps:
-        return "CHáº¶N Gá»¬I Láº I SAU TIMEOUT: hÃ£y cháº¡y `GET` kiá»ƒm tra tráº¡ng thÃ¡i trÆ°á»›c khi gá»­i láº¡i.", mut_fp
+        return "CHẶN GỬI LẠI SAU TIMEOUT: hãy chạy `GET` kiểm tra trạng thái trước khi gửi lại.", mut_fp
     return None, mut_fp
 
 
@@ -461,18 +458,17 @@ def _check_python_guards(
     global_pdf_tripped: bool,
 ) -> str | None:
     """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
-    code_scan = "\n".join(line for line in (code or "").splitlines() if not line.strip().startswith("#"))
     if _is_raw_session_curl_command(code):
         return _raw_session_curl_hint()
-    if X11_KILL_RE.search(code_scan):
+    if X11_KILL_RE.search(code):
         return (
-            "CHáº¶N Táº®T Xvfb / XÃ“A LOCK X11 TRONG PYTHON: khÃ´ng gá»i `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xÃ³a `/tmp/.X*-lock` "
-            "â€” hÃ£y giá»¯ nguyÃªn `DISPLAY` vÃ  dÃ¹ng `x11_gui` trá»±c tiáº¿p."
+            "CHẶN TẮT Xvfb / XÓA LOCK X11 TRONG PYTHON: không gọi `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` "
+            "— hãy giữ nguyên `DISPLAY` và dùng `x11_gui` trực tiếp."
         )
-    if OVERFLOW_CAT_RE.search(code_scan):
-        return "CHáº¶N Láº¶P `cat /tmp/work/outputs/cmd_*.txt` trong Python: hÃ£y dÃ¹ng `read_file` kÃ¨m `start_line`/`query` hoáº·c má»Ÿ tá»‡p cÃ³ lá»c dÃ²ng."
+    if OVERFLOW_CAT_RE.search(code):
+        return "CHẶN LẶP `cat /tmp/work/outputs/cmd_*.txt` trong Python: hãy dùng `read_file` kèm `start_line`/`query` hoặc mở tệp có lọc dòng."
     if _should_block_pdf_retry(code, failed_pdf_paths, global_pdf_tripped):
-        return "CHáº¶N Cá»¨NG THá»¬ Láº I PDF Bá»Š TREO TRONG PYTHON: file PDF nÃ y tá»«ng treo (rc=124). HÃ£y dÃ¹ng `extract_vision` Ä‘á»ƒ OCR trá»±c tiáº¿p."
+        return "CHẶN CỨNG THỬ LẠI PDF BỊ TREO TRONG PYTHON: file PDF này từng treo (rc=124). Hãy dùng `extract_vision` để OCR trực tiếp."
     return None
 
 
@@ -482,7 +478,7 @@ def _result_gist(text: str, limit: int = 48) -> str:
     if lines and lines[0].startswith("exit_code=") and len(lines) > 1:
         lines = lines[1:]
     s = re.sub(r"\s+", " ", " | ".join(lines[:2])).strip()
-    return (s[:limit - 1] + "â€¦") if len(s) > limit else s
+    return (s[:limit - 1] + "…") if len(s) > limit else s
 
 
 def _is_truncated_v4(finish_reason: str | None, fn_name: str, args: dict[str, Any]) -> bool:
@@ -528,7 +524,7 @@ def format_mutation_receipts(raw_jsonl: str, limit: int = 8) -> str:
             rows.append(obj)
     if not rows:
         return ""
-    lines = ["[BIÃŠN LAI GHI Dá»® LIá»†U Gáº¦N NHáº¤T]"]
+    lines = ["[BIÊN LAI GHI DỮ LIỆU GẦN NHẤT]"]
     for rec in rows[-max(1, limit):]:
         step = rec.get("step", "?")
         method = str(rec.get("method") or rec.get("op") or "WRITE").upper()
@@ -582,34 +578,9 @@ def check_exec_python_idempotency(
         warned_hashes.add(code_hash)
         return (
             code_hash,
-            "Cáº¢NH BÃO IDEMPOTENCY (cháº·n má»m 1 láº§n): script `exec_python` nÃ y trÃ¹ng há»‡t mÃ£ láº§n cháº¡y trÆ°á»›c "
-            "Ä‘Ã£ ghi HTTP 2xx vÃ o `/tmp/work/writes.jsonl`. HÃ£y kiá»ƒm tra `/tmp/work/writes.jsonl` hoáº·c read-back "
-            "trÆ°á»›c khi gá»­i láº¡i Ä‘á»ƒ trÃ¡nh ghi trÃ¹ng; náº¿u cháº¯c cháº¯n cáº§n cháº¡y láº¡i, gá»i láº¡i láº§n ná»¯a hoáº·c sá»­a script.",
+            "CẢNH BÁO IDEMPOTENCY (chặn mềm 1 lần): script `exec_python` này trùng hệt mã lần chạy trước "
+            "đã ghi HTTP 2xx vào `/tmp/work/writes.jsonl`. Hãy kiểm tra `/tmp/work/writes.jsonl` hoặc read-back "
+            "trước khi gửi lại để tránh ghi trùng; nếu chắc chắn cần chạy lại, gọi lại lần nữa hoặc sửa script.",
         )
     return code_hash, None
 
-
-
-def _strip_shell_comments_and_quotes(cmd):
-    out = []
-    i = 0
-    n = len(cmd or "")
-    quote = ""
-    while i < n:
-        ch = cmd[i]
-        if quote:
-            if ch == quote:
-                quote = ""
-            i += 1
-            continue
-        if ch in ("'", '"'):
-            quote = ch
-            i += 1
-            continue
-        if ch == "#":
-            while i < n and cmd[i] != chr(10):
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
