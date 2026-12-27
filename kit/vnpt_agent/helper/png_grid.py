@@ -429,7 +429,7 @@ def crop_png_region(
     w: int,
     h: int,
 ) -> tuple[bytes, tuple[int, int, int, int], bool]:
-    """Crop a 1:1 native-resolution region `(x, y, w, h)` from PNG bytes with safe bounds clamping.
+    """Crop a 1:1 native-resolution region, rejecting crops narrower than 28 pixels.
 
     Returns `(cropped_png_bytes, (x0, y0, x1, y1), ok)`.
     """
@@ -440,10 +440,14 @@ def crop_png_region(
             iw, ih = im.size
             if iw <= 0 or ih <= 0:
                 return png_bytes, (0, 0, 0, 0), False
+            if int(x) >= iw or int(y) >= ih:
+                return png_bytes, (0, 0, 0, 0), False
             x0 = max(0, min(iw - 1, int(x)))
             y0 = max(0, min(ih - 1, int(y)))
             x1 = max(x0 + 1, min(iw, int(x) + int(w)))
             y1 = max(y0 + 1, min(ih, int(y) + int(h)))
+            if x1 - x0 < 28 or y1 - y0 < 28:
+                return png_bytes, (0, 0, 0, 0), False
             buf = io.BytesIO()
             im.crop((x0, y0, x1, y1)).save(buf, format="PNG", compress_level=1)
             return buf.getvalue(), (x0, y0, x1, y1), True
