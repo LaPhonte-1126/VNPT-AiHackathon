@@ -405,15 +405,7 @@ async def extract_vision_batch(
             )
         return None
 
-    async def _store_ocr_result(
-        label: str,
-        ckey: tuple[str, int, int, bool, str],
-        content: str,
-        pt: int,
-        ct: int,
-        used_is_pro: bool,
-        used_tier: str,
-    ) -> tuple[str, int, int, bool, str, str]:
+    async def _store_ocr_result(label: str, ckey: tuple[str, int, int, bool, str], content: str, pt: int, ct: int, used_is_pro: bool, used_tier: str) -> tuple[str, int, int, bool, str, str]:
         f_key = (ckey[0], ckey[1], ckey[2])
         ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
         saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
@@ -436,6 +428,39 @@ async def extract_vision_batch(
         save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
         return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True, "ok", ""
 
+    def _image_read_error(label: str, info: str) -> str:
+        return f"=== {label} ===\n(Lỗi đọc ảnh: {info})"
+
+    def _vision_kwargs(model: str, content: list[dict[str, Any]], *, max_tokens: int) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0, "stream": False, "max_tokens": max_tokens}
+        if "pro" not in model.lower():
+            kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        return kwargs
+
+    async def _run_vision_request(client: AsyncOpenAI, *, kwargs: dict[str, Any], timeout_base_sec: float, remaining_sec: float, t_vis_start: float, attempts: int = 3, retry_5xx: bool = True) -> tuple[Any | None, str, bool]:
+        last_err, saw_rate_limited = "", False
+        for attempt in range(attempts):
+            rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+            try:
+                return await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=min(timeout_base_sec, rem_try)), "", saw_rate_limited
+            except Exception as exc:
+                last_err = f"{type(exc).__name__}: {exc}"
+                is_rl = isinstance(exc, RateLimitError) or (isinstance(exc, APIStatusError) and exc.status_code == 429) or "429" in last_err
+                if is_rl:
+                    saw_rate_limited = True
+                    if attempt < attempts - 1:
+                        delay = _rate_limit_delay_sec(attempt)
+                        if rem_try >= delay + 30.0:
+                            await asyncio.sleep(delay)
+                            continue
+                    break
+                is_5xx = isinstance(exc, InternalServerError) or (isinstance(exc, APIStatusError) and exc.status_code in (500, 502, 503, 504))
+                if retry_5xx and is_5xx and attempt < attempts - 1 and rem_try >= 45.0:
+                    await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
+                    continue
+                break
+        return None, last_err, saw_rate_limited
+
     async def _ocr_one(
         label: str,
         img_path: str,
@@ -454,131 +479,91 @@ async def extract_vision_batch(
             batch_reocr_too_broad = len(paths) > 1 or remaining_sec < 240.0
             is_clean_full = len(prev_txt.strip()) >= 120 and "[mờ]" not in prev_txt.lower() and "[nghi ngờ dấu]" not in prev_txt.lower()
             if prev_reocr >= 1 or (is_clean_full and batch_reocr_too_broad):
-                preview = prev_txt[:1500] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(prev_txt) > 1500 else "")
-                if prev_reocr >= 1:
-                    reason = "đã đạt giới hạn re-OCR (1 lần/ảnh)"
-                elif len(paths) > 1:
-                    reason = "chỉ cho phép force_reocr=True từng ảnh đơn lẻ khi nghi sai số/dấu, không re-OCR cả lô"
-                else:
-                    reason = "không đủ thời gian (<240s) để re-OCR ảnh đã có bản v-pro"
-                return (
-                    f"=== {label} (CHẶN RE-OCR LẶP: {reason}; dùng bản lưu tại {saved_p}) ===\n{preview}",
-                    0,
-                    0,
-                    True,
-                    "ok",
-                    "cache",
-                )
+                preview = prev_txt[:1500] + ("\n...[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(prev_txt) > 1500 else "")
+                reason = "đã đạt giới hạn re-OCR (1 lần/ảnh)" if prev_reocr >= 1 else ("chỉ cho phép force_reocr=True từng ảnh đơn lẻ khi nghi sai số/dấu, không re-OCR cả lô" if len(paths) > 1 else "không đủ thời gian (<240s) để re-OCR ảnh đã có bản v-pro")
+                return (f"=== {label} (CHẶN RE-OCR LẶP: {reason}; dùng bản lưu tại {saved_p}) ===\n{preview}", 0, 0, True, "ok", "cache")
         async with sem:
             use_high_res = high_precision or bool(model_override and "pro" in model_override.lower())
             data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if use_high_res else 1400)
             if not data_url:
-                return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False, "failed", "error:image_read"
+                return _image_read_error(label, info), 0, 0, False, "failed", "error:image_read"
             candidates = [model_override or vision_model]
             if model_override is None and models.get("swift") and models["swift"] != vision_model:
                 candidates.append(models["swift"])
             last_err = ""
             saw_rate_limited = False
             for cand_m in candidates:
-                kwargs: dict[str, Any] = {
-                    "model": cand_m,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": base_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        }
-                    ],
-                    "temperature": 0,
-                    "stream": False,
-                    "max_tokens": 3072,
-                }
-                if "pro" not in cand_m.lower():
-                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                for att_v in range(3):
-                    rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                kwargs = _vision_kwargs(
+                    cand_m,
+                    [{"type": "text", "text": base_prompt}, {"type": "image_url", "image_url": {"url": data_url}}],
+                    max_tokens=3072,
+                )
+                resp, err, rl = await _run_vision_request(
+                    client,
+                    kwargs=kwargs,
+                    timeout_base_sec=40.0 if "pro" in cand_m.lower() else 30.0,
+                    remaining_sec=remaining_sec,
+                    t_vis_start=t_vis_start,
+                    attempts=3,
+                    retry_5xx=True,
+                )
+                if err:
+                    last_err = err
+                if rl:
+                    saw_rate_limited = True
+                if resp is None:
+                    continue
+                content = strip_ocr_chatter((resp.choices[0].message.content or "").strip()) or "(Trống)"
+                usage = getattr(resp, "usage", None)
+                pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                used_is_pro = "pro" in cand_m.lower()
+                used_tier = "v-pro" if used_is_pro else "v-swift"
+                if (
+                    not used_is_pro
+                    and models.get("pro")
+                    and models["pro"] != cand_m
+                    and is_uncertain_ocr(content)
+                    and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
+                ):
                     try:
-                        resp = await asyncio.wait_for(
-                            client.chat.completions.create(**kwargs),
-                            timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
+                        hi_url, _ = await agent._read_image_data_url(env, img_path, max_dim=1800)
+                        esc_url = hi_url or data_url
+                        esc_kwargs = _vision_kwargs(
+                            models["pro"],
+                            [{"type": "text", "text": base_prompt}, {"type": "image_url", "image_url": {"url": esc_url}}],
+                            max_tokens=3072,
                         )
-                        content = strip_ocr_chatter((resp.choices[0].message.content or "").strip()) or "(Trống)"
-                        usage = getattr(resp, "usage", None)
-                        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-                        ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                        used_is_pro = "pro" in cand_m.lower()
-                        used_tier = "v-pro" if used_is_pro else "v-swift"
-                        if (
-                            not used_is_pro
-                            and models.get("pro")
-                            and models["pro"] != cand_m
-                            and is_uncertain_ocr(content)
-                            and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
-                        ):
-                            try:
-                                hi_url, _ = await agent._read_image_data_url(env, img_path, max_dim=1800)
-                                esc_url = hi_url or data_url
-                                esc_kwargs = {
-                                    "model": models["pro"],
-                                    "messages": [
-                                        {
-                                            "role": "user",
-                                            "content": [
-                                                {"type": "text", "text": base_prompt},
-                                                {"type": "image_url", "image_url": {"url": esc_url}},
-                                            ],
-                                        }
-                                    ],
-                                    "temperature": 0,
-                                    "stream": False,
-                                    "max_tokens": 3072,
-                                }
-                                esc_rem = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                                esc_resp = await asyncio.wait_for(
-                                    client.chat.completions.create(**esc_kwargs),
-                                    timeout=min(40.0, esc_rem),
-                                )
-                                esc_txt = strip_ocr_chatter((esc_resp.choices[0].message.content or "").strip())
-                                esc_usage = getattr(esc_resp, "usage", None)
-                                pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
-                                ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
-                                if esc_txt and esc_txt != "(Trống)":
-                                    content = esc_txt
-                                    used_is_pro = True
-                                    used_tier = "v-pro (auto)"
-                            except Exception as esc_exc:
-                                esc_rl = (
-                                    isinstance(esc_exc, RateLimitError)
-                                    or (isinstance(esc_exc, APIStatusError) and esc_exc.status_code == 429)
-                                    or "429" in str(esc_exc)
-                                )
-                                esc_tag = "rate_limited:429" if esc_rl else type(esc_exc).__name__
-                                used_tier = f"{used_tier} [pro-esc:{esc_tag}]"
-                        return await _store_ocr_result(label, ckey, content, pt, ct, used_is_pro, used_tier)
-                    except Exception as exc:
-                        last_err = f"{type(exc).__name__}: {exc}"
-                        is_rl = (
-                            isinstance(exc, RateLimitError)
-                            or (isinstance(exc, APIStatusError) and exc.status_code == 429)
-                            or "429" in last_err
+                        esc_resp, esc_err, esc_rl = await _run_vision_request(
+                            client,
+                            kwargs=esc_kwargs,
+                            timeout_base_sec=40.0,
+                            remaining_sec=remaining_sec,
+                            t_vis_start=t_vis_start,
+                            attempts=1,
+                            retry_5xx=False,
                         )
-                        if is_rl:
-                            saw_rate_limited = True
-                            if att_v < 2:
-                                delay = _rate_limit_delay_sec(att_v)
-                                if rem_try >= delay + 30.0:
-                                    await asyncio.sleep(delay)
-                                    continue
-                            break
-                        is_5xx = isinstance(exc, InternalServerError) or (
-                            isinstance(exc, APIStatusError) and exc.status_code in (500, 502, 503, 504)
+                        if esc_resp is not None:
+                            esc_txt = strip_ocr_chatter((esc_resp.choices[0].message.content or "").strip())
+                            esc_usage = getattr(esc_resp, "usage", None)
+                            pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
+                            ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
+                            if esc_txt and esc_txt != "(Trống)":
+                                content = esc_txt
+                                used_is_pro = True
+                                used_tier = "v-pro (auto)"
+                        elif esc_err:
+                            esc_tag = "rate_limited:429" if esc_rl else (esc_err.split(":", 1)[0] or "error:vision")
+                            used_tier = f"{used_tier} [pro-esc:{esc_tag}]"
+                    except Exception as esc_exc:
+                        esc_rl = (
+                            isinstance(esc_exc, RateLimitError)
+                            or (isinstance(esc_exc, APIStatusError) and esc_exc.status_code == 429)
+                            or "429" in str(esc_exc)
                         )
-                        if is_5xx and att_v < 2 and rem_try >= 45.0:
-                            await asyncio.sleep(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)] + random.uniform(0.25, 1.0))
-                            continue
-                        break
+                        esc_tag = "rate_limited:429" if esc_rl else type(esc_exc).__name__
+                        used_tier = f"{used_tier} [pro-esc:{esc_tag}]"
+                return await _store_ocr_result(label, ckey, content, pt, ct, used_is_pro, used_tier)
             reason = "rate_limited:429" if last_err and saw_rate_limited else (
                 "timeout" if "TimeoutError" in last_err or "timed out" in last_err.lower() else "error:vision"
             )
@@ -600,7 +585,7 @@ async def extract_vision_batch(
                     if not isinstance(read_result, Exception):
                         raise read_result
                     results_by_index[chunk_index] = (
-                        f"=== {label} ===\n(Lỗi đọc ảnh: {read_result})", 0, 0, False, "failed", "error:image_read"
+                        _image_read_error(label, str(read_result)), 0, 0, False, "failed", "error:image_read"
                     )
                     continue
                 data_url, _info = read_result
@@ -608,7 +593,7 @@ async def extract_vision_batch(
                     valid.append((chunk_index, item, data_url))
                 else:
                     results_by_index[chunk_index] = (
-                        f"=== {label} ===\n(Lỗi đọc ảnh: {_info})", 0, 0, False, "failed", "error:image_read"
+                        _image_read_error(label, _info), 0, 0, False, "failed", "error:image_read"
                     )
 
             parsed: list[str | None] | None = None
@@ -620,53 +605,28 @@ async def extract_vision_batch(
                     "Có nhiều ảnh đính kèm theo thứ tự. Trích xuất riêng từng ảnh theo ánh xạ sau:\n"
                     + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
                     + "\nChỉ xuất nội dung theo thứ tự; mỗi nội dung bắt đầu bằng marker tương ứng trên một dòng riêng."
-                    + "\nKhông viết lời chào, giải thích hoặc nội dung nào trước marker đầu tiên hay sau tài liệu cuối."
+                    + "\nKhông viết lại chào, giải thích hoặc nội dung nào trước marker đầu tiên hay sau tài liệu cuối."
                 )
                 packed_content: list[dict[str, Any]] = [{"type": "text", "text": pack_prompt}]
-                packed_content.extend(
-                    {"type": "image_url", "image_url": {"url": data_url}}
-                    for _, _, data_url in valid
+                packed_content.extend({"type": "image_url", "image_url": {"url": data_url}} for _, _, data_url in valid)
+                kwargs = _vision_kwargs(vision_model, packed_content, max_tokens=min(8192, 2048 * len(valid)))
+                resp, err, rl = await _run_vision_request(
+                    client,
+                    kwargs=kwargs,
+                    timeout_base_sec=45.0 if "pro" in vision_model.lower() else 35.0,
+                    remaining_sec=remaining_sec,
+                    t_vis_start=t_vis_start,
+                    attempts=2,
+                    retry_5xx=False,
                 )
-                kwargs: dict[str, Any] = {
-                    "model": vision_model,
-                    "messages": [{"role": "user", "content": packed_content}],
-                    "temperature": 0,
-                    "stream": False,
-                    "max_tokens": min(8192, 2048 * len(valid)),
-                }
-                if "pro" not in vision_model.lower():
-                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-                for pack_attempt in range(2):
-                    rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
-                    try:
-                        resp = await asyncio.wait_for(
-                            client.chat.completions.create(**kwargs),
-                            timeout=min(45.0 if "pro" in vision_model.lower() else 35.0, rem_try),
-                        )
-                        raw_content = resp.choices[0].message.content or ""
-                        parsed = _parse_packed_ocr_response(raw_content, len(valid))
-                        usage = getattr(resp, "usage", None)
-                        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-                        ct = int(getattr(usage, "completion_tokens", 0) or 0)
-                        rate_limited_error = ""
-                        break
-                    except Exception as exc:
-                        is_rl = (
-                            isinstance(exc, RateLimitError)
-                            or (isinstance(exc, APIStatusError) and exc.status_code == 429)
-                            or "429" in str(exc)
-                        )
-                        if not is_rl:
-                            parsed = None
-                            rate_limited_error = ""
-                            break
-                        rate_limited_error = f"{type(exc).__name__}: {exc}"
-                        if pack_attempt == 0:
-                            delay = _rate_limit_delay_sec(pack_attempt)
-                            if rem_try >= delay + 30.0:
-                                await asyncio.sleep(delay)
-                                continue
-                        break
+                if resp is not None:
+                    raw_content = resp.choices[0].message.content or ""
+                    parsed = _parse_packed_ocr_response(raw_content, len(valid))
+                    usage = getattr(resp, "usage", None)
+                    pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                elif rl:
+                    rate_limited_error = err
 
         fallback_indices: list[int] = []
         token_shares: dict[int, tuple[int, int]] = {}
@@ -717,10 +677,7 @@ async def extract_vision_batch(
             fallback_indices = [chunk_index for chunk_index, _item, _data_url in valid]
 
         fallback_results = await asyncio.gather(
-            *(
-                _ocr_one(chunk[i][0], chunk[i][1], chunk[i][2])
-                for i in fallback_indices
-            )
+            *(_ocr_one(chunk[i][0], chunk[i][1], chunk[i][2]) for i in fallback_indices)
         )
         for chunk_index, result in zip(fallback_indices, fallback_results):
             extra_pt, extra_ct = token_shares.get(chunk_index, (0, 0))
