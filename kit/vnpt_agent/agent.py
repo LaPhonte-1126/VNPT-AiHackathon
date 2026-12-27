@@ -261,7 +261,8 @@ class VNPTBuilderAgent(BaseAgent):
                 route = llm.RouteState(step, "pro" if os.environ.get("VNPT_ROUTE_MODE") == "pro" else "balanced",
                                        last_tool, has_image, recent_errors, pro_turns,
                                        24, ctx.remaining_sec, after_ocr, after_pin, verify_now,
-                                       cooldown_until=cooldown_until)
+                                       cooldown_until=cooldown_until,
+                                       repeated_action=ctx.repeated_action)
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
@@ -332,6 +333,7 @@ class VNPTBuilderAgent(BaseAgent):
                 step_after_pin = False
                 step_after_ocr = False
                 step_has_image = False
+                step_repeated = False
                 for call in raw_calls:
                     fn = call.function.name if hasattr(call, "function") else call["function"]["name"]
                     raw_args = call.function.arguments if hasattr(call, "function") else call["function"]["arguments"]
@@ -344,6 +346,8 @@ class VNPTBuilderAgent(BaseAgent):
                         continue
                     prev_writes = state.writes_2xx
                     result = await dispatch_tool(fn, args, ctx)
+                    if fn != "pin_fact":
+                        step_repeated = step_repeated or ctx.repeated_action
                     tool_calls.append({"name": fn, "arguments": args})
                     observations.append({"tool": fn, "ok": result.ok, "text": result.text[:2000]})
                     history.append(format_history_line(step, "tool", result.text))
@@ -395,6 +399,7 @@ class VNPTBuilderAgent(BaseAgent):
                                                    "effort": actual_effort, "reason": reason, "timed_out": timed_out})
                         await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                         return
+                ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
                 after_pin = step_after_pin
                 has_image = step_has_image

@@ -59,6 +59,7 @@ class RouteState:
     after_ocr: bool = False
     after_pin: bool = False
     verify_now: bool = False
+    repeated_action: bool = False
     cooldown_until: dict[str, float] | None = None
 
 
@@ -89,7 +90,7 @@ def choose_model(
         chosen = models["pro"]
         effort = "medium"
         reason = "verification turn"
-    elif st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0:
+    elif st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0 and not st.repeated_action:
         if st.recent_errors < 2 and not st.has_image:
             chosen = models["swift"]
             effort = ""
@@ -98,10 +99,11 @@ def choose_model(
         chosen = models["pro"]
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
         reason = "step 1 or after pin"
-    elif st.has_image or st.recent_errors >= 1:
-        effort = "medium" if st.recent_errors >= 1 else "low"
+    elif st.has_image or st.recent_errors >= 1 or st.repeated_action:
         chosen = models["pro"]
-        reason = "image or error recovery"
+        effort = "medium" if st.recent_errors >= 1 or st.repeated_action else "low"
+        reason = ("repeated identical action" if st.repeated_action
+                  else ("image or error recovery" if st.has_image else "error recovery"))
     elif st.last_tool == "extract_vision" or st.after_ocr:
         if st.pro_turns < st.pro_turn_cap:
             chosen = models["pro"]

@@ -244,66 +244,103 @@ def compact_messages(
         "inserted_marker": 0,
     }
 
+    def base_protected_set(msgs: list[dict]) -> set[int]:
+        guarded: set[int] = set()
+        if len(msgs) > 0:
+            guarded.add(0)
+        if len(msgs) > 1:
+            guarded.add(1)
+        for index, message in enumerate(msgs):
+            text = _content_text(message)
+            low = text.lower()
+            if message.get("role") == "user" and (
+                "[skill:" in low or "[state card]" in low or "[pin" in low
+                or "pinned=" in low or "[tóm tắt ngữ cảnh cũ" in low
+            ):
+                guarded.add(index)
+            if message.get("role") == "tool" and len(text) <= protected_ocr_chars and "/tmp/work/ocr/" in text:
+                guarded.add(index)
+        return guarded
+
     turns = _identify_turns(result)
-    protected = set()
-    if len(result) > 0:
-        protected.add(0)
-    if len(result) > 1:
-        protected.add(1)
-    if keep_recent_turns > 0:
-        for turn in turns[-keep_recent_turns:]:
-            protected.update(turn)
+    base_protected = base_protected_set(result)
 
-    for index, message in enumerate(result):
-        text = _content_text(message)
-        low = text.lower()
-        if message.get("role") == "user" and (
-            "[skill:" in low or "[state card]" in low or "[pin" in low
-            or "pinned=" in low or "[tóm tắt ngữ cảnh cũ" in low
-        ):
-            protected.add(index)
-        if message.get("role") == "tool" and len(text) <= protected_ocr_chars and "/tmp/work/ocr/" in text:
-            protected.add(index)
+    removed_any = False
+    first_removed_index: int | None = None
+    preview_parts_all: list[str] = []
+    total_dropped_messages = 0
+    total_dropped_turns = 0
 
-    for index, message in enumerate(result):
-        if index not in protected and message.get("role") == "tool":
-            content = _content_text(message)
-            summary, changed = _summarize_tool_output(content)
-            if changed:
-                message["content"] = summary
-                stats["truncated_tool_outputs"] = int(stats["truncated_tool_outputs"]) + 1
-
-    if estimate_tokens(result, tools) > max_tokens:
-        dropped_indices = set()
-        dropped_turns = []
-        for turn in turns:
+    # Progressive stepdown of the recent window: keep_recent_turns -> 4 -> 2,
+    # never below 2 turns, never dropping 0/1/skill/state/pin/marker/small-OCR.
+    for keep in (keep_recent_turns, 4, 2):
+        if keep <= 0:
+            continue
+        turns = _identify_turns(result)
+        protected = set(base_protected_set(result))
+        if keep > 0:
+            for turn in turns[-keep:]:
+                protected.update(turn)
+        if estimate_tokens(result, tools) > max_tokens:
+            for index, message in enumerate(result):
+                if index in protected or message.get("role") != "tool":
+                    continue
+                content = _content_text(message)
+                summary, changed = _summarize_tool_output(content)
+                if changed:
+                    message["content"] = summary
+                    stats["truncated_tool_outputs"] = int(stats["truncated_tool_outputs"]) + 1
+        if estimate_tokens(result, tools) <= max_tokens:
+            break
+        dropped_indices: set[int] = set()
+        dropped_turns: list[list[int]] = []
+        while estimate_tokens(result, tools) > max_tokens:
             remaining = [m for i, m in enumerate(result) if i not in dropped_indices]
             if estimate_tokens(remaining, tools) <= max_tokens:
                 break
-            if any(i in protected for i in turn):
-                continue
-            dropped_indices.update(turn)
-            dropped_turns.append(turn)
+            found = None
+            for turn in turns:
+                if any(i in protected for i in turn):
+                    continue
+                if any(i in dropped_indices for i in turn):
+                    continue
+                found = turn
+                break
+            if found is None:
+                break
+            dropped_indices.update(found)
+            dropped_turns.append(found)
+        if not dropped_indices:
+            continue  # nothing droppable at this window; try a smaller one
+        preview_parts = []
+        for turn in dropped_turns:
+            for index in turn:
+                text = _content_text(result[index])
+                if text:
+                    preview_parts.append(text)
+        for index in sorted(dropped_indices, reverse=True):
+            del result[index]
+        if first_removed_index is None:
+            first_removed_index = min(dropped_indices)
+        preview_parts_all.extend(preview_parts)
+        total_dropped_messages += len(dropped_indices)
+        total_dropped_turns += len(dropped_turns)
+        removed_any = True
+        if estimate_tokens(result, tools) <= max_tokens:
+            break
 
-        if dropped_indices:
-            preview_parts = []
-            for turn in dropped_turns:
-                for index in turn:
-                    text = _content_text(result[index])
-                    if text:
-                        preview_parts.append(text)
-            preview = "\n".join(preview_parts)
-            if len(preview) > 10000:
-                preview = preview[:10000]
-            marker_index = min(dropped_indices)
-            result = [m for i, m in enumerate(result) if i not in dropped_indices]
-            marker = {"role": "user", "content":
-                      f"[ngữ cảnh cũ đã gọn {len(dropped_turns)} lượt; lịch sử đầy đủ tại /tmp/work/history.jsonl]"}
-            result.insert(min(marker_index, len(result)), marker)
-            stats["dropped_messages"] = len(dropped_indices)
-            stats["dropped_turns"] = len(dropped_turns)
-            stats["dropped_preview"] = preview
-            stats["inserted_marker"] = 1
+    if removed_any:
+        preview = "\n".join(preview_parts_all)
+        if len(preview) > 10000:
+            preview = preview[:10000]
+        insert_at = len(result) if first_removed_index is None else min(first_removed_index, len(result))
+        marker = {"role": "user", "content":
+                  f"[ngữ cảnh cũ đã gọn {total_dropped_turns} lượt; lịch sử đầy đủ tại /tmp/work/history.jsonl]"}
+        result.insert(insert_at, marker)
+        stats["dropped_messages"] = total_dropped_messages
+        stats["dropped_turns"] = total_dropped_turns
+        stats["dropped_preview"] = preview
+        stats["inserted_marker"] = 1
 
     stats["compacted_tokens"] = estimate_tokens(result, tools)
     return result, stats

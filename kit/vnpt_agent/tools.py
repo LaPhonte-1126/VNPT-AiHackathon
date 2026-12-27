@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import ast
+import hashlib
 import json
 import os
 import re
@@ -40,6 +41,8 @@ class RunCtx:
     saw_rate_limit: bool = False
     has_web: bool = False
     step: int = 0
+    last_action_sig: str = ""
+    repeated_action: bool = False
 
 
 @dataclass
@@ -467,6 +470,12 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
     if name != "pin_fact":
+        exact_sig = hashlib.sha1(json.dumps(
+            {"n": name, "a": args, "ok": result.ok,
+             "h": hashlib.sha1((result.text or "").encode("utf-8", "replace")).hexdigest()[:12]},
+            sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")).hexdigest()[:16]
+        ctx.repeated_action = bool(ctx.last_action_sig and ctx.last_action_sig == exact_sig)
+        ctx.last_action_sig = exact_sig
         target = _action_target(name, args)
         result_head = result.text.splitlines()[0][:70] if result.text else ""
         sig = f"{name}({'ok' if result.ok else 'err'}) [{target}] -> {result_head}"
