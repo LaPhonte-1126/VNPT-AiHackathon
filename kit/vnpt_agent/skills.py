@@ -3,12 +3,9 @@ from __future__ import annotations
 
 SKILL_KEYS: tuple[str, ...] = ("web_api", "files_vn", "ocr", "gui")
 
-_WEB_HINTS = ("http://", "https://", "api", "portal", "session", "web", "endpoint")
+_WEB_HINTS = ("http://", "https://")
 _FILE_EXTS = (".xlsx", ".xls", ".csv", ".docx", ".xml", ".json", ".log", ".txt", ".pdf")
-_FILE_WORDS = ("excel", "sheet", "công thức", "múi giờ", "timezone", "utc",
-               "nhật ký", "log", "mã hóa", "encoding")
 _OCR_EXTS = (".pdf", ".png", ".jpg", ".jpeg", ".webp", ".gif")
-_OCR_WORDS = (".pdf", "ocr", "scan", "chứng từ", "hóa đơn", "chữ ký", "con dấu", "ảnh")
 
 _SKILL_TEXTS: dict[str, str] = {
     "web_api": """\
@@ -57,9 +54,9 @@ def select_skills(*, has_web: bool, gui_backend: str, app_files: list[str], prob
     keys: list[str] = []
     if (has_web or web_hint) and not (gui_backend == "gui_api" and not strict_web):
         keys.append("web_api")
-    if any(str(f).lower().endswith(_FILE_EXTS) for f in app_files) or any(w in text for w in (_FILE_WORDS + _FILE_EXTS)):
+    if any(str(f).lower().endswith(_FILE_EXTS) for f in app_files) or any(ext in text for ext in _FILE_EXTS):
         keys.append("files_vn")
-    if any(str(f).lower().endswith(_OCR_EXTS) for f in app_files) or any(w in text for w in _OCR_WORDS):
+    if any(str(f).lower().endswith(_OCR_EXTS) for f in app_files) or any(ext in text for ext in _OCR_EXTS):
         keys.append("ocr")
     if gui_backend:
         keys.append("gui")
@@ -97,7 +94,6 @@ def detect_runtime_skills(text: str, injected: set[str] | frozenset[str] = froze
     for ext, skill in _EXT_SKILL.items():
         if ext in low and skill not in found:
             found.append(skill)
-    if ("http://" in low or "https://" in low) and "gui.local:8000" not in low:
-        if "web_api" not in found:
-            found.append("web_api")
+    if ("http://" in low or "https://" in low) and "web_api" not in found:
+        found.append("web_api")
     return [k for k in SKILL_KEYS if k in found and k not in injected]

@@ -26,6 +26,11 @@ def pick_models(raw_env: str | None, fallback_model: str) -> dict[str, str]:
 
     def find(substring: str) -> str:
         lowered = substring.lower()
+        # exact token/suffix match first, then substring fallback
+        for item in items:
+            low = item.lower()
+            if low == f"v-{lowered}" or low.endswith(f"/v-{lowered}") or low == lowered:
+                return item
         return next((item for item in items if lowered in item.lower()), fallback or items[0])
 
     return {
@@ -75,6 +80,22 @@ def _alt_pool(selected: str, models: dict[str, str]) -> tuple[str, str]:
     return "", ""
 
 
+def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
+    """Detect model role: exact match against alt_models first, substring fallback."""
+    if alt_models:
+        for role, value in alt_models.items():
+            if value and name == value:
+                return role
+    lowered = name.lower()
+    if "pro" in lowered:
+        return "pro"
+    if "swift" in lowered:
+        return "swift"
+    if "flash" in lowered:
+        return "flash"
+    return ""
+
+
 def choose_model(
     st: RouteState,
     models: dict[str, str],
@@ -118,11 +139,6 @@ def choose_model(
         chosen = models["pro"]
         effort = "medium"
         reason = f"exec issue ({st.exec_issue})"
-    elif st.last_tool == "read_file" and 2 <= st.step <= 5 and not st.after_ocr:
-        chosen = models["flash"]
-        effort = ""
-        reason = "pure bulk read"
-
     # Cross-pool 429 failover: skip a cooling-down chosen model.
     if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
         alt, alt_effort = _alt_pool(chosen, models)
@@ -164,10 +180,10 @@ async def call_llm(
 
     def sampling_kwargs(selected_model: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
-        model_lower = selected_model.lower()
-        if "pro" in model_lower:
+        role = _model_role(selected_model, alt_models)
+        if role == "pro":
             kwargs["temperature"] = float(os.environ.get("VNPT_PRO_TEMP", "0"))
-        elif "swift" in model_lower:
+        elif role == "swift":
             kwargs["temperature"] = float(os.environ.get("VNPT_SWIFT_TEMP", "0"))
         else:
             kwargs["temperature"] = 0.0
@@ -175,9 +191,9 @@ async def call_llm(
         if top_p is not None and top_p.strip():
             kwargs["top_p"] = float(top_p)
 
-        if "pro" not in model_lower:
-            thinking_env = "VNPT_FLASH_THINKING" if "flash" in model_lower else "VNPT_SWIFT_THINKING"
-            default_think = "0" if "flash" in model_lower else "1"
+        if role != "pro":
+            thinking_env = "VNPT_FLASH_THINKING" if role == "flash" else "VNPT_SWIFT_THINKING"
+            default_think = "0" if role == "flash" else "1"
             if os.environ.get(thinking_env, default_think) != "1":
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         elif effort:
@@ -194,7 +210,7 @@ async def call_llm(
         if tools is not None:
             call_kwargs["tools"] = tools
         call_kwargs.update(sampling_kwargs(actual_model))
-        if "reasoning_effort" not in call_kwargs and actual_effort and "pro" in actual_model.lower():
+        if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
             call_kwargs["reasoning_effort"] = actual_effort
 
         try:

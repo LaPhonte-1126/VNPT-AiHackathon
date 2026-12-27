@@ -167,10 +167,13 @@ def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
         for key, value in parsed.items():
             if isinstance(value, (list, dict)):
                 lines.append(f"{key}_length={len(value)}")
-        for key in ("error", "err", "status", "ok", "message", "total", "count", "writes_2xx", "items"):
-            if key in parsed:
-                value = parsed[key]
-                lines.append(f"{key}=" + (f"{len(value)}" if key == "items" and isinstance(value, list) else _compact_json(value)))
+        shown_scalars = 0
+        for key, value in parsed.items():
+            if isinstance(value, (str, int, float, bool)) or value is None:
+                lines.append(f"{key}=" + _compact_json(value))
+                shown_scalars += 1
+                if shown_scalars >= 8:
+                    break
         summary = "\n".join(lines)
     elif isinstance(parsed, list):
         lines = [f"list len={len(parsed)}"]
@@ -191,19 +194,7 @@ def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
             lines.append("error_items=" + _compact_json(errors))
         summary = "\n".join(lines)
     else:
-        signals = ("traceback", "error", "exception", "http 4", "http 5", "status=", "exit_code",
-                   "writes_2xx", "total", "count", "/app/output", "chặn:", "failed", "ok=false")
-        middle = []
-        seen = set()
-        for line in content[320:max(320, len(content) - 240)].splitlines():
-            low = line.lower()
-            clean = line.strip()
-            if clean and clean not in seen and any(s in low for s in signals):
-                seen.add(clean)
-                middle.append(clean)
-            if len(middle) >= 10:
-                break
-        summary = "\n".join(p for p in (content[:320].rstrip(), "\n".join(middle), content[-240:].lstrip()) if p)
+        summary = "\n".join(p for p in (content[:480].rstrip(), content[-360:].lstrip()) if p)
 
     removed = len(content) - len(summary)
     suffix = f"\n[đã tóm tắt gọn {removed} ký tự; bản đầy đủ ở /tmp/work/history.jsonl]"
@@ -215,7 +206,6 @@ def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
 def _identify_turns(messages: list[dict]) -> list[list[int]]:
     turns = []
     i = 0
-    screenshot_prefix = "ảnh màn hình / hình ảnh vừa chụp"
     while i < len(messages):
         message = messages[i]
         if message.get("role") == "assistant":
@@ -225,8 +215,8 @@ def _identify_turns(messages: list[dict]) -> list[list[int]]:
                 group.append(i)
                 i += 1
             if i < len(messages) and messages[i].get("role") == "user":
-                text = _content_text(messages[i]).lstrip()
-                if text.lower().startswith(screenshot_prefix):
+                content = messages[i].get("content")
+                if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
                     group.append(i)
                     i += 1
             turns.append(group)

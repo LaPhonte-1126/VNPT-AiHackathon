@@ -306,30 +306,12 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         if not isinstance(sizes, dict):
             sizes = {}
         sizes = {str(k): int(v) for k, v in sizes.items()}
-        prev_sizes = dict(ctx.state.output_sizes or {})
-        shrunk = ""
-        for p, new_size in sizes.items():
-            if not p.lower().endswith(".json"):
-                continue
-            if not p.startswith("/app/output/"):
-                continue
-            old_size = prev_sizes.get(p)
-            if old_size is not None and old_size >= 100 and new_size <= 80:
-                shrunk = f"[Lưu ý: {p} vừa giảm từ {old_size}B xuống {new_size}B]"
-                break
         ctx.state.output_sizes = sizes
         ctx.last_writes_total = int(payload.get("total", 0))
         ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[-12:]
         err_tail = int(payload.get("err_tail", 0))
-        if err_tail > 0:
-            ctx.last_exec_issue = "http>=400"
-        elif shrunk:
-            ctx.last_exec_issue = "output_shrunk"
-        else:
-            ctx.last_exec_issue = ""
+        ctx.last_exec_issue = "http>=400" if err_tail > 0 else ""
     text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
-    if shrunk:
-        text = (text + "\n" + shrunk).strip() if text else shrunk
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 
 
@@ -455,7 +437,7 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
             ctx.finish_warned_zero_write = True
             output = ", ".join(ctx.state.output_files) if ctx.state.output_files else "(không có)"
             return ToolResult(
-                f"[Trạng thái: writes_2xx=0, output={output}] Chưa ghi nhận mutation 2xx; kiểm tra lại hoặc thực hiện/lưu kết quả trước finish.",
+                f"[Dữ kiện: writes_2xx=0, output={output}] Chưa ghi nhận HTTP/GUI write 2xx nào; nếu bài yêu cầu ghi/duyệt thì kiểm tra lại trước khi finish (nếu bài chỉ đọc thì gọi finish lại để kết thúc).",
                 ok=True,
             )
     return ToolResult("đã hoàn thành", ok=True, done=True)

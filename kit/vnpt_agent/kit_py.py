@@ -301,9 +301,6 @@ def http_forms(html_text) -> list[dict]:
 
 def _login_form(raw):
     soup = _soup(raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw)
-    for form in soup.find_all("form"):
-        action = form.get("action", "").lower()
-        if any(x in action for x in ("login", "dang-nhap", "signin")): return True
     return bool(soup.find("input", attrs={"type": re.compile("^password$", re.I)}))
 
 
@@ -317,8 +314,6 @@ def _confirm_form(raw: bytes, target: str) -> dict | None:
         if form.get("method") != "POST":
             continue
         fields = form.get("fields", [])
-        if {f.get("name") for f in fields} == {"q"}:
-            continue
         if (not form.get("action") or form.get("action") == target_path
                 or any(f.get("type") == "hidden" for f in fields)):
             return form
@@ -340,27 +335,36 @@ def extract_tables(html_text) -> list[list[dict[str, str]]]:
 
 
 def discover_write_endpoints(text) -> list[dict[str, str]]:
-    found, seen = [], set()
-    patterns = [r"fetch\s*\(\s*['\"]([^'\"]+)['\"]\s*(?:,\s*\{([^}]*)\})?",
-                r"axios\.(post|put|patch|delete)\s*\(\s*['\"]([^'\"]+)['\"]",
-                r"<form\b[^>]*action=['\"]([^'\"]+)['\"][^>]*method=['\"](post|put|patch|delete)['\"]"]
-    for match in re.finditer(patterns[0], text or "", re.I | re.S):
-        method_match = re.search(r"method\s*:\s*['\"](post|put|patch|delete)", match.group(2) or "", re.I)
+    found: list[tuple[str, str]] = []
+    t = text or ""
+    # fetch(url, {method: ...}) — read method from the options dict, default POST
+    for m in re.finditer(r"fetch\s*\(\s*['\"]([^'\"]+)['\"]\s*(?:,\s*\{([^}]*)\})?", t, re.I | re.S):
+        method_match = re.search(r"method\s*:\s*['\"](post|put|patch|delete)", m.group(2) or "", re.I)
         method = method_match.group(1).upper() if method_match else "POST"
-        found.append({"method": method, "url": match.group(1)})
-    for m in re.finditer(patterns[1], text or "", re.I): found.append({"method": m.group(1).upper(), "url": m.group(2)})
-    for m in re.finditer(patterns[2], text or "", re.I): found.append({"method": m.group(2).upper(), "url": m.group(1)})
-    for row in found:
-        key = (row["method"], row["url"])
-        if key not in seen: seen.add(key)
-    return [dict(method=m, url=u) for m, u in seen]
+        found.append((method, m.group(1)))
+    specs = [
+        (r"axios\.(post|put|patch|delete)\s*\(\s*['\"]([^'\"]+)['\"]", 0, 1),
+        (r"<form\b[^>]*action=['\"]([^'\"]+)['\"][^>]*method=['\"](post|put|patch|delete)['\"]", 1, 0),
+        (r'hx-(post|put|patch|delete)\s*=\s*["\']([^"\']+)["\']', 0, 1),
+        (r'\.open\s*\(\s*["\'](post|put|patch|delete)["\']\s*,\s*["\']([^"\']+)["\']', 0, 1),
+        (r'\$\.(?:post|ajax)\s*\(\s*["\']([^"\']+)["\']', None, 0),
+    ]
+    for pattern, method_idx, url_idx in specs:
+        for m in re.finditer(pattern, t, re.I | re.S):
+            groups = m.groups()
+            method = "POST" if method_idx is None else groups[method_idx].upper()
+            found.append((method, groups[url_idx]))
+    return [{"method": m, "url": u} for m, u in dict.fromkeys(found)]
 
 
 def pager_info(html_text) -> dict | None:
     soup = _soup(html_text)
     links = [(a.get_text(" ", strip=True), a.get("href", "")) for a in soup.find_all("a", href=True)]
     nums = [int(t) for t, _ in links if t.isdigit()]
-    next_link = next((href for text, href in links if text.lower() in {"next", "sau", ">", "›", "→"}), None)
+    next_link = next((a.get("href", "") for a in soup.find_all("a", href=True)
+                      if a.get("rel") and "next" in a.get("rel")), None)
+    if not next_link:
+        next_link = next((href for text, href in links if text.lower() in {"next", "sau", ">", "›", "→"}), None)
     if not nums and not next_link: return None
     return {"current": max(nums) if nums else None, "pages": max(nums) if nums else None, "next": next_link}
 

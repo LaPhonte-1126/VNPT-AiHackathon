@@ -99,6 +99,7 @@ async def extract_vision_batch(
 ) -> tuple[str, int, int, bool, list[str]]:
     unique = list(dict.fromkeys(paths))
     items: list[tuple[str, int | None, str, str]] = []
+    pdf_notices: list[str] = []
 
     for path in unique:
         if path.lower().endswith(".pdf"):
@@ -106,7 +107,7 @@ async def extract_vision_batch(
             work = "/tmp/vnpt_ocr_pdf_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(path))[:40]
             prefix = work + "/p"
             cmd = (
-                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f 1 -l 20 "
+                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f 1 -l 21 "
                 f"{shlex.quote(path)} {shlex.quote(prefix)} && ls -1 {shlex.quote(prefix)}* 2>/dev/null"
             )
             try:
@@ -120,6 +121,8 @@ async def extract_vision_batch(
             rendered = [line.strip() for line in out.splitlines()
                         if line.strip().lower().endswith((".png", ".jpg", ".jpeg"))]
             rendered.sort(key=lambda value: int(m.group(1)) if (m := re.search(r"-(\d+)\.(?:png|jpe?g)$", value)) else 0)
+            if len(rendered) > 20:
+                pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(path)} có >20 trang; đã render trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
             for page, image_path in enumerate(rendered[:20], 1):
                 items.append((path, page, image_path, "image"))
         else:
@@ -338,4 +341,6 @@ async def extract_vision_batch(
     except (OSError, ValueError):
         pass
     _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}]"
+    if pdf_notices:
+        _summary += " " + " ".join(pdf_notices)
     return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths

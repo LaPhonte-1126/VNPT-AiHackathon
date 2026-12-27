@@ -302,7 +302,7 @@ class VNPTBuilderAgent(BaseAgent):
                 llm_started = time.monotonic()
                 try:
                     swift_think = os.environ.get("VNPT_SWIFT_THINKING", "1") == "1"
-                    max_out = 8192 if ("pro" in model.lower() or last_tool == "exec_python" or ("swift" in model.lower() and swift_think)) else 4096
+                    max_out = 8192 if (model == models.get("pro") or last_tool == "exec_python" or (model == models.get("swift") and swift_think)) else 4096
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
                         client, model, view_messages, tool_schemas,
                         effort=effort, max_tokens=max_out,
@@ -315,7 +315,7 @@ class VNPTBuilderAgent(BaseAgent):
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
                     if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
-                        if "flash" in model.lower():
+                        if model == models.get("flash"):
                             ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     continue
                 choices = getattr(response, "choices", None) or []
@@ -429,7 +429,7 @@ class VNPTBuilderAgent(BaseAgent):
                         {"type": "text", "text": "Ảnh màn hình / hình ảnh vừa chụp từ tool:"},
                         {"type": "image_url", "image_url": {"url": img_url}},
                     ]})
-                if "pro" in actual_model.lower():
+                if actual_model == models.get("pro"):
                     pro_turns += 1
                 else:
                     clean_step = bool(clean_step)
