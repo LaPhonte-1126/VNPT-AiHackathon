@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 from typing import Any
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, UnidentifiedImageError
 
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
@@ -29,7 +30,7 @@ def _decode_png_rgb(raw_bytes: bytes) -> tuple[int, int, bytearray] | None:
             if w <= 0 or h <= 0 or w * h > 4_000_000:
                 return None
             return w, h, bytearray(im.tobytes())
-    except Exception:
+    except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
         return None
 
 
@@ -446,7 +447,7 @@ def crop_png_region(
             buf = io.BytesIO()
             im.crop((x0, y0, x1, y1)).save(buf, format="PNG", compress_level=1)
             return buf.getvalue(), (x0, y0, x1, y1), True
-    except Exception:
+    except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
         return png_bytes, (0, 0, 0, 0), False
 
 
@@ -465,7 +466,7 @@ def overlay_png_grid(
     try:
         with Image.open(io.BytesIO(raw_bytes)) as src:
             im = src.convert("RGB") if src.mode != "RGB" else src.copy()
-    except Exception:
+    except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
         return raw_bytes, 0, 0, None, False
     w, h = im.size
     if w <= 0 or h <= 0 or w * h > 4_000_000:
@@ -560,7 +561,7 @@ def overlay_data_url_grid(
         return data_url, 0, 0, None, False
     try:
         raw = base64.b64decode(data_url[len(prefix) :])
-    except Exception:
+    except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
         return data_url, 0, 0, None, False
     out_bytes, w, h, thumb, ok = overlay_png_grid(
         raw,
@@ -591,7 +592,7 @@ def stitch_scroll_frames(
         try:
             with Image.open(io.BytesIO(valid[0])) as im0:
                 return valid[0], im0.size[0], im0.size[1], True
-        except Exception:
+        except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
             return valid[0], 0, 0, True
     try:
         imgs = []
@@ -617,7 +618,7 @@ def stitch_scroll_frames(
         buf = io.BytesIO()
         canvas.save(buf, format="PNG", compress_level=1)
         return buf.getvalue(), out_w, out_h, True
-    except Exception:
+    except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
         return valid[-1], 0, 0, False
 
 

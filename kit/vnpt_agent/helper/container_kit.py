@@ -310,7 +310,7 @@ def _backup_if_regressed_json(path: str, new_data: Any) -> str | None:
         with open(bak, "wb") as bf:
             bf.write(raw)
         return bak
-    except Exception:
+    except (OSError, ValueError, TypeError):
         return None
 
 
@@ -336,7 +336,7 @@ def _snap_out(out_dir: str = "/app/output", snap_path: str = "/tmp/work/cache/.o
         os.makedirs(os.path.dirname(snap_path), exist_ok=True)
         with open(snap_path, "w", encoding="utf-8") as sf:
             json.dump(snap, sf, ensure_ascii=False)
-    except Exception:
+    except (OSError, ValueError, TypeError):
         pass
 
 
@@ -367,7 +367,7 @@ def _check_out(snap_path: str = "/tmp/work/cache/.out_snap.json", bak_dir: str =
                 with open(bak, "w", encoding="utf-8") as bf:
                     bf.write(old_txt)
                 print(f"REGRESS={p}|{old_sz}|{new_sz}|{bak}")
-    except Exception:
+    except (OSError, ValueError, TypeError):
         pass
 
 
@@ -2253,6 +2253,32 @@ class HttpSession:
             )
             return txt
 
+    def _check_dup_write(
+        self,
+        method: str,
+        target: str,
+        body: bytes | None,
+        content_type: str | None,
+        allow_duplicate: bool,
+    ) -> tuple[list[str], tuple[int, str] | None]:
+        pairs = _body_pairs(body, content_type) if (method in ("POST", "PUT", "PATCH") and body) else []
+        if method in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
+            payload_hash = hashlib.sha256(body).hexdigest()[:16]
+            if _has_prior_2xx_write(method, target, payload_hash):
+                snippet = _prior_response_snippet(method, target, payload_hash)
+                print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {snippet!r}); pass allow_duplicate=True to send again", file=sys.stderr)
+                return pairs, (200, '{"idempotent_skip": true}')
+        prior = _near_dup_prior(method, target, pairs) if pairs and method != "DELETE" and not allow_duplicate else None
+        if prior and prior["diff_count"] == 0:
+            print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {prior['response']!r}); pass allow_duplicate=True to send again", file=sys.stderr)
+            return pairs, (200, '{"idempotent_skip": true}')
+        if prior and prior["block"]:
+            print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); pass allow_duplicate=True to send again", file=sys.stderr)
+            return pairs, (409, '{"near_duplicate_skip": true}')
+        if prior:
+            print(f"[vnpt_kit WARN] NEAR_DUP_WARN {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); write will proceed", file=sys.stderr)
+        return pairs, None
+
     def _send(
         self,
         method: str,
@@ -2270,22 +2296,10 @@ class HttpSession:
         m = method.upper()
         resolved_url = self._resolve_url(url)
         full_url = self._build_url(resolved_url, params)
-        if m in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
-            payload_hash = hashlib.sha256(body).hexdigest()[:16]
-            if _has_prior_2xx_write(m, full_url, payload_hash):
-                snippet = _prior_response_snippet(m, full_url, payload_hash)
-                print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already committed: {snippet!r}); pass allow_duplicate=True to send again", file=sys.stderr)
-                return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
-        pairs = _body_pairs(body, content_type) if (m in ("POST", "PUT", "PATCH") and body) else []
-        prior = _near_dup_prior(m, full_url, pairs) if pairs and m != "DELETE" and not allow_duplicate else None
-        if prior and prior["diff_count"] == 0:
-            print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {m} {full_url} (already committed: {prior['response']!r}); pass allow_duplicate=True to send again", file=sys.stderr)
-            return (200, {"idempotent_skip": True}) if parse_json else (200, '{"idempotent_skip": true}')
-        if prior and prior["block"]:
-            print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {m} {full_url} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); pass allow_duplicate=True to send again", file=sys.stderr)
-            return (409, {"near_duplicate_skip": True}) if parse_json else (409, '{"near_duplicate_skip": true}')
-        if prior:
-            print(f"[vnpt_kit WARN] NEAR_DUP_WARN {m} {full_url} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); write will proceed", file=sys.stderr)
+        pairs, duplicate = self._check_dup_write(m, full_url, body, content_type, allow_duplicate)
+        if duplicate:
+            status, text = duplicate
+            return status, self._decode_body(text, parse_json, url=full_url, status=status)
         hdr = self._build_headers(full_url, extra=headers, referer=referer, cookie=cookie, content_type=content_type)
         req = urllib.request.Request(full_url, data=body, headers=hdr, method=m)
         try:
@@ -2428,19 +2442,7 @@ class HttpSession:
         cookie: str | None = None,
         allow_duplicate: bool = False,
     ) -> tuple[int, str]:
-        body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
-        return self._send(
-            "POST",
-            url,
-            body=body,
-            content_type="application/x-www-form-urlencoded",
-            params=params,
-            headers=headers,
-            referer=referer,
-            cookie=cookie,
-            timeout=timeout,
-            allow_duplicate=allow_duplicate,
-        )
+        return self._mutate_dispatch("POST", url, data=data, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def post_json(
         self,
@@ -2453,20 +2455,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        return self._send(
-            "POST",
-            url,
-            body=body,
-            content_type="application/json",
-            params=params,
-            headers=headers,
-            referer=referer,
-            cookie=cookie,
-            timeout=timeout,
-            parse_json=True,
-            allow_duplicate=allow_duplicate,
-        )
+        return self._mutate_dispatch("POST", url, json_payload=payload, json_mode=True, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def post(
         self,
@@ -2481,9 +2470,7 @@ class HttpSession:
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
         """Dispatch POST like requests.Session.post (json -> post_json, data -> post_form)."""
-        if json is not None:
-            return self.post_json(url, json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
-        return self.post_form(url, data or {}, referer=referer, headers=headers, params=params, timeout=timeout, cookie=cookie, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("POST", url, data=data or {}, json_payload=json, json_mode=json is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def _mutate_dispatch(
         self,
@@ -2497,8 +2484,10 @@ class HttpSession:
         cookie: str | None = None,
         timeout: int = 20,
         allow_duplicate: bool = False,
+        json_mode: bool = False,
+        parse_json: bool = False,
     ) -> tuple[int, Any]:
-        if json_payload is not None:
+        if json_mode or json_payload is not None:
             body = json.dumps(json_payload, ensure_ascii=False).encode("utf-8")
             return self._send(
                 method,
@@ -2514,11 +2503,10 @@ class HttpSession:
                 allow_duplicate=allow_duplicate,
             )
         if data is not None:
-            body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
             return self._send(
                 method,
                 url,
-                body=body,
+                body=urllib.parse.urlencode(data, doseq=True).encode("utf-8"),
                 content_type="application/x-www-form-urlencoded",
                 params=params,
                 headers=headers,
@@ -2527,7 +2515,7 @@ class HttpSession:
                 timeout=timeout,
                 allow_duplicate=allow_duplicate,
             )
-        return self._send(method, url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._send(method, url, params=params, headers=headers, referer=referer, cookie=cookie, timeout=timeout, parse_json=parse_json, allow_duplicate=allow_duplicate)
 
     def put(
         self,
@@ -2541,7 +2529,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("PUT", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("PUT", url, data=data, json_payload=json, json_mode=json is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def put_json(
         self,
@@ -2554,7 +2542,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self.put(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("PUT", url, json_payload=payload, json_mode=payload is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def patch(
         self,
@@ -2568,7 +2556,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("PATCH", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("PATCH", url, data=data, json_payload=json, json_mode=json is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def patch_json(
         self,
@@ -2581,7 +2569,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self.patch(url, json=payload, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("PATCH", url, json_payload=payload, json_mode=payload is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def delete(
         self,
@@ -2595,7 +2583,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        return self._mutate_dispatch("DELETE", url, data=data, json_payload=json, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
+        return self._mutate_dispatch("DELETE", url, data=data, json_payload=json, json_mode=json is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate)
 
     def delete_json(
         self,
@@ -2608,20 +2596,7 @@ class HttpSession:
         timeout: int = 20,
         allow_duplicate: bool = False,
     ) -> tuple[int, Any]:
-        body = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
-        return self._send(
-            "DELETE",
-            url,
-            body=body,
-            content_type="application/json" if body is not None else None,
-            params=params,
-            headers=headers,
-            referer=referer,
-            cookie=cookie,
-            timeout=timeout,
-            parse_json=True,
-            allow_duplicate=allow_duplicate,
-        )
+        return self._mutate_dispatch("DELETE", url, json_payload=payload, json_mode=payload is not None, headers=headers, referer=referer, params=params, cookie=cookie, timeout=timeout, allow_duplicate=allow_duplicate, parse_json=True)
 
     @staticmethod
     def http_forms(html_text: str) -> list[dict[str, Any]]:
@@ -2721,25 +2696,10 @@ class HttpSession:
         ) -> tuple[tuple[int, str], urllib.request.Request, list[str]]:
             method, target, body, req_headers = spec
             ct_hdr = next((str(v) for k, v in req_headers.items() if k.lower() == "content-type"), "")
-            pairs = _body_pairs(body, ct_hdr) if (method in ("POST", "PUT", "PATCH") and body) else []
-            if method in ("POST", "PUT", "PATCH") and body and not allow_duplicate:
-                payload_hash = hashlib.sha256(body).hexdigest()[:16]
-                if _has_prior_2xx_write(method, target, payload_hash):
-                    snippet = _prior_response_snippet(method, target, payload_hash)
-                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {snippet!r}); pass allow_duplicate=True to send again", file=sys.stderr)
-                    req = urllib.request.Request(target, headers=req_headers, method=method)
-                    return (200, '{"idempotent_skip": true}'), req, []
-                prior = _near_dup_prior(method, target, pairs) if pairs and method != "DELETE" else None
-                if prior and prior["diff_count"] == 0:
-                    print(f"[vnpt_kit INFO] IDEMPOTENT_SKIP {method} {target} (already committed: {prior['response']!r}); pass allow_duplicate=True to send again", file=sys.stderr)
-                    req = urllib.request.Request(target, headers=req_headers, method=method)
-                    return (200, '{"idempotent_skip": true}'), req, []
-                if prior and prior["block"]:
-                    print(f"[vnpt_kit WARN] NEAR_DUPLICATE_SKIP {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); pass allow_duplicate=True to send again", file=sys.stderr)
-                    req = urllib.request.Request(target, headers=req_headers, method=method)
-                    return (409, '{"near_duplicate_skip": true}'), req, []
-                if prior:
-                    print(f"[vnpt_kit WARN] NEAR_DUP_WARN {method} {target} (overlap={prior['overlap']:.0%}, differing pairs={prior['diff_count']}); write will proceed", file=sys.stderr)
+            pairs, duplicate = self._check_dup_write(method, target, body, ct_hdr, allow_duplicate)
+            if duplicate:
+                req = urllib.request.Request(target, headers=req_headers, method=method)
+                return duplicate, req, []
             req = urllib.request.Request(target, data=body, headers=req_headers, method=method)
             try:
                 with opener.open(req, timeout=timeout) as resp:
