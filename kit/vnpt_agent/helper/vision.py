@@ -20,6 +20,112 @@ from .probe import _safe_int
 from .workspace import WorkspaceIndex
 
 
+def _rate_limit_delay_sec(attempt: int) -> float:
+    return min(
+        62.0,
+        max(
+            RATE_LIMIT_BACKOFF_SEC[min(attempt, len(RATE_LIMIT_BACKOFF_SEC) - 1)],
+            61.0 - (time.time() % 60.0),
+        ),
+    ) + random.uniform(0.25, 1.0)
+
+
+_OCR_PREAMBLE_RE = re.compile(
+    r"^(?:"
+    r"chào bạn\b[^.\n]{0,60}(?:hình ảnh|ảnh (?:bạn )?cung cấp)|"
+    r"(?:dưới|sau) đây là nội dung trích xuất từ (?:hình ảnh|ảnh)|"
+    r"(?:here is the|below is the) (?:extracted|transcribed) text (?:from|in) (?:the )?(?:image|picture)"
+    r")\b.*$",
+    re.IGNORECASE,
+)
+_OCR_OUTRO_RE = re.compile(
+    r"^(?=.*(?:hình ảnh|ảnh|văn bản vừa trích xuất|nội dung trích xuất|ocr|this image|the image|transcription|transcribed text|extracted text))"
+    r"(?=.*(?:tôi có thể|mình có thể|hãy cho tôi biết|cứ cho tôi biết|đừng ngần ngại|let me know|would you like|i can|feel free|please ask)).*$",
+    re.IGNORECASE,
+)
+_MARKDOWN_FENCE_RE = re.compile(r"^```(?:[A-Za-z0-9_-]+)?$")
+_PACKED_DOC_MARKER_RE = re.compile(r"<<<VNPT_DOC_(\d+)>>>")
+
+
+def _is_ocr_meta_line(line: str, pattern: re.Pattern[str]) -> bool:
+    candidate = line.strip()
+    candidate = re.sub(r"^\*\*(.+?)\*\*:?\s*$", r"\1", candidate)
+    return bool(pattern.match(candidate))
+
+
+def _is_markdown_fence(line: str) -> bool:
+    return bool(_MARKDOWN_FENCE_RE.fullmatch(line.strip()))
+
+
+def strip_ocr_chatter(text: str) -> str:
+    """Remove clear OCR-response preambles/outros without changing document content."""
+    original = text.strip()
+    lines = text.splitlines(keepends=True)
+
+    def line_text(index: int) -> str:
+        return lines[index].rstrip("\r\n")
+
+    start = 0
+    end = len(lines)
+    while start < end and not line_text(start).strip():
+        start += 1
+    while start < end:
+        if (
+            _is_markdown_fence(line_text(start))
+            and start + 1 < end
+            and _is_ocr_meta_line(line_text(start + 1), _OCR_PREAMBLE_RE)
+        ):
+            start += 1
+        if not _is_ocr_meta_line(line_text(start), _OCR_PREAMBLE_RE):
+            break
+        start += 1
+        if start < end and _is_markdown_fence(line_text(start)):
+            start += 1
+        while start < end and not line_text(start).strip():
+            start += 1
+
+    while end > start and not line_text(end - 1).strip():
+        end -= 1
+    while end > start:
+        if (
+            _is_markdown_fence(line_text(end - 1))
+            and end - 2 >= start
+            and _is_ocr_meta_line(line_text(end - 2), _OCR_OUTRO_RE)
+        ):
+            end -= 1
+        if not _is_ocr_meta_line(line_text(end - 1), _OCR_OUTRO_RE):
+            break
+        end -= 1
+        if end > start and _is_markdown_fence(line_text(end - 1)):
+            end -= 1
+        while end > start and not line_text(end - 1).strip():
+            end -= 1
+
+    return "".join(lines[start:end]).strip() or original
+
+
+def _parse_packed_ocr_response(text: str, count: int) -> list[str | None]:
+    """Extract OCR text by exact document markers; missing or duplicate markers stay unset."""
+    matches = list(_PACKED_DOC_MARKER_RE.finditer(text))
+    occurrences: dict[int, list[re.Match[str]]] = {}
+    for match in matches:
+        doc_index = int(match.group(1))
+        if 0 <= doc_index < count:
+            occurrences.setdefault(doc_index, []).append(match)
+
+    parsed: list[str | None] = [None] * count
+    for doc_index, doc_matches in occurrences.items():
+        if len(doc_matches) != 1:
+            continue
+        marker = doc_matches[0]
+        next_matches = [match for match in matches if match.start() > marker.start()]
+        end = next_matches[0].start() if next_matches else len(text)
+        segment = strip_ocr_chatter(text[marker.end():end])
+        if segment:
+            parsed[doc_index] = segment
+    return parsed
+
+
 def _merge_ocr_index(
     index: dict[str, Any],
     source_path: str,
@@ -77,7 +183,7 @@ async def extract_vision_batch(
     high_precision = bool(args.get("high_precision", False))
     force_reocr = bool(args.get("force_reocr", False))
     prompt_hash = hashlib.sha1(prompt_extra.encode("utf-8", "ignore")).hexdigest()[:8] if prompt_extra else "default"
-    max_items = 6 if high_precision else 12
+    max_items = 8 if high_precision else 12
     pdf_dpi = 200 if high_precision else 160
     pdf_fmt_flag = "-png" if high_precision else "-jpeg"
     pdf_glob_ext = ".png" if high_precision else ".jpg"
@@ -239,6 +345,8 @@ async def extract_vision_batch(
     if remaining_pdf_ranges:
         unique_ranges = list(dict.fromkeys(remaining_pdf_ranges))
         capped_note += "\n(CHƯA xử lý phần PDF còn lại: " + "; ".join(unique_ranges) + " — gọi `extract_vision` với đúng `page_start`/`page_end` tương ứng.)"
+    if high_precision and any(path.lower().endswith(".pdf") for path in paths) and len(items) >= 4:
+        capped_note += "\n(Lô PDF in sạch xử lý nhanh hơn và tránh 429 với `high_precision=False`.)"
 
     if not items:
         warning = coverage_warning()
@@ -250,23 +358,29 @@ async def extract_vision_batch(
 
     vision_model = models["pro"] if high_precision else models["swift"]
     base_prompt = (
-        "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ) "
-        "và trình bày mọi bảng biểu thành bảng Markdown chuẩn. "
+        "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
+        "Trình bày trường khóa-giá trị theo dạng Nhãn: Giá trị, không bọc nhãn hoặc giá trị bằng `**`; giữ bảng ở dạng Markdown chuẩn. "
+        "Trích xuất NGUYÊN VĂN toàn bộ chữ tiếng Việt (giữ CHÍNH XÁC từng ký tự, dấu thanh trên tên riêng/họ tên/địa danh, mã hiệu, ngày tháng, con số, đơn vị tiền tệ). "
         "QUAN TRỌNG: Đọc theo đúng hình nét trên ảnh — KHÔNG tự sửa dấu thanh hoặc chuẩn hóa tên riêng ít gặp sang từ/tên phổ biến hơn; "
         "nếu chữ hoặc dấu thanh nhỏ khó phân biệt (ví dụ ngang vs huyền/hỏi/ngã/nặng), đánh dấu `[nghi ngờ dấu]` hoặc `[mờ]` thay vì đoán. "
-        "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán."
+        "Đối chiếu số tiền với số viết bằng chữ nếu có, soi kỹ các chữ số/chữ viết tay dễ nhầm (0/2/3/8, 1/7, 3/9, o/a/c và dấu thanh tiếng Việt) mà không đoán. "
+        "Trong ô bảng, đọc kỹ dấu ✓/✗ mờ theo từng hàng/cột và ghi rõ `có`/`không` hoặc `✓`/`✗`; nếu chữ xoay ngược 180° không đọc được, đánh dấu `[xoay]` thay vì đoán."
     )
     if prompt_extra:
         base_prompt += f"\nYêu cầu trọng tâm:\n{prompt_extra}"
 
-    sem = asyncio.Semaphore(3)
+    sem = asyncio.Semaphore(2 if high_precision else 3)
     t_vis_start = time.monotonic()
 
-    async def _ocr_one(label: str, img_path: str, ckey: tuple[str, int, int, bool, str]) -> tuple[str, int, int, bool, str, str]:
+    def _cached_result(
+        label: str,
+        ckey: tuple[str, int, int, bool, str],
+    ) -> tuple[str, int, int, bool, str, str] | None:
+        if force_reocr:
+            return None
         tier_tag = "v-pro" if ckey[3] else "v-swift"
         f_key = (ckey[0], ckey[1], ckey[2])
-        prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
-        if not force_reocr and ckey in vision_cache:
+        if ckey in vision_cache:
             cached_txt, saved_p = vision_cache[ckey]
             preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
             return (
@@ -277,7 +391,8 @@ async def extract_vision_batch(
                 "ok",
                 "cache",
             )
-        if not force_reocr and prev_any is not None and prev_any[0]:
+        prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
+        if prev_any is not None and prev_any[0]:
             cached_txt, saved_p = prev_any[1], prev_any[2]
             preview = cached_txt[:1200] + ("\n…[đã rút gọn — xem toàn văn tại tệp bên trên]" if len(cached_txt) > 1200 else "")
             return (
@@ -288,6 +403,51 @@ async def extract_vision_batch(
                 "ok",
                 "cache",
             )
+        return None
+
+    async def _store_ocr_result(
+        label: str,
+        ckey: tuple[str, int, int, bool, str],
+        content: str,
+        pt: int,
+        ct: int,
+        used_is_pro: bool,
+        used_tier: str,
+    ) -> tuple[str, int, int, bool, str, str]:
+        f_key = (ckey[0], ckey[1], ckey[2])
+        ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
+        saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
+        try:
+            await agent._upload_text(env, saved_p, content)
+        except Exception:
+            saved_p = ""
+        vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
+        if ocr_file_index is not None:
+            prev_e = ocr_file_index.get(f_key)
+            if prev_e is None or used_is_pro or not prev_e[0]:
+                ocr_file_index[f_key] = (used_is_pro, content, saved_p or "(chưa lưu)")
+        if force_reocr and reocr_counts is not None:
+            reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
+        if force_reocr and read_file_cache is not None and saved_p:
+            for _rk in [k for k in read_file_cache if k and k[0] == saved_p]:
+                read_file_cache.pop(_rk, None)
+        if ws_index is not None and saved_p:
+            ws_index.record_ocr_file(ckey[0], saved_p)
+        save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
+        return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True, "ok", ""
+
+    async def _ocr_one(
+        label: str,
+        img_path: str,
+        ckey: tuple[str, int, int, bool, str],
+        *,
+        model_override: str | None = None,
+    ) -> tuple[str, int, int, bool, str, str]:
+        f_key = (ckey[0], ckey[1], ckey[2])
+        prev_any = ocr_file_index.get(f_key) if ocr_file_index is not None else None
+        cached = _cached_result(label, ckey)
+        if cached is not None:
+            return cached
         if force_reocr and prev_any is not None and prev_any[0]:
             prev_txt, saved_p = prev_any[1], prev_any[2]
             prev_reocr = reocr_counts.get(f_key, 0) if reocr_counts is not None else 0
@@ -310,11 +470,12 @@ async def extract_vision_batch(
                     "cache",
                 )
         async with sem:
-            data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400)
+            use_high_res = high_precision or bool(model_override and "pro" in model_override.lower())
+            data_url, info = await agent._read_image_data_url(env, img_path, max_dim=1800 if use_high_res else 1400)
             if not data_url:
                 return f"=== {label} ===\n(Lỗi đọc ảnh: {info})", 0, 0, False, "failed", "error:image_read"
-            candidates = [vision_model]
-            if models.get("swift") and models["swift"] != vision_model:
+            candidates = [model_override or vision_model]
+            if model_override is None and models.get("swift") and models["swift"] != vision_model:
                 candidates.append(models["swift"])
             last_err = ""
             saw_rate_limited = False
@@ -343,7 +504,7 @@ async def extract_vision_batch(
                             client.chat.completions.create(**kwargs),
                             timeout=min(40.0 if "pro" in cand_m.lower() else 30.0, rem_try),
                         )
-                        content = (resp.choices[0].message.content or "").strip() or "(Trống)"
+                        content = strip_ocr_chatter((resp.choices[0].message.content or "").strip()) or "(Trống)"
                         usage = getattr(resp, "usage", None)
                         pt = int(getattr(usage, "prompt_tokens", 0) or 0)
                         ct = int(getattr(usage, "completion_tokens", 0) or 0)
@@ -379,7 +540,7 @@ async def extract_vision_batch(
                                     client.chat.completions.create(**esc_kwargs),
                                     timeout=min(40.0, esc_rem),
                                 )
-                                esc_txt = (esc_resp.choices[0].message.content or "").strip()
+                                esc_txt = strip_ocr_chatter((esc_resp.choices[0].message.content or "").strip())
                                 esc_usage = getattr(esc_resp, "usage", None)
                                 pt += int(getattr(esc_usage, "prompt_tokens", 0) or 0)
                                 ct += int(getattr(esc_usage, "completion_tokens", 0) or 0)
@@ -395,26 +556,7 @@ async def extract_vision_batch(
                                 )
                                 esc_tag = "rate_limited:429" if esc_rl else type(esc_exc).__name__
                                 used_tier = f"{used_tier} [pro-esc:{esc_tag}]"
-                        ocr_id = hashlib.sha1(f"{ckey[0]}|{ckey[1]}|{ckey[2]}|{ckey[3]}|{ckey[4]}".encode("utf-8", "ignore")).hexdigest()[:12]
-                        saved_p = f"/tmp/work/ocr/{ocr_id}.txt"
-                        try:
-                            await agent._upload_text(env, saved_p, content)
-                        except Exception:
-                            saved_p = ""
-                        vision_cache[ckey] = (content, saved_p or "(chưa lưu)")
-                        if ocr_file_index is not None:
-                            prev_e = ocr_file_index.get(f_key)
-                            if prev_e is None or used_is_pro or not prev_e[0]:
-                                ocr_file_index[f_key] = (used_is_pro, content, saved_p or "(chưa lưu)")
-                        if force_reocr and reocr_counts is not None:
-                            reocr_counts[f_key] = reocr_counts.get(f_key, 0) + 1
-                        if force_reocr and read_file_cache is not None and saved_p:
-                            for _rk in [k for k in read_file_cache if k and k[0] == saved_p]:
-                                read_file_cache.pop(_rk, None)
-                        if ws_index is not None and saved_p:
-                            ws_index.record_ocr_file(ckey[0], saved_p)
-                        save_note = f" [toàn văn đã lưu tại {saved_p} — tra cứu bằng `vnpt_kit.ocr_index()` hoặc exec_python/read_file, KHÔNG OCR lặp]" if saved_p else ""
-                        return f"=== {label} ({used_tier}){save_note} ===\n{content}", pt, ct, True, "ok", ""
+                        return await _store_ocr_result(label, ckey, content, pt, ct, used_is_pro, used_tier)
                     except Exception as exc:
                         last_err = f"{type(exc).__name__}: {exc}"
                         is_rl = (
@@ -425,7 +567,7 @@ async def extract_vision_batch(
                         if is_rl:
                             saw_rate_limited = True
                             if att_v < 2:
-                                delay = min(62.0, max(RATE_LIMIT_BACKOFF_SEC[min(att_v, len(RATE_LIMIT_BACKOFF_SEC) - 1)], 61.0 - (time.time() % 60.0))) + random.uniform(0.25, 1.0)
+                                delay = _rate_limit_delay_sec(att_v)
                                 if rem_try >= delay + 30.0:
                                     await asyncio.sleep(delay)
                                     continue
@@ -442,7 +584,184 @@ async def extract_vision_batch(
             )
             return f"=== {label} ===\n(Lỗi trích xuất vision: {last_err})", 0, 0, False, "rate_limited" if saw_rate_limited else "failed", reason
 
-    results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
+    async def _ocr_packed_chunk(
+        chunk: list[tuple[str, str, tuple[str, int, int, bool, str]]],
+    ) -> list[tuple[str, int, int, bool, str, str]]:
+        async with sem:
+            reads = await asyncio.gather(
+                *(agent._read_image_data_url(env, img_path, max_dim=1800 if high_precision else 1400) for _, img_path, _ in chunk),
+                return_exceptions=True,
+            )
+            valid: list[tuple[int, tuple[str, str, tuple[str, int, int, bool, str]], str]] = []
+            results_by_index: dict[int, tuple[str, int, int, bool, str, str]] = {}
+            for chunk_index, (item, read_result) in enumerate(zip(chunk, reads)):
+                label = item[0]
+                if isinstance(read_result, BaseException):
+                    if not isinstance(read_result, Exception):
+                        raise read_result
+                    results_by_index[chunk_index] = (
+                        f"=== {label} ===\n(Lỗi đọc ảnh: {read_result})", 0, 0, False, "failed", "error:image_read"
+                    )
+                    continue
+                data_url, _info = read_result
+                if data_url:
+                    valid.append((chunk_index, item, data_url))
+                else:
+                    results_by_index[chunk_index] = (
+                        f"=== {label} ===\n(Lỗi đọc ảnh: {_info})", 0, 0, False, "failed", "error:image_read"
+                    )
+
+            parsed: list[str | None] | None = None
+            pt = ct = 0
+            rate_limited_error = ""
+            if len(valid) >= 2:
+                pack_prompt = (
+                    f"{base_prompt}\n\n"
+                    "Có nhiều ảnh đính kèm theo thứ tự. Trích xuất riêng từng ảnh theo ánh xạ sau:\n"
+                    + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
+                    + "\nChỉ xuất nội dung theo thứ tự; mỗi nội dung bắt đầu bằng marker tương ứng trên một dòng riêng."
+                    + "\nKhông viết lời chào, giải thích hoặc nội dung nào trước marker đầu tiên hay sau tài liệu cuối."
+                )
+                packed_content: list[dict[str, Any]] = [{"type": "text", "text": pack_prompt}]
+                packed_content.extend(
+                    {"type": "image_url", "image_url": {"url": data_url}}
+                    for _, _, data_url in valid
+                )
+                kwargs: dict[str, Any] = {
+                    "model": vision_model,
+                    "messages": [{"role": "user", "content": packed_content}],
+                    "temperature": 0,
+                    "stream": False,
+                    "max_tokens": min(8192, 2048 * len(valid)),
+                }
+                if "pro" not in vision_model.lower():
+                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                for pack_attempt in range(2):
+                    rem_try = max(5.0, remaining_sec - (time.monotonic() - t_vis_start))
+                    try:
+                        resp = await asyncio.wait_for(
+                            client.chat.completions.create(**kwargs),
+                            timeout=min(45.0 if "pro" in vision_model.lower() else 35.0, rem_try),
+                        )
+                        raw_content = resp.choices[0].message.content or ""
+                        parsed = _parse_packed_ocr_response(raw_content, len(valid))
+                        usage = getattr(resp, "usage", None)
+                        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                        rate_limited_error = ""
+                        break
+                    except Exception as exc:
+                        is_rl = (
+                            isinstance(exc, RateLimitError)
+                            or (isinstance(exc, APIStatusError) and exc.status_code == 429)
+                            or "429" in str(exc)
+                        )
+                        if not is_rl:
+                            parsed = None
+                            rate_limited_error = ""
+                            break
+                        rate_limited_error = f"{type(exc).__name__}: {exc}"
+                        if pack_attempt == 0:
+                            delay = _rate_limit_delay_sec(pack_attempt)
+                            if rem_try >= delay + 30.0:
+                                await asyncio.sleep(delay)
+                                continue
+                        break
+
+        fallback_indices: list[int] = []
+        token_shares: dict[int, tuple[int, int]] = {}
+        if rate_limited_error:
+            for chunk_index, (label, _img_path, _ckey), _data_url in valid:
+                results_by_index[chunk_index] = (
+                    f"=== {label} ===\n(Lỗi trích xuất vision: {rate_limited_error})",
+                    0,
+                    0,
+                    False,
+                    "rate_limited",
+                    "rate_limited:429",
+                )
+            return [results_by_index[i] for i in range(len(chunk))]
+
+        if parsed is not None:
+            pt_each, pt_extra = divmod(pt, len(valid))
+            ct_each, ct_extra = divmod(ct, len(valid))
+            for valid_index, (chunk_index, (label, _img_path, ckey), _data_url) in enumerate(valid):
+                item_pt = pt_each + (1 if valid_index < pt_extra else 0)
+                item_ct = ct_each + (1 if valid_index < ct_extra else 0)
+                content = parsed[valid_index]
+                if content is None:
+                    fallback_indices.append(chunk_index)
+                    token_shares[chunk_index] = (item_pt, item_ct)
+                    continue
+                used_is_pro = "pro" in vision_model.lower()
+                if (
+                    not used_is_pro
+                    and models.get("pro")
+                    and ("[mờ]" in content.lower() or "[nghi ngờ dấu]" in content.lower())
+                    and (remaining_sec - (time.monotonic() - t_vis_start)) > 15.0
+                ):
+                    pro_result = await _ocr_one(label, _img_path, ckey, model_override=models["pro"])
+                    if pro_result[3]:
+                        results_by_index[chunk_index] = (
+                            pro_result[0],
+                            pro_result[1] + item_pt,
+                            pro_result[2] + item_ct,
+                            *pro_result[3:],
+                        )
+                        continue
+                used_tier = "v-pro" if used_is_pro else "v-swift"
+                results_by_index[chunk_index] = await _store_ocr_result(
+                    label, ckey, content, item_pt, item_ct, used_is_pro, used_tier
+                )
+        else:
+            fallback_indices = [chunk_index for chunk_index, _item, _data_url in valid]
+
+        fallback_results = await asyncio.gather(
+            *(
+                _ocr_one(chunk[i][0], chunk[i][1], chunk[i][2])
+                for i in fallback_indices
+            )
+        )
+        for chunk_index, result in zip(fallback_indices, fallback_results):
+            extra_pt, extra_ct = token_shares.get(chunk_index, (0, 0))
+            if extra_pt or extra_ct:
+                result = (result[0], result[1] + extra_pt, result[2] + extra_ct, *result[3:])
+            results_by_index[chunk_index] = result
+        return [results_by_index[i] for i in range(len(chunk))]
+
+    if force_reocr:
+        results = await asyncio.gather(*(_ocr_one(lbl, ip, ck) for lbl, ip, ck in items))
+    else:
+        results_by_item: list[tuple[str, int, int, bool, str, str] | None] = [None] * len(items)
+        pending_indices: list[int] = []
+        for item_index, (label, _img_path, ckey) in enumerate(items):
+            cached_result = _cached_result(label, ckey)
+            if cached_result is None:
+                pending_indices.append(item_index)
+            else:
+                results_by_item[item_index] = cached_result
+
+        pack_size = 2 if high_precision else 4
+        chunks = [pending_indices[i:i + pack_size] for i in range(0, len(pending_indices), pack_size)]
+
+        async def _run_chunk(indices: list[int]) -> list[tuple[int, tuple[str, int, int, bool, str, str]]]:
+            chunk = [items[i] for i in indices]
+            if len(chunk) == 1:
+                label, img_path, ckey = chunk[0]
+                return [(indices[0], await _ocr_one(label, img_path, ckey))]
+            chunk_results = await _ocr_packed_chunk(chunk)
+            return list(zip(indices, chunk_results))
+
+        chunk_results = await asyncio.gather(*(_run_chunk(chunk) for chunk in chunks))
+        for results_in_chunk in chunk_results:
+            for item_index, result in results_in_chunk:
+                results_by_item[item_index] = result
+        results = []
+        for result in results_by_item:
+            if result is None:
+                raise RuntimeError("OCR batch omitted a result for an input item.")
+            results.append(result)
+
     blocks = list(text_blocks) + list(errors)
     total_pt = 0
     total_ct = 0
