@@ -143,6 +143,17 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
         return [], "actions phải là list, JSON string hoặc object"
 
     blocked = {str(k).strip().lower() for k in args.get("blocked_keys", []) if str(k).strip()}
+
+    def _int_coord(v):
+        if v is None:
+            return 0
+        if isinstance(v, (bool, list, dict)):
+            return None
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            return None
+
     result = []
     for item in items[:12]:
         if not isinstance(item, dict):
@@ -163,6 +174,17 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
             if dy == 0:
                 return [], "scroll bị từ chối: dy == 0"
             action["dy"] = dy
+        if kind in ("click", "double_click", "triple_click", "move", "drag", "scroll"):
+            x = _int_coord(action.get("x", 0))
+            y = _int_coord(action.get("y", 0))
+            if x is None or y is None:
+                return [], f"{'x' if x is None else 'y'} phải là số nguyên"
+            action["x"], action["y"] = x, y
+            if kind == "drag":
+                action["to_x"] = _int_coord(action.get("to_x", action.get("end_x", x)))
+                action["to_y"] = _int_coord(action.get("to_y", action.get("end_y", y)))
+                if action["to_x"] is None or action["to_y"] is None:
+                    return [], f"{'to_x' if action['to_x'] is None else 'to_y'} phải là số nguyên"
         if kind == "key":
             raw_keys = action.get("keys")
             keys = [str(k) for k in raw_keys if str(k).strip()] if isinstance(raw_keys, list) else []
