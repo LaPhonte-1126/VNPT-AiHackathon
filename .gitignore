@@ -6,6 +6,7 @@ kit/.env.team
 # Large kit assets, jobs & virtual env
 *.zip
 kit/.venv/
+kit/.wheelcache/
 kit/build/
 kit/*.egg-info/
 kit/jobs/
