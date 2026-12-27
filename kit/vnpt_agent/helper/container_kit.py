@@ -829,19 +829,41 @@ def read_table(path: str, sheet: str | None = None) -> list[dict[str, Any]]:
         finally:
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+        rows = [r for r in rows if any(v is not None and str(v).strip() != "" for v in r)]
         if not rows:
             return []
-        headers = [str(c).strip() if c is not None else f"col_{i}" for i, c in enumerate(rows[0])]
+        headers: list[str] = []
+        seen: dict[str, int] = {}
+        for i, c in enumerate(rows[0]):
+            h = str(c).strip() if c is not None else f"col_{i}"
+            if h in seen:
+                seen[h] += 1
+                headers.append(f"{h}_{seen[h]}")
+            else:
+                seen[h] = 1
+                headers.append(h)
         return [
             {headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers))}
             for r in rows[1:]
-            if any(v is not None and str(v).strip() != "" for v in r)
         ]
     with open(path, "rb") as fb:
         raw_bytes = fb.read()
     raw_all, _enc_used = decode_vn_bytes(raw_bytes)
     sample = raw_all[:4096]
-    delim = "\t" if sample.count("\t") > sample.count(",") else (";" if sample.count(";") > sample.count(",") else ",")
+    try:
+        delim = csv.Sniffer().sniff(sample, delimiters=",;\t").delimiter
+    except csv.Error:
+        counts: dict[str, int] = {}
+        for cand in (",", ";", "\t"):
+            in_quote = False
+            n = 0
+            for ch in sample:
+                if ch == '"':
+                    in_quote = not in_quote
+                elif ch == cand and not in_quote:
+                    n += 1
+            counts[cand] = n
+        delim = max(counts, key=counts.get)
     reader = csv.DictReader(io.StringIO(raw_all, newline=""), delimiter=delim)
     return [dict(r) for r in reader]
 
@@ -907,8 +929,8 @@ def _scan_xlsx_formula_errors(path: str) -> list[str]:
     wb_v = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
         for name in wb_f.sheetnames:
-            rows_f = wb_f[name].iter_rows(max_row=1000, values_only=True)
-            rows_v = wb_v[name].iter_rows(max_row=1000, values_only=True)
+            rows_f = wb_f[name].iter_rows(values_only=True)
+            rows_v = wb_v[name].iter_rows(values_only=True)
             for ridx, (rf, rv) in enumerate(itertools.zip_longest(rows_f, rows_v, fillvalue=()), 1):
                 for cidx, (cf, cv) in enumerate(itertools.zip_longest(rf or (), rv or (), fillvalue=None), 1):
                     if isinstance(cf, str) and cf.startswith("=") and cv is None:
@@ -1089,6 +1111,8 @@ def write_xlsx(path: str, sheets: dict[str, list[Any]], recalc: bool = True) -> 
         LAST_RECALC_ERRORS = list(errs)
         if errs:
             print(f"[vnpt_kit WARN] recalc_xlsx errors: {errs}", file=sys.stderr)
+    else:
+        LAST_RECALC_ERRORS = []
     return path
 
 
@@ -1103,13 +1127,19 @@ def parse_vn_date(val: Any) -> _dt.date | None:
     if isinstance(val, (int, float)) and 20000 < val < 80000:
         return (_dt.datetime(1899, 12, 30) + _dt.timedelta(days=int(val))).date()
     s = re.sub(r"\s+", " ", unicodedata.normalize("NFC", str(val))).strip()
+    s_date = re.sub(
+        r"(?:[T ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s*$",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
     for pat, order in (
         (r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$", ("y", "m", "d")),
         (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$", ("d", "m", "y")),
         (r"^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})$", ("d", "m", "y2")),
         (r"^ngày\s+(\d{1,2})\s+tháng\s+(\d{1,2})\s+năm\s+(\d{4})$", ("d", "m", "y")),
     ):
-        m = re.match(pat, s, flags=re.I)
+        m = re.match(pat, s_date, flags=re.I)
         if m:
             nums = [int(x) for x in m.groups()]
             d = dict(zip(order, nums))
@@ -1120,13 +1150,13 @@ def parse_vn_date(val: Any) -> _dt.date | None:
                 return None
     return None
 
-
 def parse_vn_number(val: Any) -> float | None:
-    """Parse Vietnamese formatted numbers (e.g. '1.234.567,5 vnđ', '(1.250)', '0.125', '1,2 triệu')."""
+    """Parse Vietnamese formatted numbers (e.g. '1.234.567,5 vnd', '(1.250)', '0.125', '1,2 triệu')."""
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        return float(val)
+        out = float(val)
+        return out if math.isfinite(out) else None
     s = unicodedata.normalize("NFC", str(val)).replace("\xa0", " ").replace("\u202f", " ").replace("\u200b", "")
     s = s.strip().lower()
     if not s:
@@ -1135,11 +1165,16 @@ def parse_vn_number(val: Any) -> float | None:
     if s.startswith("(") and s.endswith(")"):
         neg = True
         s = s[1:-1].strip()
-    s = re.sub(r"(?<![^\W\d_])(?:vnđ|vnd|đồng|đ)(?![^\W\d_])", " ", s)
+    s = re.sub(r"(?<![^\W\d_])(?:vnd|vnđ|đồng|đ)(?![^\W\d_])", " ", s)
     s = re.sub(r"\s*%\s*$", "", s)
     s = re.sub(r"\s+", " ", s).strip()
     if not s:
         return None
+    if s.startswith("(") and s.endswith(")"):
+        neg = not neg
+        s = s[1:-1].strip()
+        if not s:
+            return None
     mult = 1.0
     for unit, factor in (
         ("tỷ", 1_000_000_000.0),
@@ -1188,8 +1223,9 @@ def parse_vn_number(val: Any) -> float | None:
         num = float(s) * mult
     except ValueError:
         return None
+    if not math.isfinite(num):
+        return None
     return -num if neg else num
-
 
 def normalize_nfc(text: str) -> str:
     """Normalize Vietnamese Unicode to NFC and collapse redundant spaces."""

@@ -279,17 +279,17 @@ def select_turn_decision(
     has_effort_budget: bool = True,
     force_medium_next: bool = False,
     pro_turns_used: int = 0,
-    pro_turn_cap: int = 8,
+    pro_turn_cap: int = 18,
     remaining_sec: float = 540.0,
     step_idx: int = 0,
     plan_pinned: bool = False,
     xhigh_turns_used: int = 0,
     xhigh_turn_cap: int = 2,
     medium_turns_used: int = 0,
-    medium_turn_cap: int = 8,
+    medium_turn_cap: int = 14,
     medium_finalize_done: bool = False,
     escalate_turns_used: int = 0,
-    escalate_turn_cap: int = 6,
+    escalate_turn_cap: int = 10,
     recent_error_count: int = 0,
 ) -> tuple[str, bool, bool, str, str]:
     """Single source of truth for per-turn model AND reasoning effort selection.
@@ -361,7 +361,7 @@ def select_turn_decision(
         return models["pro"], True, False, _pick_pro_effort(), "mode_pro"
 
     if mode == "swift":
-        hard_error_ceiling = max(pro_turn_cap + 4, 12)
+        hard_error_ceiling = max(pro_turn_cap + 4, 22)
         if (
             consecutive_errors >= 2
             and pro_turns_used < hard_error_ceiling
@@ -377,7 +377,7 @@ def select_turn_decision(
         return models["swift"], False, False, "low", "mode_swift"
 
     pro_reason = ""
-    hard_error_ceiling = max(pro_turn_cap + 4, 12)
+    hard_error_ceiling = max(pro_turn_cap + 4, 22)
     if (
         pro_cooldown_active
         and pro_turns_used < pro_turn_cap
@@ -476,16 +476,16 @@ def select_turn_model(
     prompt_chars: int = 0,
     flash_ctx_threshold_chars: int = 20000,
     escalate_turns_used: int = 0,
-    escalate_turn_cap: int = 6,
+    escalate_turn_cap: int = 10,
     pro_turns_used: int = 0,
-    pro_turn_cap: int = 8,
+    pro_turn_cap: int = 18,
     remaining_sec: float = 540.0,
     step_idx: int = 0,
     plan_pinned: bool = False,
     xhigh_turns_used: int = 0,
     xhigh_turn_cap: int = 2,
     medium_turns_used: int = 0,
-    medium_turn_cap: int = 8,
+    medium_turn_cap: int = 14,
     medium_finalize_done: bool = False,
     recent_error_count: int = 0,
 ) -> tuple[str, bool, bool]:
