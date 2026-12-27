@@ -513,7 +513,7 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     if name != "pin_fact":
         exact_sig = hashlib.sha1(json.dumps(
             {"n": name, "a": args, "ok": result.ok,
-             "h": hashlib.sha1((result.text or "").encode("utf-8", "replace")).hexdigest()[:12]},
+             "h": hashlib.sha1((result.text or "").encode("utf-8", "replace")).hexdigest()[:12] if name == "gui_act" else ""},
             sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")).hexdigest()[:16]
         ctx.repeated_action = bool(ctx.last_action_sig and ctx.last_action_sig == exact_sig)
         ctx.last_action_sig = exact_sig

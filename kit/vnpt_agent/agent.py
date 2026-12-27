@@ -404,6 +404,13 @@ class VNPTBuilderAgent(BaseAgent):
                                             observations=observations,
                                             extra={"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
                                                    "effort": actual_effort, "reason": reason, "timed_out": timed_out})
+                        if trace_full:
+                            trace_rows.append({"step_id": len(trace_rows) + 1, "model_name": actual_model,
+                                               "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                                               "tool_calls": tool_calls, "observations_full": observations,
+                                               "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
+                                                         "effort": actual_effort, "reason": reason, "timed_out": timed_out}})
+                            trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
                         await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                         return
                 ctx.repeated_action = step_repeated
