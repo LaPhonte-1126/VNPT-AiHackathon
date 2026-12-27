@@ -36,7 +36,8 @@ class RunCtx:
     initial_hashes: dict[str, str]
     remaining_sec: float
     writes_line_count: int = 0
-    finish_warned_zero_write: bool = False
+    finish_checked_sig: str = ""
+    finish_checks: int = 0
     last_prompt_tokens: int = 0
     last_completion_tokens: int = 0
     flash_cooldown_until: float = 0.0
@@ -391,9 +392,9 @@ async def _gui_act(args: dict, ctx: RunCtx) -> ToolResult:
         display=ctx.x11_display, take_screenshot=bool(args.get("take_screenshot", True)),
     )
     mut = ctx.gui_state.writes
-    ctx.state.writes_2xx += mut
+    ctx.state.gui_actions += mut
     ctx.gui_state.writes = 0
-    return ToolResult(text, image_url=url, ok=ok, mut_2xx=mut,
+    return ToolResult(text, image_url=url, ok=ok, mut_2xx=0,
                       is_image=url is not None)
 
 
@@ -413,7 +414,8 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
 
 
 async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
-    del args
+    summary = str((args or {}).get("summary", "")).strip()[:600]
+    # Single exec: compute PROTECTED_DIRS hashes AND /app/output inspection together
     py = (
         "import hashlib,json,os\n"
         "roots="+repr(PROTECTED_DIRS)+"\n"
@@ -425,21 +427,96 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         "    p=os.path.join(dp,f)\n"
         "    try: out[p]=hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
         "    except OSError: pass\n"
-        "print(json.dumps(out))"
+        "# /app/output inspection (recursive, sorted)\n"
+        "outputs=[]\n"
+        "out_dir='/app/output'\n"
+        "if os.path.isdir(out_dir):\n"
+        "  for dp,_,fs in os.walk(out_dir):\n"
+        "   for fname in sorted(fs):\n"
+        "    p=os.path.join(dp,fname)\n"
+        "    if not os.path.isfile(p): continue\n"
+        "    try:\n"
+        "     size=os.path.getsize(p)\n"
+        "     with open(p,'rb') as _fh:\n"
+        "      data=_fh.read()\n"
+        "    except OSError:\n"
+        "     continue\n"
+        "    binary=b'\\x00' in data[:4096]\n"
+        "    preview=''\n"
+        "    if not binary:\n"
+        "     if size>200_000:\n"
+        "      preview='(file văn bản >200KB, chỉ hiện kích thước)'\n"
+        "     else:\n"
+        "      txt=data.decode('utf-8','replace')\n"
+        "      if len(txt)<=1500:\n"
+        "       preview=txt\n"
+        "      else:\n"
+        "       preview=txt[:900]+'\\n...[truncated]...\\n'+txt[-450:]\n"
+        "    sha=hashlib.sha256(data).hexdigest()[:12]\n"
+        "    outputs.append({'path':p,'size':size,'sha':sha,'preview':preview,'binary':binary})\n"
+        "  if len(outputs)>12:\n"
+        "   keep=outputs[:12]\n"
+        "   rest=outputs[12:]\n"
+        "   outputs=keep+[{'path':o['path'],'size':o['size'],'sha':o['sha'],'preview':None,'capped':True,'binary':o['binary']} for o in rest]\n"
+        "print(json.dumps({'hashes':out,'outputs':outputs}))"
     )
     rc, out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(py), 30)
-    if rc == 0:
-        current = json.loads(out.strip().splitlines()[-1])
-        if current != ctx.initial_hashes:
-            return ToolResult("finish bị chặn: protected-dir hashes đã thay đổi.", ok=False)
-    if (ctx.gui_backend or ctx.has_web) and ctx.state.writes_2xx == 0:
-        if not ctx.finish_warned_zero_write and ctx.remaining_sec >= 45:
-            ctx.finish_warned_zero_write = True
-            output = ", ".join(ctx.state.output_files) if ctx.state.output_files else "(không có)"
-            return ToolResult(
-                f"[Dữ kiện: writes_2xx=0, output={output}] Chưa ghi nhận HTTP/GUI write 2xx nào; nếu bài yêu cầu ghi/duyệt thì kiểm tra lại trước khi finish (nếu bài chỉ đọc thì gọi finish lại để kết thúc).",
-                ok=True,
-            )
+    result_obj = None
+    if rc == 0 and out.strip():
+        try:
+            result_obj = json.loads(out.strip().splitlines()[-1])
+        except (json.JSONDecodeError, KeyError, IndexError, TypeError):
+            result_obj = None
+    hashes = result_obj.get("hashes", {}) if result_obj else {}
+    outputs = result_obj.get("outputs", []) if result_obj else []
+
+    # Hard-block if protected-dir hashes changed (only when the exec succeeded)
+    if rc == 0 and result_obj is not None and hashes != ctx.initial_hashes:
+        return ToolResult("finish bị chặn: protected-dir hashes đã thay đổi.", ok=False)
+
+    # Compute signature for check gate
+    output_items = [(o["path"], o["size"], o["sha"]) for o in outputs]
+    sig = hashlib.sha1(
+        json.dumps([ctx.state.writes_2xx, ctx.state.gui_actions, output_items], ensure_ascii=False)
+        .encode("utf-8", "replace")
+    ).hexdigest()[:16]
+
+    if ctx.remaining_sec >= 45 and ctx.finish_checks < 2 and sig != ctx.finish_checked_sig:
+        ctx.finish_checked_sig = sig
+        ctx.finish_checks += 1
+        # Build output text for the check response
+        lines = []
+        header = f"[Kiểm chứng trước finish #{ctx.finish_checks}] http_writes_2xx={ctx.state.writes_2xx} gui_actions={ctx.state.gui_actions}"
+        lines.append(header)
+        # explicitly note gui_actions chỉ là thao tác UI, không xác nhận ghi DB
+        lines.append("[Ghi chú] gui_actions chỉ là thao tác UI, không xác nhận ghi DB")
+        if summary:
+            lines.append(summary)
+        # /app/output exact list with sizes and verbatim previews
+        if outputs:
+            for o in outputs:
+                p = o["path"]
+                s = o["size"]
+                pr = o["preview"]
+                if o.get("binary"):
+                    lines.append(f"{p} ({s}B, nhị phân)")
+                elif pr is None:
+                    lines.append(f"{p} ({s}B, capped: True)")
+                elif pr == "":
+                    lines.append(f"{p} ({s}B, rỗng)")
+                else:
+                    lines.append(f"{p} ({s}B)")
+                    lines.append(f"  preview: {pr}")
+        else:
+            lines.append("(không có file)")
+        # Concise factual instruction
+        lines.append(
+            "đối chiếu nguyên văn tên khóa/giá trị trong /app/output/* và trạng thái ghi thật (UI/DB) "
+            "với đề bài gốc và dữ liệu trước→sau; nếu lệch thì sửa rồi gọi finish() lại, "
+            "nếu đã đúng (hoặc bài chỉ đọc) thì gọi finish() lại để kết thúc"
+        )
+        text = "\n".join(lines)
+        return ToolResult(text, ok=True)  # done=False — agent.py:381 automatically sets verify_now = True
     return ToolResult("đã hoàn thành", ok=True, done=True)
 
 

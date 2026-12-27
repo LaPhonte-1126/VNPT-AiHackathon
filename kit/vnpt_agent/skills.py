@@ -19,6 +19,7 @@ Trước khi đoán endpoint ghi, luôn gọi discover_write_endpoints(text) / h
 Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè).
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
 Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trước khi ghi, cập nhật pin_fact(key='plan', ...) với danh sách mục [ ]/[x] cùng save_plan(key, items), thực thi apply_plan(plan_path, apply_fn), xem plan_summary(), và sau mỗi ghi 2xx luôn GET đọc lại trạng thái/số lượng thực; chỉ đảo [ ]→[x] sau khi POST/write và GET đọc lại đều thành công.
+**Ghi snapshot trước khi thay đổi:** luôn ghi lại trạng thái gốc (`before`) trước khi thực hiện POST/write — chụp body/hash để so sánh diff/classification sau khi ghi, thay vì đọc đè lên DB/temp files đã ghi đè.
 """,
     "files_vn": """\
 [SKILL: files_vn]
@@ -41,6 +42,7 @@ Chế độ: HTTP gui.local:8000 khi gui_backend == "gui_api", ngược lại X1
 Trên bài GUI, thao tác qua gui_act tại đúng URL đã xác minh khi probe; KHÔNG tự đoán/dò IP nội bộ hoặc cổng chưa xuất hiện trong đề bài hoặc probe.
 Hợp đồng gui_act(actions=[...]): mỗi item dùng "type" (KHÔNG dùng "action"); scroll cần integer dy != 0; key dùng "keys": [...]; wait nhận seconds hoặc ms (xử lý local trong Python); click/double_click/triple_click/move/drag (to_x,to_y)/type/screenshot/scroll_stitch. Luôn ưu tiên gui_act hơn curl/xdotool thủ công.
 Quy tắc đệm/an toàn: probe 1 bản ghi trước để khóa luồng click chính xác, sau đó xử lý hàng còn lại hiệu quả; mở menu/dropdown VÀ chọn item trong CÙNG mảng actions (menu bị tắt giữa các lượt); KHÔNG kết hợp click dòng bảng VÀ nút ghi/chấm duyệt cùng batch trước khi khung chi tiết hiển thị ID bản ghi mục tiêu.
+**Ghi snapshot trước khi sửa:** ghi lại trạng thái gốc (`before`) trước khi approve/reject/edit, đọc lại UI/DB sau khi thay đổi trước khi ghi đầu ra cuối cùng.
 Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Không lặp cắt các góc trống tìm con dấu không tồn tại; kiểm tra từng bản đã render một lần, quyết định theo chính sách, thực hiện lưu/chấp thuận/từ chối, rồi đọc lại UI/CSDL để xác thực. Bảng X11 dày đặc: chụp screenshot và batch extract_vision(paths=[...]).
 """,
 }

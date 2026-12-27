@@ -23,6 +23,7 @@ class StateCard:
     step: int = 0
     remaining_sec: int = 0
     has_web_or_gui: bool = False
+    gui_actions: int = 0
 
     def __post_init__(self) -> None:
         self.pinned = {str(k): str(v)[:2000] for k, v in list(self.pinned.items())[:120]}
@@ -37,6 +38,8 @@ class StateCard:
         header = f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"
         if self.step or self.remaining_sec:
             header += f" | step={self.step} | remaining_sec={int(self.remaining_sec)}"
+        if self.gui_actions > 0:
+            header += f" | gui_actions={int(self.gui_actions)}"
         lines = ["[STATE CARD]", header]
         if self.pinned:
             lines.append("pinned:")
@@ -51,7 +54,7 @@ class StateCard:
                 size = self.output_sizes.get(p) if self.output_sizes else None
                 return f"{p} ({int(size)}B)" if size is not None else p
             lines.append("output_files=" + ", ".join(_label(p) for p in self.output_files))
-        if self.writes_2xx > 0 and self.output_files and 0 < self.remaining_sec <= 120:
+        if (self.writes_2xx > 0 or self.gui_actions > 0) and self.output_files and 0 < self.remaining_sec <= 120:
             lines.append(
                 f"reminder=SẮP HẾT GIỜ (còn {int(self.remaining_sec)}s, writes_2xx={int(self.writes_2xx)}, đã có output): "
                 "kiểm tra DB/output khớp nhau rồi gọi finish() ngay, tránh ghi đè bằng script mới."
@@ -64,7 +67,7 @@ class StateCard:
                 lines.append("- " + action)
         if self.loaded_skills:
             lines.append("loaded_skills=" + ", ".join(self.loaded_skills))
-        if self.has_web_or_gui and self.writes_2xx == 0 and 0 < self.remaining_sec <= 180:
+        if self.has_web_or_gui and self.writes_2xx == 0 and self.gui_actions == 0 and 0 < self.remaining_sec <= 180:
             lines.append(
                 f"reminder=CHƯA GHI WEB/DB (writes_2xx=0, còn {int(self.remaining_sec)}s): "
                 "ưu tiên thực hiện ghi/duyệt thực tế và lưu output rồi đọc lại xác minh."
