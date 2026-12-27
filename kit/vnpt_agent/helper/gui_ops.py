@@ -134,7 +134,7 @@ async def run_x11_gui(
             "scroll_dir": sdir_st,
             "scroll_clicks": max(1, min(abs(clicks_st), 10)),
         }
-        return await run_scroll_stitch(
+        return await agent._run_scroll_stitch(
             lambda a, **kw: run_x11_gui(agent, env, a, display=display, **kw),
             scroll_act,
             max_scrolls=max_scrolls,
@@ -366,7 +366,7 @@ async def run_gui_desktop(
             "y": _coord_int(seq[0].get("y"), 360),
             "dy": dy_st,
         }
-        return await run_scroll_stitch(
+        return await agent._run_scroll_stitch(
             lambda a, **kw: run_gui_desktop(agent, env, a, **kw),
             scroll_act,
             max_scrolls=max_scrolls,
