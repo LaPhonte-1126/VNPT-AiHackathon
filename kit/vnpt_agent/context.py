@@ -59,12 +59,12 @@ def estimate_tokens(messages: list[dict], tools: list[dict] | None = None) -> in
                 if part.get("type") == "text":
                     chars += len(str(part.get("text") or ""))
                 elif part.get("type") == "image_url":
-                    chars += int(800 * 3.2)
+                    chars += int(800 * 2.4)
         if message.get("tool_calls"):
             chars += len(json.dumps(message["tool_calls"], ensure_ascii=False))
     if tools:
         chars += len(json.dumps(tools, ensure_ascii=False))
-    return int(chars / 3.2)
+    return int(chars / 2.4)
 
 
 def strip_oldest_image(messages: list[dict]) -> bool:

@@ -138,7 +138,8 @@ async def call_llm(
 
         if "pro" not in model_lower:
             thinking_env = "VNPT_FLASH_THINKING" if "flash" in model_lower else "VNPT_SWIFT_THINKING"
-            if os.environ.get(thinking_env, "0") != "1":
+            default_think = "0" if "flash" in model_lower else "1"
+            if os.environ.get(thinking_env, default_think) != "1":
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         elif effort:
             kwargs["reasoning_effort"] = effort

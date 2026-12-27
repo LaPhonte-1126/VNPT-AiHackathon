@@ -290,9 +290,11 @@ class VNPTBuilderAgent(BaseAgent):
                     await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                 llm_started = time.monotonic()
                 try:
+                    swift_think = os.environ.get("VNPT_SWIFT_THINKING", "1") == "1"
+                    max_out = 8192 if ("pro" in model.lower() or last_tool == "exec_python" or ("swift" in model.lower() and swift_think)) else 4096
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
                         client, model, view_messages, tool_schemas,
-                        effort=effort, max_tokens=8192 if ("pro" in model.lower() or last_tool == "exec_python") else 4096,
+                        effort=effort, max_tokens=max_out,
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason)
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
