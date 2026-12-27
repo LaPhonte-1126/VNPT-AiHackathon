@@ -263,7 +263,13 @@ class VNPTBuilderAgent(BaseAgent):
                 if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
                         and not ctx.saw_rate_limit and ctx.remaining_sec >= 90 and models.get("flash")):
                     summary_text, s_pt, s_ct = await summarize_dropped_with_flash(
-                        client, models["flash"], dropped_preview, timeout_sec=12.0)
+                        client,
+                        models["flash"],
+                        dropped_preview,
+                        goal=instruction[:400],
+                        state_summary=state.render()[:600],
+                        timeout_sec=12.0,
+                    )
                     last_summary_sig = summary_sig
                     if summary_text:
                         view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})

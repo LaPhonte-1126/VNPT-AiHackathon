@@ -301,22 +301,32 @@ async def summarize_dropped_with_flash(
     model: str,
     dropped_preview: str,
     *,
+    goal: str = "",
+    state_summary: str = "",
     timeout_sec: float = 12.0,
 ) -> tuple[str, int, int]:
     if not dropped_preview:
         return "", 0, 0
     prompt = (
-        "Chỉ trích xuất CHÍNH XÁC sự kiện, con số, ID, đường dẫn file, endpoint, "
-        "HTTP status và lỗi có trong đoạn văn dưới đây; không suy đoán, không diễn giải "
-        "hoặc thêm thông tin; tối đa 10 dòng gạch đầu dòng ngắn."
+        "Dựa vào mục tiêu và trạng thái hiện tại, chỉ TRÍCH NGUYÊN VĂN các dữ kiện quan trọng "
+        "(quy tắc/ngoại lệ nghiệp vụ, con số, ngày tháng, ID, đường dẫn file, endpoint, mã HTTP, lỗi) "
+        "từ các lượt cũ dưới đây; gắn nhãn nguồn/bước nếu có. "
+        "TUYỆT ĐỐI không diễn giải lại số liệu/điều kiện, không suy đoán, không lặp mục đã có trong STATE CARD. "
+        "Tối đa 10 gạch đầu dòng ngắn."
     )
+    parts = []
+    if goal.strip():
+        parts.append("[MỤC TIÊU]\n" + goal.strip()[:400])
+    if state_summary.strip():
+        parts.append("[STATE CARD HIỆN TẠI]\n" + state_summary.strip()[:600])
+    parts.append("[LƯỢT CŨ BỊ NÉN]\n" + dropped_preview)
     try:
         response = await asyncio.wait_for(
             client.chat.completions.create(
                 model=model,
                 messages=[
                     {"role": "system", "content": prompt},
-                    {"role": "user", "content": dropped_preview},
+                    {"role": "user", "content": "\n\n".join(parts)},
                 ],
                 max_tokens=500,
                 extra_body={"chat_template_kwargs": {"enable_thinking": False}},
