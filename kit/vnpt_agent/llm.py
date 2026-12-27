@@ -111,7 +111,7 @@ def choose_model(
             chosen = models["swift"]
             effort = ""
             reason = "vision pro-turn cap reached"
-    elif st.last_tool == "read_file" and st.step >= 2:
+    elif st.last_tool == "read_file" and 2 <= st.step <= 5 and not st.after_ocr:
         chosen = models["flash"]
         effort = ""
         reason = "pure bulk read"

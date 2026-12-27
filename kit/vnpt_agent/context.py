@@ -18,6 +18,9 @@ class StateCard:
     recent_actions: list[str] = field(default_factory=list)
     ocr_files: list[str] = field(default_factory=list)
     loaded_skills: list[str] = field(default_factory=list)
+    step: int = 0
+    remaining_sec: int = 0
+    has_web_or_gui: bool = False
 
     def __post_init__(self) -> None:
         self.pinned = {str(k): str(v)[:1200] for k, v in list(self.pinned.items())[:120]}
@@ -28,7 +31,10 @@ class StateCard:
         self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
 
     def render(self) -> str:
-        lines = ["[STATE CARD]", f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"]
+        header = f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"
+        if self.step or self.remaining_sec:
+            header += f" | step={self.step} | remaining_sec={int(self.remaining_sec)}"
+        lines = ["[STATE CARD]", header]
         if self.pinned:
             lines.append("pinned=" + "; ".join(f"{k}={v}" for k, v in self.pinned.items()))
         if self.verified_endpoints:
@@ -43,6 +49,11 @@ class StateCard:
                 lines.append("- " + action)
         if self.loaded_skills:
             lines.append("loaded_skills=" + ", ".join(self.loaded_skills))
+        if self.has_web_or_gui and self.writes_2xx == 0 and 0 < self.remaining_sec <= 180:
+            lines.append(
+                f"reminder=CHƯA GHI WEB/DB (writes_2xx=0, còn {int(self.remaining_sec)}s): "
+                "ưu tiên thực hiện ghi/duyệt thực tế và lưu output rồi đọc lại xác minh."
+            )
         return "\n".join(lines)
 
 

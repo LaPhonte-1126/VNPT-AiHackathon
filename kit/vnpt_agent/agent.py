@@ -268,6 +268,9 @@ class VNPTBuilderAgent(BaseAgent):
                 view_messages = [messages[0], messages[1]] + messages[2:]
                 view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
                                                          keep_recent_turns=6, tools=tool_schemas)
+                state.step = step
+                state.remaining_sec = int(ctx.remaining_sec)
+                state.has_web_or_gui = bool(has_web or gui_backend)
                 state_card = {"role": "user", "content": state.render()}
                 view_messages.append(state_card)
                 dropped_preview = cstats.get("dropped_preview", "")
