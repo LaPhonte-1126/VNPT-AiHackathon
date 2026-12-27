@@ -358,6 +358,9 @@ class VNPTBuilderAgent(BaseAgent):
                             ctx.last_completion_tokens += f_ct
                         else:
                             shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
+                    if not result.is_ocr and len(shown_text) > 24000:
+                        await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                        shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; bản đầy đủ tại /tmp/work/history.jsonl (JSONL từng dòng)]\n\n" + shown_text[-6000:]
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if fn == "finish" and not result.done:
                         verify_now = True

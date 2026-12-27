@@ -363,14 +363,18 @@ async def filter_long_output_with_flash(
     goal: str = "",
     timeout_sec: float = 10.0,
 ) -> tuple[str, int, int, bool]:
-    if not text or len(text) <= 8000 or len(text) > 24000:
+    if not text or len(text) <= 8000:
         return "", 0, 0, False
+    if len(text) > 24000:
+        text_for_flash = text[:12000] + "\n...[giữa đã lược khi lọc]...\n" + text[-12000:]
+    else:
+        text_for_flash = text
     prompt = (
         "Lọc đầu ra công cụ quá dài theo mục tiêu đề bài. Chỉ TRÍCH NGUYÊN VĂN các đoạn/dòng/khóa JSON "
         "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
         "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
     )
-    user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text[:24000]}"
+    user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text_for_flash}"
     return await _call_flash_extract(client, model, prompt, user_text, max_tokens=700, timeout_sec=timeout_sec)
 
 

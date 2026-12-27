@@ -292,8 +292,7 @@ async def _read_file(args: dict, ctx: RunCtx) -> ToolResult:
             "p=" + repr(path) + "; lines=open(p,'r',encoding='utf-8',errors='replace').read().splitlines(); "
             "print('\\n'.join(lines[max(0," + str(start - 1) + "):" + str(end) + "]))"
         )
-    await ctx.upload_text_fn("/tmp/readtool.py", "import sys\nsys.path.insert(0,'/tmp')\n" + code)
-    rc, out, err = await ctx.exec_fn("python3 /tmp/readtool.py", 60)
+    rc, out, err = await ctx.exec_fn("python3 -c " + shlex.quote("import sys; sys.path.insert(0,'/tmp'); " + code), 60)
     return ToolResult((out or err).strip() or f"exit_code={rc}", ok=rc == 0)
 
 

@@ -151,8 +151,9 @@ async def extract_vision_batch(
     err_429_count = 0
     pack_size = 2 if high_precision else 4
 
-    for start in range(0, len(items), pack_size):
-        chunk = items[start:start + pack_size]
+    sem = asyncio.Semaphore(2)
+
+    async def process_chunk(chunk):
         valid = []
         for source, page, image_path, kind in chunk:
             if kind != "image":
@@ -162,7 +163,7 @@ async def extract_vision_batch(
             if raw:
                 valid.append((source, page, image_path, raw))
         if not valid:
-            continue
+            return None
 
         content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
         if len(valid) > 1:
@@ -176,43 +177,47 @@ async def extract_vision_batch(
         response_text = ""
         chunk_rate_limited = False
         chunk_had_429 = False
+        saw_429_local = False
+        pt_inc = 0
+        ct_inc = 0
         attempt = 0
         chunk_model = model
-        while attempt <= 1:
-            try:
-                response = await asyncio.wait_for(
-                    client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
-                    timeout=min(45.0, max(5.0, rem())),
-                )
-                response_text = response.choices[0].message.content or ""
-                usage = getattr(response, "usage", None)
-                pt += int(getattr(usage, "prompt_tokens", 0) or 0)
-                ct += int(getattr(usage, "completion_tokens", 0) or 0)
-                chunk_rate_limited = False
-                break
-            except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
-                if isinstance(exc, RateLimitError) or _is_429(exc):
-                    saw_rate_limit = True
-                    chunk_rate_limited = True
-                    chunk_had_429 = True
-                    if attempt == 0:
-                        alt = None
-                        if "pro" in chunk_model.lower():
-                            alt = swift
-                        elif "swift" in chunk_model.lower():
-                            alt = flash or pro
-                        elif "flash" in chunk_model.lower():
-                            alt = swift
-                        if alt and alt != chunk_model and rem() >= 25:
-                            chunk_model = alt
-                            attempt += 1
-                            continue
-                        delay = rate_limit_delay_sec(exc, 0, rem())
-                        if delay > 0 and rem() - delay >= 25:
-                            await asyncio.sleep(delay)
-                            attempt += 1
-                            continue
-                break
+        async with sem:
+            while attempt <= 1:
+                try:
+                    response = await asyncio.wait_for(
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
+                        timeout=min(45.0, max(5.0, rem())),
+                    )
+                    response_text = response.choices[0].message.content or ""
+                    usage = getattr(response, "usage", None)
+                    pt_inc = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct_inc = int(getattr(usage, "completion_tokens", 0) or 0)
+                    chunk_rate_limited = False
+                    break
+                except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                    if isinstance(exc, RateLimitError) or _is_429(exc):
+                        saw_429_local = True
+                        chunk_rate_limited = True
+                        chunk_had_429 = True
+                        if attempt == 0:
+                            alt = None
+                            if "pro" in chunk_model.lower():
+                                alt = swift
+                            elif "swift" in chunk_model.lower():
+                                alt = flash or pro
+                            elif "flash" in chunk_model.lower():
+                                alt = swift
+                            if alt and alt != chunk_model and rem() >= 25:
+                                chunk_model = alt
+                                attempt += 1
+                                continue
+                            delay = rate_limit_delay_sec(exc, 0, rem())
+                            if delay > 0 and rem() - delay >= 25:
+                                await asyncio.sleep(delay)
+                                attempt += 1
+                                continue
+                    break
 
         parsed = (_parse_packed_ocr_response(response_text, len(valid))
                   if len(valid) > 1 else [strip_ocr_chatter(response_text)])
@@ -233,13 +238,43 @@ async def extract_vision_batch(
                 )
                 parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
                 usage = getattr(response, "usage", None)
-                pt += int(getattr(usage, "prompt_tokens", 0) or 0)
-                ct += int(getattr(usage, "completion_tokens", 0) or 0)
+                pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
             except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                 if isinstance(exc, RateLimitError) or _is_429(exc):
-                    saw_rate_limit = True
+                    saw_429_local = True
                     single_429_indices.add(i)
                 parsed[i] = None
+
+        return {
+            "valid": valid,
+            "parsed": parsed,
+            "chunk_rate_limited": chunk_rate_limited,
+            "chunk_had_429": chunk_had_429,
+            "single_429_indices": single_429_indices,
+            "chunk_model": chunk_model,
+            "pt_inc": pt_inc,
+            "ct_inc": ct_inc,
+            "saw_429": saw_429_local,
+        }
+
+    chunks = [items[start:start + pack_size] for start in range(0, len(items), pack_size)]
+    chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks])
+
+    for result in chunk_results:
+        if result is None:
+            continue
+        pt += result["pt_inc"]
+        ct += result["ct_inc"]
+        if result["saw_429"]:
+            saw_rate_limit = True
+
+        valid = result["valid"]
+        parsed = result["parsed"]
+        chunk_rate_limited = result["chunk_rate_limited"]
+        chunk_had_429 = result["chunk_had_429"]
+        single_429_indices = result["single_429_indices"]
+        chunk_model = result["chunk_model"]
 
         for i, (source, page, image_path, raw) in enumerate(valid):
             if chunk_rate_limited or i in single_429_indices:
