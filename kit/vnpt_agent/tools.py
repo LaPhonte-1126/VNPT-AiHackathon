@@ -1,9 +1,7 @@
 """Tool schemas, safety guards, and flat dispatch for VNPT tasks."""
 from __future__ import annotations
 
-import ast
 import asyncio
-import importlib.util
 import json
 import os
 import shlex
@@ -98,19 +96,53 @@ def build_tool_schemas(*, has_gui: bool) -> list[dict]:
     return tools
 
 
-def build_system_prompt(has_gui: bool, has_web: bool) -> str:
-    del has_web
-    gui = " Gọi gui_act với action array: mỗi phần tử có `type`; scroll đặt `dy != 0`." if has_gui else ""
+def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
+    """Fixed short core system prompt (prefix-cache friendly); surface skills go into messages[1]."""
+    del has_gui, has_web
     return (
-        "Làm việc bằng chứng, không đoán. Gom công việc độc lập vào 1 exec_python. "
-        "Trong Python dùng sys.path.insert(0,'/tmp') và import vnpt_kit. "
-        "Đọc XLSX qua read_xlsx_sheets(path) -> {max_row,max_col,cells,formulas,merged_cells}. "
-        "HTTP dùng vnpt_kit.HttpSession.from_session_file('/app/.session'); session cookie dùng "
-        "curl -H 'Cookie: $(cat /app/.session)' thay vì -b/--cookie. "
-        "Tải nhị phân bằng download/get_bytes; OCR dùng trực tiếp extract_vision, không nằm trong vnpt_kit."
-        + gui +
-        " Viết/output chỉ ngoài protected dirs; kiểm tra kết quả, ghi file, rồi finish."
-    )[:1200]
+        "Làm việc dựa trên bằng chứng thật, không suy đoán. "
+        "Gom các bước đọc/xử lý/kiểm tra độc lập vào 1 lần `exec_python` (chạy `/tmp/solve.py`, đã có sẵn `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến). "
+        "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa. "
+        "Luôn xác minh kết quả thực tế (tệp `/app/output` và số lần ghi DB/API thành công) trước khi gọi `finish`."
+    )
+
+
+def build_surface_skills(*, has_web: bool, gui_backend: str, probe_text: str, instruction: str) -> str:
+    """Compact separate instructions loaded only for surfaces relevant to this task."""
+    blob = (probe_text + " " + instruction).lower()
+    blocks: list[str] = []
+    if has_web or any(k in blob for k in ("http://", "https://", "api", "session", "portal", "web")):
+        blocks.append(
+            "[SKILL: WEB/API] Dùng `vnpt_kit.HttpSession.from_session_file('/app/.session')` "
+            "(hoặc `curl -H \"Cookie: $(cat /app/.session)\"`, KHÔNG dùng `-b /app/.session`). "
+            "Tải PDF/XLSX/ảnh bằng `download`/`get_bytes` (không dùng `get`). "
+            "Kiểm `discover_write_endpoints`/`http_forms` trước khi đoán endpoint ghi; "
+            "`get_all_pages` tự phân trang; `save_plan`/`apply_plan` quản lý danh sách mục ghi; "
+            "đọc lại trạng thái thật sau khi ghi 2xx."
+        )
+    if any(ext in blob for ext in (".xlsx", ".xls", ".csv", ".docx", ".xml", ".json", ".log")):
+        blocks.append(
+            "[SKILL: FILES/VN] Đọc XLSX qua `vnpt_kit.read_xlsx_sheets(path)` trả "
+            "`{sheet: {max_row, max_col, cells, formulas, merged_cells}}`; "
+            "đọc dạng dòng qua `read_table(path)`; sửa ô giữ định dạng qua `update_xlsx_cells` + `recalc_xlsx`. "
+            "Số/ngày/mã hóa tiếng Việt dùng `parse_vn_number`, `parse_vn_date`, `decode_vn_bytes`, `match_vn_entity`."
+        )
+    if any(ext in blob for ext in (".pdf", ".png", ".jpg", ".jpeg", "ocr", "scan", "chứng từ", "hóa đơn")):
+        blocks.append(
+            "[SKILL: OCR/PDF] PDF có text dùng `vnpt_kit.read_pdf(path)`. "
+            "PDF scan hoặc nhiều ảnh gọi trực tiếp tool `extract_vision(paths=[...])` (KHÔNG nằm trong `vnpt_kit`); "
+            "chỉ bật `high_precision=True` khi chữ viết tay/mờ/con dấu; "
+            "kết quả lưu ở `/tmp/work/ocr/*.txt` kèm `vnpt_kit.ocr_index()`."
+        )
+    if gui_backend:
+        mode_note = "HTTP `gui.local:8000`" if gui_backend == "gui_api" else "X11 `xdotool`"
+        blocks.append(
+            f"[SKILL: GUI ({mode_note})] Dùng `gui_act(actions=[...])`; mỗi phần tử trong `actions` bắt buộc dùng `\"type\"` "
+            "(không dùng `\"action\"`), `scroll` đặt `dy != 0`, `key` dùng mảng `\"keys\"`. "
+            "Gộp nhiều thao tác chắc chắn vào 1 mảng `actions`; mở menu/dropdown và chọn mục trong cùng 1 lượt; "
+            "nhìn ảnh lưới 100px và xác minh trạng thái UI/DB thật sau khi lưu/duyệt."
+        )
+    return "\n".join(blocks)
 
 
 def _path_protected(path: str) -> bool:
@@ -118,9 +150,28 @@ def _path_protected(path: str) -> bool:
     return any(normalized == root or normalized.startswith(root + "/") for root in PROTECTED_DIRS)
 
 
-def _text_targets_protected(text: str) -> bool:
+def _targets_protected_write(name: str, text: str) -> bool:
+    """Block obvious mutations/deletions of PROTECTED_DIRS without blocking read access."""
     compact = text.replace("\\", "/")
-    return any(root in compact for root in PROTECTED_DIRS)
+    hit_roots = [root for root in PROTECTED_DIRS if root in compact]
+    if not hit_roots:
+        return False
+    low = compact.lower()
+    if name == "run_bash":
+        write_ops = ("rm ", "rm\t", "mv ", "unlink ", "truncate ", "sed -i", "tee ", "chmod ", "chown ")
+        if any(op in low for op in write_ops):
+            return True
+        if any((">" + r) in low or ("> " + r) in low or (">>" + r) in low or (">> " + r) in low for r in hit_roots):
+            return True
+        return False
+    # exec_python: allow open(p, 'r') / read_pdf / read_xlsx_sheets; block destructive calls referencing protected dirs
+    py_writes = ("os.remove", "os.unlink", "os.rename", "os.replace", "shutil.rmtree", "shutil.move", "write_bytes(", "write_text(")
+    if any(op in low for op in py_writes):
+        return True
+    for mode in ("'w'", '"w"', "'wb'", '"wb"', "'a'", '"a"', "'ab'", '"ab"', "'x'", '"x"', "'r+'", '"r+"'):
+        if mode in low and "open(" in low:
+            return True
+    return False
 
 
 def _blocks_xvfb(text: str) -> bool:
@@ -129,25 +180,14 @@ def _blocks_xvfb(text: str) -> bool:
     return ("pkill" in lowered or "killall" in lowered) and "xvfb" in lowered
 
 
-def _missing_modules(code: str) -> list[str]:
-    tree = ast.parse(code)
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update(alias.name.split(".")[0] for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            names.add(node.module.split(".")[0])
-    return sorted(name for name in names if importlib.util.find_spec(name) is None)
-
-
 def _guard(name: str, args: dict) -> str:
     if name in ("run_bash", "exec_python"):
         text = str(args.get("command", "") or args.get("code", ""))
-        if _text_targets_protected(text):
+        if _targets_protected_write(name, text):
             return "Chặn: không được ghi/xóa/cập nhật trong PROTECTED_DIRS (/app/files, /app/du_lieu_cu, /app/backup)."
     if name in ("write_file", "edit_file"):
         text = str(args.get("path", ""))
-        if _text_targets_protected(text):
+        if _path_protected(text):
             return "Chặn: không được ghi/xóa/cập nhật trong PROTECTED_DIRS (/app/files, /app/du_lieu_cu, /app/backup)."
     if name in ("run_bash", "exec_python"):
         code = str(args.get("command", "") or args.get("code", ""))

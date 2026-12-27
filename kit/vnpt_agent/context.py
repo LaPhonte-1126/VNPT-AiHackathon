@@ -158,26 +158,23 @@ def compact_messages(
 
     stats["stripped_images"] = _strip_old_images_keep_recent(result)
 
-    for message in result:
-        if message.get("role") == "tool" and _truncate_tool_output(message):
-            stats["truncated_tool_outputs"] += 1
-
+    recent_start = max(0, len(result) - max(0, keep_recent))
     protected = set()
     if len(result) > 0:
         protected.add(0)
     if len(result) > 1:
         protected.add(1)
-    for index in range(max(0, len(result) - max(0, keep_recent)), len(result)):
+    for index in range(recent_start, len(result)):
         protected.add(index)
     for index, message in enumerate(result):
-        pinned_text = _content_text(message).lower()
+        text = _content_text(message)
+        pinned_text = text.lower()
         if (
             message.get("role") == "user"
             and index not in (0, 1)
             and ("[state card]" in pinned_text or "[pin" in pinned_text or "pinned=" in pinned_text)
         ):
             protected.add(index)
-        text = _content_text(message)
         if (
             message.get("role") == "tool"
             and len(text) <= protected_ocr_chars
@@ -185,49 +182,44 @@ def compact_messages(
         ):
             protected.add(index)
 
-    paired = set()
+    # Truncate ONLY old non-protected tool outputs (never chop the active/recent turns or small OCR!)
     for index, message in enumerate(result):
-        if message.get("role") == "assistant" and message.get("tool_calls"):
-            paired.add(index)
-            for next_index in range(index + 1, min(len(result), index + 16)):
-                if result[next_index].get("role") == "tool":
-                    paired.add(next_index)
-                else:
-                    break
-        elif message.get("role") == "tool":
-            for prior in range(index - 1, max(-1, index - 16), -1):
-                prior_message = result[prior]
-                if prior_message.get("role") == "assistant" and prior_message.get("tool_calls"):
-                    paired.add(index)
-                    paired.add(prior)
-                    break
+        if index not in protected and message.get("role") == "tool" and _truncate_tool_output(message):
+            stats["truncated_tool_outputs"] += 1
 
-    protected.update(paired)
+    # Group contiguous assistant(tool_calls)+tool replies into atomic turns so dropping never orphans a tool reply.
     if estimate_tokens(result, tools) > max_tokens:
-        drop_indices = []
-        for index in range(2, len(result)):
-            if index in protected:
+        drop_indices: list[int] = []
+        i = 2
+        while i < len(result):
+            if i in protected:
+                i += 1
                 continue
-            drop_indices.append(index)
+            group = [i]
+            if result[i].get("role") == "assistant" and result[i].get("tool_calls"):
+                j = i + 1
+                while j < len(result) and result[j].get("role") == "tool":
+                    group.append(j)
+                    j += 1
+            if any(g in protected for g in group):
+                i = group[-1] + 1
+                continue
+            drop_indices.extend(group)
+            i = group[-1] + 1
             if estimate_tokens(
-                [message for i, message in enumerate(result) if i not in drop_indices],
+                [message for k, message in enumerate(result) if k not in set(drop_indices)],
                 tools,
             ) <= max_tokens:
                 break
         if drop_indices:
             drop_set = set(drop_indices)
             marker_index = min(drop_indices)
-            result = [
-                message
-                for index, message in enumerate(result)
-                if index not in drop_set
-            ]
+            result = [message for k, message in enumerate(result) if k not in drop_set]
             marker = {
                 "role": "user",
                 "content": "[ngữ cảnh đã gọn; lịch sử đầy đủ tại /tmp/work/history.jsonl]",
             }
-            insert_at = min(marker_index, len(result))
-            result.insert(insert_at, marker)
+            result.insert(min(marker_index, len(result)), marker)
             stats["inserted_marker"] = 1
             stats["dropped_messages"] = len(drop_indices)
 

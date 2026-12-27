@@ -22,7 +22,7 @@ from . import llm
 from .context import StateCard, compact_messages, format_history_line
 from .gui import GuiState
 from .kit_py import VNPT_KIT_PY
-from .tools import RunCtx, build_system_prompt, build_tool_schemas, dispatch_tool
+from .tools import RunCtx, build_surface_skills, build_system_prompt, build_tool_schemas, dispatch_tool
 from .trajectory import TrajectoryWriter
 
 
@@ -206,9 +206,16 @@ class VNPTBuilderAgent(BaseAgent):
                      lambda path: self._read_bytes(environment, path),
                      gui_backend, x11_display, state, gui_state,
                      initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web)
+        surface_skills = build_surface_skills(
+            has_web=has_web,
+            gui_backend=gui_backend,
+            probe_text=probe_text,
+            instruction=instruction,
+        )
+        intro = instruction + "\n" + probe_text + ("\n\n" + surface_skills if surface_skills else "")
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": build_system_prompt(bool(gui_backend), has_web)},
-            {"role": "user", "content": instruction + "\n" + probe_text},
+            {"role": "system", "content": build_system_prompt()},
+            {"role": "user", "content": intro},
         ]
         history: list[str] = []
         trace_rows: list[dict[str, Any]] = []
@@ -231,14 +238,17 @@ class VNPTBuilderAgent(BaseAgent):
                                        last_tool, has_image, recent_errors, pro_turns,
                                        24, ctx.remaining_sec, after_ocr, after_pin)
                 model, effort, reason = llm.choose_model(route, models)
+                tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
                 state_card = {"role": "user", "content": state.render()}
                 view_messages = [messages[0], messages[1], state_card] + messages[2:]
-                view_messages, _ = compact_messages(view_messages, max_tokens=26000,
-                                                     keep_recent=6, tools=build_tool_schemas(bool(gui_backend)))
+                view_messages, cstats = compact_messages(view_messages, max_tokens=26000,
+                                                         keep_recent=6, tools=tool_schemas)
+                if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
+                    await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                 llm_started = time.monotonic()
                 try:
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
-                        client, model, view_messages, build_tool_schemas(bool(gui_backend)),
+                        client, model, view_messages, tool_schemas,
                         effort=effort, max_tokens=8192 if last_tool == "exec_python" else 4096,
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason)
