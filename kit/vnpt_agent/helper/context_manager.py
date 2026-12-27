@@ -14,23 +14,25 @@ from .compaction import _compact_tool_output, _estimate_chars, _head_tail, _shri
 
 # VNPT gateway measured knee: <12K tokens p50=5.33s vs 12-20K p50=11.39s.
 TARGET_PROMPT_TOKENS = max(6_000, int(os.environ.get("VNPT_TARGET_PROMPT_TOKENS", "11000") or "11000"))
-_SAVED_PATH_RE = re.compile(r"(/tmp/work/(?:outputs|ocr|jobs)/[A-Za-z0-9._-]+)")
-_RECEIPT_SAVED_PATH_RE = re.compile(r"(/tmp/work/[A-Za-z0-9._/-]+)")
+_SAVED_PATH_RE = re.compile(r"(/tmp/work/[A-Za-z0-9._/-]+)")
 _RECEIPT_SIGNAL_RE = re.compile(
     r"\b(?:HTTP|status|20\d|40\d|50\d|total|count|pages|rows|keys|fields|csrf|error|traceback|"
     r"exception|assert|saved|written|ok=|db|ids?|schema)\b",
     re.I,
 )
 _EXIT_CODE_RE = re.compile(r"^exit_code=(-?\d+)")
-_ERR_EXIT_RE = re.compile(r"\b(?:exit_code|rc)\s*=\s*-?[1-9]\d*\b", re.I)
-_ERR_HTTP_RE = re.compile(
+_ERR_MARK_RE = re.compile(
     r"(?:\bHTTP(?:/[\d.]+)?\s+(?:Error\s+)?[45]\d{2}\b|\bACT_HTTP_ERR\b|"
-    r"['\"]?status['\"]?\s*[:=]\s*['\"]?(?:[45]\d{2}|error|fail(?:ed|ure)?)\b)",
+    r"['\"]?status['\"]?\s*[:=]\s*['\"]?(?:[45]\d{2}|error|fail(?:ed|ure)?)\b|"
+    r"\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|\b(?:Error|Exception)\s*:|\bBLOCKER\b)",
     re.I,
 )
-_ERR_EXC_RE = re.compile(r"(?:\b[A-Z][A-Za-z0-9_]*(?:Error|Exception)\b|\b(?:Error|Exception)\s*:|\bBLOCKER\b)")
-_ERR_TB_RE = re.compile(r"\bTraceback\s*\(most recent call last\)", re.I)
 
+def _has_nonzero_exit(text: str) -> bool:
+    m = _EXIT_CODE_RE.match((text or "").lstrip())
+    if m:
+        return m.group(1) != "0"
+    return bool(re.search(r"\b(?:exit_code|rc)\s*=\s*-?[1-9]\d*\b", text or "", re.I))
 
 def extract_error_signatures(text: str, max_items: int = 2) -> list[str]:
     """Extract concise, deduplicated error lines (HTTP 4xx/5xx, Exception, exit_code!=0, status=error/fail, BLOCKER)."""
@@ -42,8 +44,8 @@ def extract_error_signatures(text: str, max_items: int = 2) -> list[str]:
         ln = re.sub(r"\s+", " ", raw_ln).strip()
         if not ln:
             continue
-        is_primary = bool(_ERR_EXIT_RE.search(ln) or _ERR_HTTP_RE.search(ln) or _ERR_EXC_RE.search(ln))
-        is_fallback = (not is_primary) and bool(_ERR_TB_RE.search(ln))
+        is_primary = bool(_has_nonzero_exit(ln) or _ERR_MARK_RE.search(ln))
+        is_fallback = (not is_primary) and ("Traceback (most recent call last)" in ln)
         if not is_primary and not is_fallback:
             continue
         clipped = ln[:160]
@@ -59,7 +61,6 @@ def extract_error_signatures(text: str, max_items: int = 2) -> list[str]:
     if len(primary) < cap and fallback:
         primary.extend(fallback[: cap - len(primary)])
     return primary[:cap]
-
 
 def record_recent_error_sigs(
     buf: list[str],
@@ -89,22 +90,18 @@ def record_recent_error_sigs(
     if len(buf) > limit:
         del buf[:-limit]
 
-
 RECEIPT_STAT_KEYS: tuple[str, ...] = (
     "candidates", "emitted", "skip_authoritative", "skip_newest", "skip_ocr", "skip_short", "skip_tool", "skip_failed",
 )
 _RECEIPT_PREFIXES = ("[biên lai:", "[tổng hợp ", "[đã gộp]")
 
-
 def new_receipt_stats() -> dict[str, int]:
     """Zeroed per-call receipt decision counters (observability only; never alters compaction)."""
     return dict.fromkeys(RECEIPT_STAT_KEYS, 0)
 
-
 def _bump(stats: dict[str, int], *keys: str) -> None:
     for k in keys:
         stats[k] += 1
-
 
 def prompt_role_chars(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> dict[str, int]:
     """Outbound prompt size by role (lengths/counts only, never message contents)."""
@@ -119,7 +116,6 @@ def prompt_role_chars(messages: list[dict[str, Any]], tools: list[dict[str, Any]
     if tools:
         out["tool_schema"] = len(json.dumps(tools, ensure_ascii=False))
     return out
-
 
 class ContextBudget:
     """Closed-loop token pressure tracker fed by real API `usage.prompt_tokens`.
@@ -199,7 +195,6 @@ class ContextBudget:
     def sent_pressure(self, sent_messages: list[dict[str, Any]]) -> float:
         return self.pressure_chars(_estimate_chars(sent_messages), basis="sent")
 
-
 def _extract_target_from_args(tool_name: str, raw_args: str) -> str:
     try:
         args = json.loads(raw_args) if raw_args else {}
@@ -221,7 +216,6 @@ def _extract_target_from_args(tool_name: str, raw_args: str) -> str:
         return str(args["action"])[:32]
     return tool_name
 
-
 def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gist: int = 260) -> str:
     """Turn a bulky historical tool message into a structured compact receipt."""
     text = (content or "").strip()
@@ -232,16 +226,13 @@ def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gis
         status = "OK" if m_rc.group(1) == "0" else f"ERR(rc={m_rc.group(1)})"
     elif any(tok in text[:180].lower() for tok in ("lỗi", "error", "traceback", "chặn", "exception")):
         status = "ERR"
-    saved_m = _RECEIPT_SAVED_PATH_RE.search(text)
+    saved_m = _SAVED_PATH_RE.search(text)
     saved = f" | saved={saved_m.group(1)}" if saved_m else ""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("exit_code=")]
     if tool_name in ("exec_python", "run_bash") and lines:
         final_line = lines[-1]
         signal_lines = [ln for ln in lines if _RECEIPT_SIGNAL_RE.search(ln) and ln != final_line]
-        error_line = next(
-            (ln for ln in reversed(lines) if _ERR_HTTP_RE.search(ln) or _ERR_EXC_RE.search(ln)),
-            None,
-        )
+        error_line = next((ln for ln in reversed(lines) if _ERR_MARK_RE.search(ln)), None)
         if error_line:
             signal_lines = [ln for ln in signal_lines if ln != error_line]
             signal_lines.append(f"[LỖI GIỮ LẠI]: {error_line}")
@@ -279,26 +270,24 @@ def format_typed_receipt(tool_name: str, raw_args: str, content: str, *, max_gis
     head = " | ".join(parts)
     return f"[biên lai: {head}{saved}] {gist}".strip()
 
-
 _READONLY_TOOLS = frozenset({"read_file", "view_image", "extract_vision", "check_jobs"})
 _WRITE_TOOLS = frozenset({"write_file", "edit_file", "gui_desktop", "x11_gui", "start_job", "kill_job"})
 _BASH_WRITE_RE = re.compile(
     r"(?:>>?|\b(?:rm|mv|cp|tee|mkdir|touch|chmod|chown|python3?|perl|node|pip)\b|"
-    r"\bsed\s+-i\b|-X\s*(?:POST|PUT|PATCH|DELETE)\b|--data|-d\s)",
+    r"\bsed\s+-i\b|-X\s*(?:POST|PUT|PATCH|DELETE)\b|--data|-d\s|"
+    r"`|\$\(|\b-(?:exec|delete|ok)\b|\bsort\b[^;&|]*\s-o(?:\s|$))",
     re.IGNORECASE,
 )
 _BASH_READONLY_COMMANDS = frozenset({"cat", "cut", "file", "find", "grep", "head", "ls", "pdftotext", "rg", "sed", "sort", "stat", "tail", "uniq", "wc"})
-_BASH_UNSAFE_READ_RE = re.compile(r"(?:`|\$\(|\b-(?:exec|delete|ok)\b|\bsort\b[^;&|]*\s-o(?:\s|$))", re.I)
-# Explicit file/heading/path cues only: bare `giá`/`record(s)`/`price(s)`/`rule(s)` in generic HTML/JS/list dumps
-# must NOT mark a whole tool output authoritative (was 32% of early-receipt candidates).
+# Explicit file/heading/path cues only: bare generic words in HTML/JS/list dumps must NOT mark a whole
+# tool output authoritative.
 _AUTHORITATIVE_SOURCE_RE = re.compile(
     r"(?:/app/files/|(?<![A-Za-z])(?:polic(?:y|ies)|pricing[_\s-]*rule)(?![A-Za-z])|"
-    r"ch[ií]nh\s*s[aá]ch|quy\s*(?:ch[eế]|đ[iị]nh)|đ[oơ]n\s*gi[aá]|b[aả]ng\s*gi[aá]|"
-    r"th[oô]ng\s*b[aá]o\s*gi[aá]|m[aãạ]\s*l[ýy]\s*do|ngo[aạ]i\s*l[eệ])",
+    r"ch[íi]nh\s*s[áa]ch|quy\s*(?:ch[eế]|d[ịi]nh)|d[ơo]n\s*gi[áa]|b[ảa]ng\s*gi[áa]|"
+    r"th[ôo]ng\s*b[áa]o\s*gi[áa]|m[ãa]\s*l[ýy]\s*do|ngo[ạa]i\s*l[ệe])",
     re.I,
 )
 _HTTP_STATUS_RE = re.compile(r"(?:\bHTTP(?:/[\d.]+)?\s+|\bstatus(?:_code)?\s*[:=]\s*|\bstatus_code\s*=\s*)(2\d\d|[1-5]\d\d)\b", re.I)
-
 
 def _bash_is_read_only(raw_args: str) -> bool:
     try:
@@ -306,7 +295,7 @@ def _bash_is_read_only(raw_args: str) -> bool:
     except (ValueError, TypeError):
         return False
     command = args.get("command") if isinstance(args, dict) else None
-    if not isinstance(command, str) or not command.strip() or _BASH_WRITE_RE.search(command) or _BASH_UNSAFE_READ_RE.search(command):
+    if not isinstance(command, str) or not command.strip() or _BASH_WRITE_RE.search(command):
         return False
     # Every command segment must be recognized; unknown shell syntax stays untouched.
     segments = re.split(r"\s*(?:&&|\|\||;|\|)\s*", command)
@@ -324,18 +313,15 @@ def _bash_is_read_only(raw_args: str) -> bool:
             return False
     return True
 
-
 def _is_authoritative_source(tname: str, raw_args: str, content: str) -> bool:
     return bool(_AUTHORITATIVE_SOURCE_RE.search(raw_args) or _AUTHORITATIVE_SOURCE_RE.search(content[:12000]))
-
 
 # Error/guard markers that must never be early-compacted (any tool), even when `exit_code=0`.
 _EARLY_PROTECT_RE = re.compile(
     r"(?:\[vnpt_kit WARN\]|\[PAGINATION INCOMPLETE\]|\[PARTIAL BATCH|IDEMPOTENT_SKIP|NEAR_DUPLICATE_SKIP|"
-    r"read_failed|\brefused\b|\bTraceback\b|\bBLOCKER\b)",
+    r"read_failed|\brefused\b|\bTraceback\b|\bBLOCKER\b|\bwarn(?:ing)?\b|cảnh\s*báo|\bpinned\b|\bimmutable\b)",
     re.I,
 )
-_EARLY_EXEC_BLOCK_RE = re.compile(r"(?:\bwarn(?:ing)?\b|cảnh\s*báo|\bpinned\b|\bimmutable\b)", re.I)
 _EXEC_MUTATION_RE = re.compile(
     r"(?:\b(?:post|put|patch|delete)_\w+|\b(?:post|put|patch|delete)\s*\(|\.(?:post|put|patch|delete)\b|"
     r"\b(?:apply_plan|save_plan|save_state|update_xlsx\w*|recalc_xlsx)\b|\bwrite_\w+|\bedit_\w+|\.write\w*\s*\(|"
@@ -346,7 +332,6 @@ _EXEC_MUTATION_RE = re.compile(
     re.I,
 )
 
-
 def _exec_code_text(raw_args: str) -> str:
     try:
         parsed = json.loads(raw_args) if raw_args else {}
@@ -355,51 +340,21 @@ def _exec_code_text(raw_args: str) -> str:
     code = parsed.get("code") if isinstance(parsed, dict) else None
     return code if isinstance(code, str) else (raw_args or "")
 
-
 def _exec_python_early_ok(raw_args: str, content: str) -> bool:
     """Strictly read-only, successful (`exit_code=0`), warning/error-free exec_python output."""
-    m_rc = _EXIT_CODE_RE.match(content.lstrip())
+    m_rc = _EXIT_CODE_RE.match((content or "").lstrip())
     if not m_rc or m_rc.group(1) != "0":
         return False
-    if _EARLY_PROTECT_RE.search(content) or _EARLY_EXEC_BLOCK_RE.search(content) or _ERR_EXIT_RE.search(content):
-        return False
-    if _ERR_HTTP_RE.search(content) or _ERR_EXC_RE.search(content):
+    if _EARLY_PROTECT_RE.search(content) or _has_nonzero_exit(content) or _ERR_MARK_RE.search(content):
         return False
     return not _EXEC_MUTATION_RE.search(_exec_code_text(raw_args))
 
-
-def _format_exec_early_receipt(content: str, *, cap: int = 260) -> str:
-    """<=cap chars: tool, OK, original length, `saved=` path (if any) and the last 2 non-empty output lines."""
-    text = content.strip()
-    saved_m = _RECEIPT_SAVED_PATH_RE.search(text)
-    saved = f" | saved={saved_m.group(1)}" if saved_m else ""
-    head = f"[biên lai: exec_python | OK | len={len(text)}{saved}] "
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.startswith("exit_code=")][-2:]
-    room = max(0, cap - len(head) - 3 * max(0, len(lines) - 1))
-    clipped: list[str] = []
-    for i, ln in enumerate(lines):
-        w = room // (len(lines) - i)
-        ln = ln if len(ln) <= w else (ln[: max(0, w - 1)] + "…" if w > 1 else ln[:w])
-        clipped.append(ln)
-        room -= len(ln)
-    return (head + " | ".join(clipped)).rstrip()[:cap]
-_RECEIPT_HEADER_RE = re.compile(r"^\[biên lai:\s*([^\]]+)\]")
-_RECEIPT_MUTATION_RE = re.compile(
-    r"(?:\b(?:post|put|patch|delete)_(?:json|form)\b|\bwrite_(?:file|json|csv|xlsx)\b|"
-    r"\bupdate_xlsx\w*\b|\brecalc_xlsx\b|/writes\.jsonl\b|\bHTTP\s+(?:POST|PUT|PATCH|DELETE)\b)",
-    re.IGNORECASE,
-)
-
-
-def _index_tool_responses(messages: list[dict[str, Any]]) -> dict[str, str]:
-    """Map tool_call_id -> raw tool response text."""
-    lookup: dict[str, str] = {}
-    for msg in messages:
-        if msg.get("role") == "tool" and msg.get("tool_call_id"):
-            content = msg.get("content")
-            lookup[str(msg["tool_call_id"])] = content if isinstance(content, str) else ""
-    return lookup
-
+def _receipt_header(text: str) -> str:
+    if text.startswith("[biên lai:"):
+        end = text.find("]")
+        if end > 10:
+            return text[10:end].strip()
+    return ""
 
 def _is_failed_tool_response(content: str) -> bool:
     """True when a paired tool response reports non-zero exit code or error."""
@@ -410,11 +365,32 @@ def _is_failed_tool_response(content: str) -> bool:
     if m_rc:
         return m_rc.group(1) != "0"
     if text.startswith("[biên lai:"):
-        m_hdr = _RECEIPT_HEADER_RE.match(text)
-        return bool(m_hdr and "| ERR" in m_hdr.group(1))
+        hdr = _receipt_header(text)
+        return bool(hdr and "| ERR" in hdr)
     low = text[:180].lower()
     return any(tok in low for tok in ("traceback", "syntaxerror", "lỗi ", "lỗi:", "chặn ", "error:"))
 
+def _index_tool_responses(messages: list[dict[str, Any]]) -> dict[str, str]:
+    """Map tool_call_id -> raw tool response text."""
+    lookup: dict[str, str] = {}
+    for msg in messages:
+        if msg.get("role") == "tool" and msg.get("tool_call_id"):
+            content = msg.get("content")
+            lookup[str(msg["tool_call_id"])] = content if isinstance(content, str) else ""
+    return lookup
+
+def _index_tool_calls(messages: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
+    """Map tool_call_id -> (tool_name, raw_args) from assistant messages."""
+    lookup: dict[str, tuple[str, str]] = {}
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        for tc in msg.get("tool_calls") or []:
+            tid = tc.get("id")
+            fn = tc.get("function") or {}
+            if tid and isinstance(fn, dict):
+                lookup[str(tid)] = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
+    return lookup
 
 def _is_rollup_eligible_receipt(
     content: str,
@@ -424,10 +400,9 @@ def _is_rollup_eligible_receipt(
     """True only for OK, non-saved, read-only `[biên lai: ...]` receipts safe to merge."""
     if not content.startswith("[biên lai:"):
         return False
-    m_hdr = _RECEIPT_HEADER_RE.match(content)
-    if not m_hdr:
+    hdr = _receipt_header(content)
+    if not hdr:
         return False
-    hdr = m_hdr.group(1)
     if "saved=/tmp/work/" in hdr or "saved=/tmp/work/" in content:
         return False
     if "| ERR" in hdr or "| ERR" in content[:180]:
@@ -436,7 +411,7 @@ def _is_rollup_eligible_receipt(
     tname = (tool_name or (parts[0] if parts else "")).strip()
     if tname in _WRITE_TOOLS:
         return False
-    if _RECEIPT_MUTATION_RE.search(content):
+    if _EXEC_MUTATION_RE.search(content):
         return False
     if tname in _READONLY_TOOLS:
         return True
@@ -445,15 +420,13 @@ def _is_rollup_eligible_receipt(
         return not bool(_BASH_WRITE_RE.search(target))
     return False
 
-
 def _receipt_summary_label(content: str) -> str:
-    m_hdr = _RECEIPT_HEADER_RE.match(content)
-    if not m_hdr:
+    hdr = _receipt_header(content)
+    if not hdr:
         return "step"
-    parts = [p.strip() for p in m_hdr.group(1).split("|") if p.strip()]
+    parts = [p.strip() for p in hdr.split("|") if p.strip()]
     keep = [p for p in parts[:3] if p != "OK" and not p.startswith("len=")]
     return ":".join(keep)[:48] if keep else "step"
-
 
 def _rollup_old_receipts(
     msgs: list[dict[str, Any]],
@@ -508,21 +481,6 @@ def _rollup_old_receipts(
     _flush()
     return collapsed
 
-
-def _index_tool_calls(messages: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
-    """Map tool_call_id -> (tool_name, raw_args) from assistant messages."""
-    lookup: dict[str, tuple[str, str]] = {}
-    for msg in messages:
-        if msg.get("role") != "assistant":
-            continue
-        for tc in msg.get("tool_calls") or []:
-            tid = tc.get("id")
-            fn = tc.get("function") or {}
-            if tid and isinstance(fn, dict):
-                lookup[str(tid)] = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
-    return lookup
-
-
 def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
     """Return the index where the most recent assistant/tool turn starts (clamped <= len-2)."""
     n = len(messages)
@@ -537,12 +495,11 @@ def _latest_turn_start(messages: list[dict[str, Any]]) -> int:
         return min(n - 2, i)
     return n - 2
 
-
 def _is_small_ocr_read(tname: str, rargs: str, content: str, *, max_chars: int = 2000) -> bool:
     """True for compact read_file observations of `/tmp/work/ocr/*` files."""
     if tname != "read_file" or len(content) > max_chars:
         return False
-    if content.startswith(("[biên lai:", "[tổng hợp ", "[đã gộp]")):
+    if content.startswith(_RECEIPT_PREFIXES):
         return False
     try:
         parsed = json.loads(rargs) if rargs else {}
@@ -551,7 +508,6 @@ def _is_small_ocr_read(tname: str, rargs: str, content: str, *, max_chars: int =
     if not isinstance(parsed, dict):
         return False
     return "/tmp/work/ocr/" in str(parsed.get("path") or "")
-
 
 def _shrink_code_arg_stub(raw_args: str, cap: int = 200) -> str:
     """Collapse bulky exec_python/write_file/edit_file JSON args to a <= cap stub keeping path/save_as + truncated char count."""
@@ -602,7 +558,6 @@ def _shrink_code_arg_stub(raw_args: str, cap: int = 200) -> str:
         out = json.dumps(stub, ensure_ascii=False)
     return out
 
-
 def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str:
     """Structurally summarize an oversized recent tool output and retain its re-read hint."""
     saved_m = _SAVED_PATH_RE.search(content)
@@ -617,17 +572,51 @@ def _compact_recent_tool_output(content: str, *, preview_cap: int = 2600) -> str
     summary = summarize_structured_output(content, cap=usable, saved_path=saved_m.group(1) if saved_m else "")
     return f"{summary}{marker}"[:max(preview_cap, len(marker))]
 
+def _emit_receipt(msg: dict[str, Any], tname: str, rargs: str, content: str, *, stats: dict[str, int], counter: list[int], cap: int = 260) -> None:
+    new_content = format_typed_receipt(tname, rargs, content, max_gist=cap)
+    if len(new_content) < len(content):
+        msg["content"] = new_content
+        counter[0] += len(content) - len(new_content)
+        _bump(stats, "emitted")
 
-_STRUCTURAL_DISCOVERY_RE = re.compile(
-    r"<form\b|discover_write_endpoints|http_forms|pagination|total_pages|"
-    r"\b(?:POST|PUT|PATCH|DELETE)\s+[^\s]+|\b(?:fields|columns|item_keys)\s*[:=]",
-    re.I,
-)
-
-
-def _has_structural_discovery(content: str) -> bool:
-    return bool(_STRUCTURAL_DISCOVERY_RE.search(content or ""))
-
+def _shrink_turn_args(
+    messages: list[dict[str, Any]],
+    idx: int,
+    *,
+    resp_lookup: dict[str, str],
+    immutable: set[int],
+    counter: list[int],
+    prev_asst_idx: int,
+    keep_recent: bool,
+) -> None:
+    msg = messages[idx]
+    if msg.get("role") != "assistant" or idx in immutable:
+        return
+    is_prev_turn = idx == prev_asst_idx
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function")
+        if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+            continue
+        if fn.get("name") not in ("exec_python", "write_file", "edit_file"):
+            continue
+        old_arg = fn["arguments"]
+        threshold = 600 if keep_recent else 1200
+        if len(old_arg) <= threshold:
+            continue
+        if is_prev_turn:
+            resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
+            if _is_failed_tool_response(resp_txt) or (keep_recent is False and not resp_txt):
+                # Keep failed script readable; only shrink very large ones.
+                if len(old_arg) <= 4000:
+                    continue
+                new_arg = _shrink_code_arg_stub(old_arg, cap=800)
+            else:
+                new_arg = _shrink_code_arg_stub(old_arg, cap=200)
+        else:
+            new_arg = _shrink_code_arg_stub(old_arg, cap=200)
+        if len(new_arg) < len(old_arg):
+            fn["arguments"] = new_arg
+            counter[0] += len(old_arg) - len(new_arg)
 
 def compact_with_budget(
     messages: list[dict[str, Any]],
@@ -655,7 +644,7 @@ def compact_with_budget(
     budget.last_rollup_count = 0
     budget.last_compacted_chars = 0
     budget.last_receipt_stats = rstats = new_receipt_stats()
-    compacted_chars = 0
+    counter = [0]  # mutable compacted chars
     pressure = budget.pressure(messages)
 
     # Always drop stale images beyond `effective_keep` to protect the latency/token knee.
@@ -671,12 +660,12 @@ def compact_with_budget(
     for idx in stale_image_idxs:
         old_c = _estimate_chars([messages[idx]])
         messages[idx]["content"] = [
-            {"type": "text", "text": "[ảnh cũ đã rút gọn]"}
+            {"type": "text", "text": "[Ảnh cũ đã rút gọn]"}
             if part.get("type") == "image_url"
             else part
             for part in messages[idx]["content"]
         ]
-        compacted_chars += max(0, old_c - _estimate_chars([messages[idx]]))
+        counter[0] += max(0, old_c - _estimate_chars([messages[idx]]))
 
     tc_lookup = _index_tool_calls(messages)
     resp_lookup = _index_tool_responses(messages)
@@ -699,11 +688,6 @@ def compact_with_budget(
         for tc in (messages[turn_idx].get("tool_calls") or [])
         if tc.get("id")
     }
-    protected_indices = set(asst_turns[-2:])
-    protected_indices.update(
-        idx for idx, msg in enumerate(messages)
-        if msg.get("role") == "tool" and str(msg.get("tool_call_id") or "") in protected_ids
-    )
     # Protect the newest compact `/tmp/work/ocr/*` read_file outputs (<=2,000c each, <=6,000c total)
     # from both early receipt eviction and pressure compaction so small OCR reads don't loop.
     protected_ocr_indices: set[int] = set()
@@ -755,7 +739,8 @@ def compact_with_budget(
             if not _bash_is_read_only(rargs):
                 _bump(rstats, "candidates", "skip_tool")
                 continue
-            if not _EXIT_CODE_RE.match(content.lstrip()) or _EXIT_CODE_RE.match(content.lstrip()).group(1) != "0":
+            m_rc = _EXIT_CODE_RE.match(content.lstrip())
+            if not m_rc or m_rc.group(1) != "0":
                 _bump(rstats, "candidates", "skip_failed")
                 continue
         elif tname == "http_get":
@@ -770,42 +755,15 @@ def compact_with_budget(
         elif content.lstrip().startswith(("Lỗi ", "Lỗi:", "Không thể đọc", "Không đọc được")):
             _bump(rstats, "candidates", "skip_failed")
             continue
-        new_content = _format_exec_early_receipt(content) if tname == "exec_python" else format_typed_receipt(tname, rargs, content)
         _bump(rstats, "candidates")
-        if len(new_content) < len(content):
-            msg["content"] = new_content
-            compacted_chars += len(content) - len(new_content)
-            _bump(rstats, "emitted")
+        _emit_receipt(msg, tname, rargs, content, stats=rstats, counter=counter)
 
     # Unconditionally shrink bulky (>1,200c) code/file args to <=200c stubs even below pressure 0.78:
     #   - >=2 turns old: always shrink (unless immutable)
     #   - 1 turn old (prev_asst_idx): shrink if succeeded (non-empty, not failed); keep failed script readable.
     #   - latest turn (asst_turns[-1]): always keep readable.
     for idx in asst_turns[:-1]:
-        if idx in immutable:
-            continue
-        is_prev_turn = idx == prev_asst_idx
-        for tc in messages[idx].get("tool_calls") or []:
-            fn = tc.get("function")
-            if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
-                continue
-            if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 1200:
-                if is_prev_turn:
-                    resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
-                    if not resp_txt or _is_failed_tool_response(resp_txt):
-                        if len(fn["arguments"]) <= 4000:
-                            continue
-                        old_arg = fn["arguments"]
-                        new_arg = _shrink_code_arg_stub(old_arg, cap=800)
-                        if len(new_arg) < len(old_arg):
-                            fn["arguments"] = new_arg
-                            compacted_chars += len(old_arg) - len(new_arg)
-                        continue
-                old_arg = fn["arguments"]
-                new_arg = _shrink_code_arg_stub(old_arg, cap=200)
-                if len(new_arg) < len(old_arg):
-                    fn["arguments"] = new_arg
-                    compacted_chars += len(old_arg) - len(new_arg)
+        _shrink_turn_args(messages, idx, resp_lookup=resp_lookup, immutable=immutable, counter=counter, prev_asst_idx=prev_asst_idx, keep_recent=False)
 
     if pressure < 0.88 and len(messages) <= 44:
         if pressure >= 0.84:
@@ -814,8 +772,8 @@ def compact_with_budget(
                 messages, end_idx=max(2, len(messages) - 4), immutable_indices=immutable, tc_lookup=tc_lookup
             )
             if budget.last_rollup_count > 0:
-                compacted_chars += max(0, before_chars - _estimate_chars(messages))
-        budget.last_compacted_chars = compacted_chars
+                counter[0] += max(0, before_chars - _estimate_chars(messages))
+        budget.last_compacted_chars = counter[0]
         return pressure
 
     aggressive = pressure >= 1.25
@@ -846,40 +804,21 @@ def compact_with_budget(
         msg = messages[idx]
         role = msg.get("role")
         if role == "assistant":
-            is_prev_turn = idx == prev_asst_idx
-            for tc in msg.get("tool_calls") or []:
-                fn = tc.get("function")
-                if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
-                    continue
-                if fn.get("name") in ("exec_python", "write_file", "edit_file") and len(fn["arguments"]) > 600:
-                    if is_prev_turn:
-                        resp_txt = resp_lookup.get(str(tc.get("id") or ""), "")
-                        if _is_failed_tool_response(resp_txt):
-                            if len(fn["arguments"]) <= 4000:
-                                continue
-                            old_arg = fn["arguments"]
-                            new_arg = _shrink_code_arg_stub(old_arg, cap=800)
-                            if len(new_arg) < len(old_arg):
-                                fn["arguments"] = new_arg
-                                compacted_chars += len(old_arg) - len(new_arg)
-                            continue
-                    old_arg = fn["arguments"]
-                    new_arg = _shrink_code_arg_stub(old_arg, cap=200)
-                    if len(new_arg) < len(old_arg):
-                        fn["arguments"] = new_arg
-                        compacted_chars += len(old_arg) - len(new_arg)
+            _shrink_turn_args(messages, idx, resp_lookup=resp_lookup, immutable=immutable, counter=counter, prev_asst_idx=prev_asst_idx, keep_recent=True)
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
-            if idx not in immutable and idx not in pinned and (idx in superseded or idx in noise) and not content.startswith(_RECEIPT_PREFIXES):
+            if idx not in pinned and (idx in superseded or idx in noise) and not content.startswith(_RECEIPT_PREFIXES):
                 tid = str(msg.get("tool_call_id") or "")
                 tname, rargs = tc_lookup.get(tid, ("", ""))
-                receipt_cap = 380 if _has_structural_discovery(content) else 260
-                msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)
-                compacted_chars += max(0, len(content) - len(msg["content"]))
-            elif idx not in immutable and idx not in pinned and len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
+                new_content = format_typed_receipt(tname, rargs, content, max_gist=320)
+                if len(new_content) < len(content):
+                    msg["content"] = new_content
+                    counter[0] += len(content) - len(new_content)
+            elif idx not in pinned and len(content) > eff_recent_tool_cap and "[tool output cũ đã rút gọn" not in content:
                 new_content = _compact_recent_tool_output(content, preview_cap=eff_recent_preview_cap)
-                compacted_chars += max(0, len(content) - len(new_content))
-                msg["content"] = new_content
+                if len(new_content) < len(content):
+                    counter[0] += len(content) - len(new_content)
+                    msg["content"] = new_content
 
     for idx in range(2, cutoff):
         if idx in immutable or (idx in protected_recent_indices and idx not in superseded and idx not in noise):
@@ -898,12 +837,12 @@ def compact_with_budget(
                     else:
                         new_arg = _shrink_tool_call_args(old_arg, cap=arg_cap)
                     if new_arg != old_arg:
-                        compacted_chars += max(0, len(old_arg) - len(new_arg))
+                        counter[0] += max(0, len(old_arg) - len(new_arg))
                         fn["arguments"] = new_arg
             content = msg.get("content")
             if isinstance(content, str) and len(content) > old_asst_cap:
                 new_content = _head_tail(content, old_asst_cap, head_ratio=0.45)
-                compacted_chars += max(0, len(content) - len(new_content))
+                counter[0] += max(0, len(content) - len(new_content))
                 msg["content"] = new_content
         elif role == "tool" and isinstance(msg.get("content"), str):
             content = msg["content"]
@@ -911,20 +850,18 @@ def compact_with_budget(
             tname, rargs = tc_lookup.get(tid, ("", ""))
             if idx not in pinned and (idx in superseded or idx in noise):
                 if not content.startswith(_RECEIPT_PREFIXES):
-                    receipt_cap = 380 if _has_structural_discovery(content) else 260
-                    msg["content"] = format_typed_receipt(tname, rargs, content, max_gist=receipt_cap)
-                    compacted_chars += max(0, len(content) - len(msg["content"]))
-                    _bump(rstats, "candidates", "emitted")
+                    _bump(rstats, "candidates")
+                    _emit_receipt(msg, tname, rargs, content, stats=rstats, counter=counter, cap=320)
                 continue
             if _is_authoritative_source(tname, rargs, content):
-                if idx not in pinned and not content.startswith(_RECEIPT_PREFIXES):
+                if not content.startswith(_RECEIPT_PREFIXES):
                     _bump(rstats, "candidates", "skip_authoritative")
                 continue
             if idx in pinned:
                 cap = 1400 if aggressive else 2400
                 if len(content) > cap:
                     new_content = _compact_tool_output(content, cap, "pinned")
-                    compacted_chars += max(0, len(content) - len(new_content))
+                    counter[0] += max(0, len(content) - len(new_content))
                     msg["content"] = new_content
                 continue
             # Normal and noise old tool outputs collapse to clean typed receipts.
@@ -934,10 +871,8 @@ def compact_with_budget(
                 _bump(rstats, "candidates", "skip_ocr")
                 continue
             if len(content) > 320:
-                new_content = format_typed_receipt(tname, rargs, content, max_gist=380 if _has_structural_discovery(content) else 260)
-                compacted_chars += max(0, len(content) - len(new_content))
-                msg["content"] = new_content
-                _bump(rstats, "candidates", "emitted")
+                _bump(rstats, "candidates")
+                _emit_receipt(msg, tname, rargs, content, stats=rstats, counter=counter, cap=320)
             else:
                 _bump(rstats, "candidates", "skip_short")
     if pressure >= 0.75:
@@ -946,6 +881,6 @@ def compact_with_budget(
             messages, end_idx=cutoff, immutable_indices=immutable, tc_lookup=tc_lookup
         )
         if budget.last_rollup_count > 0:
-            compacted_chars += max(0, before_chars - _estimate_chars(messages))
-    budget.last_compacted_chars = compacted_chars
+            counter[0] += max(0, before_chars - _estimate_chars(messages))
+    budget.last_compacted_chars = counter[0]
     return pressure
