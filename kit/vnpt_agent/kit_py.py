@@ -268,11 +268,30 @@ def http_forms(html_text) -> list[dict]:
         action = form.get("action", "")
         method = form.get("method", "GET").upper()
         field_names = [f["name"] for f in fields]
-        if method == "POST" and action and set(field_names) != {"q"}:
+        if method == "POST" and action and set(field_names) != {"q"} and not _login_form(str(form)):
+            entry = {"method": method, "action": action, "fields": field_names}
+            key = (method, action, tuple(field_names))
             try:
+                entries = []
+                seen = set()
+                try:
+                    with open('/tmp/work/forms.jsonl', 'r', encoding='utf-8') as f:
+                        for line in f:
+                            if not line.strip(): continue
+                            row = json.loads(line)
+                            k = (str(row.get("method", "")), str(row.get("action", "")),
+                                 tuple(str(x) for x in (row.get("fields") or [])))
+                            if k in seen: continue
+                            seen.add(k); entries.append(row)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    entries = []
+                if key not in seen:
+                    entries.append(entry)
+                entries = entries[-24:]
                 os.makedirs('/tmp/work', exist_ok=True)
-                with open('/tmp/work/forms.jsonl', 'a', encoding='utf-8') as f:
-                    f.write(json.dumps({"method": method, "action": action, "fields": field_names}, ensure_ascii=False) + "\n")
+                with open('/tmp/work/forms.jsonl', 'w', encoding='utf-8') as f:
+                    for row in entries:
+                        f.write(json.dumps(row, ensure_ascii=False) + "\n")
             except OSError:
                 pass
         forms.append({"action": action, "method": method,

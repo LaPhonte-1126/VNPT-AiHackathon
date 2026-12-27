@@ -315,7 +315,8 @@ class VNPTBuilderAgent(BaseAgent):
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
                     if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
-                        ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                        if "flash" in model.lower():
+                            ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     continue
                 choices = getattr(response, "choices", None) or []
                 if not choices:

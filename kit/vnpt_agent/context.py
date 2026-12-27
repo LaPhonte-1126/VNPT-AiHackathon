@@ -31,7 +31,7 @@ class StateCard:
         self.recent_actions = [str(v)[:300] for v in self.recent_actions[-12:]]
         self.ocr_files = list(dict.fromkeys(str(p) for p in self.ocr_files))
         self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
-        self.known_forms = list(dict.fromkeys(str(f)[:160] for f in self.known_forms))[:12]
+        self.known_forms = list(dict.fromkeys(str(f)[:160] for f in self.known_forms))[-12:]
 
     def render(self) -> str:
         header = f"writes_2xx={int(self.writes_2xx)} | pinned_count={len(self.pinned)}"

@@ -293,7 +293,7 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         "for p in outs:\n"
         " try: sizes[p]=os.path.getsize(p)\n"
         " except OSError: pass\n"
-        "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes,'forms':list(dict.fromkeys(forms))[:12]}))"
+        "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes,'forms':list(dict.fromkeys(forms))[-12:]}))"
     )
     shrunk = ""
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
@@ -319,7 +319,7 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
                 break
         ctx.state.output_sizes = sizes
         ctx.last_writes_total = int(payload.get("total", 0))
-        ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[:12]
+        ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[-12:]
         err_tail = int(payload.get("err_tail", 0))
         if err_tail > 0:
             ctx.last_exec_issue = "http>=400"
