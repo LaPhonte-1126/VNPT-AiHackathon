@@ -218,7 +218,7 @@ def _api_script(payloads: list[dict], take_shot: bool) -> str:
         "if not os.path.exists('/app/.gui_token'): raise SystemExit(2)\n"
         "tok=open('/app/.gui_token').read().strip()\n"
         "hdr={'Authorization':'Bearer '+tok,'Content-Type':'application/json'}\n"
-        f"items={json.dumps(payloads)!r}\n"
+        f"items=json.loads({json.dumps(payloads)!r})\n"
         "for i,item in enumerate(items):\n"
         " if item.get('type')=='__local_wait__':\n"
         "  time.sleep(item.get('seconds',0.35))\n"
