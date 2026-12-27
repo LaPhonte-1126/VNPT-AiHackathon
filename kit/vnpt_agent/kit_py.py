@@ -268,7 +268,7 @@ def http_forms(html_text) -> list[dict]:
         action = form.get("action", "")
         method = form.get("method", "GET").upper()
         field_names = [f["name"] for f in fields]
-        if method == "POST" and action and set(field_names) != {"q"} and not _login_form(str(form)):
+        if method == "POST" and action:
             entry = {"method": method, "action": action, "fields": field_names}
             key = (method, action, tuple(field_names))
             try:
