@@ -1782,7 +1782,7 @@ class VNPTBuilderAgent(BaseAgent):
             elif "Không parse được" in note:
                 note = f"{note} raw={content[:140]!r}"
             return should_bounce, note, pt, ct
-        except (APIError, asyncio.TimeoutError, OSError, AttributeError) as exc:
+        except (APIError, asyncio.TimeoutError, OSError) as exc:
             return False, f"Red-team bỏ qua (fail-open: {type(exc).__name__})", 0, 0
 
     async def _check_finish(
@@ -4912,8 +4912,8 @@ class VNPTBuilderAgent(BaseAgent):
                 _turn_total_sec = time.monotonic() - step_t0
                 _step_extra["tool_sec"] = round(max(0.0, _turn_total_sec - float(_step_extra.get("llm_sec") or 0.0)), 2)
                 if _full_trace_path is not None:
+                    _rc_txt = getattr(msg, "reasoning_content", None)
                     try:
-                        _rc_txt = getattr(msg, "reasoning_content", None)
                         _ft_rec = {
                             "step_id": traj.next_step_id(),
                             "model_name": active_model,
