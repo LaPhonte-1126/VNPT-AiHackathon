@@ -70,13 +70,16 @@ def choose_model(
         effort = "xhigh" if st.step == 1 or st.after_pin else ("medium" if st.recent_errors >= 1 or st.has_image else "low")
         return models["pro"], effort, "forced pro route"
 
+    if st.verify_now:
+        return models["pro"], "medium", "verification turn"
+
     if st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0:
         if st.recent_errors < 2 and not st.has_image:
             return models["swift"], "", "pro-turn cap with low remaining time"
 
-    if st.step == 1 or st.after_pin or (st.verify_now and st.pro_turns < st.pro_turn_cap):
+    if st.step == 1 or st.after_pin:
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
-        return models["pro"], effort, "step 1, after pin, or verification turn"
+        return models["pro"], effort, "step 1 or after pin"
 
     if st.has_image or st.recent_errors >= 1 or st.last_tool == "exec_python":
         effort = "medium" if st.recent_errors >= 1 else "low"

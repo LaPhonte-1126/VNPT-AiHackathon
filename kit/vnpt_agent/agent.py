@@ -270,7 +270,7 @@ class VNPTBuilderAgent(BaseAgent):
                 summary_sig = hashlib.sha256(dropped_preview.encode("utf-8")).hexdigest() if dropped_preview else ""
                 if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
                         and not ctx.saw_rate_limit and ctx.remaining_sec >= 90 and models.get("flash")):
-                    summary_text, s_pt, s_ct = await summarize_dropped_with_flash(
+                    summary_text, s_pt, s_ct, saw_429 = await summarize_dropped_with_flash(
                         client,
                         models["flash"],
                         dropped_preview,
@@ -279,6 +279,7 @@ class VNPTBuilderAgent(BaseAgent):
                         timeout_sec=12.0,
                     )
                     last_summary_sig = summary_sig
+                    ctx.saw_rate_limit = ctx.saw_rate_limit or saw_429
                     if summary_text:
                         view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})
                         ctx.last_prompt_tokens += s_pt
@@ -316,6 +317,9 @@ class VNPTBuilderAgent(BaseAgent):
                 pending_images: list[str] = []
                 tool_started = time.monotonic()
                 clean_step = True
+                step_after_pin = False
+                step_after_ocr = False
+                step_has_image = False
                 for call in raw_calls:
                     fn = call.function.name if hasattr(call, "function") else call["function"]["name"]
                     raw_args = call.function.arguments if hasattr(call, "function") else call["function"]["arguments"]
@@ -336,12 +340,15 @@ class VNPTBuilderAgent(BaseAgent):
                             and len(result.text) > 8000 and not ctx.saw_rate_limit
                             and ctx.remaining_sec >= 90 and models.get("flash")):
                         await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
-                        filtered, f_pt, f_ct = await filter_long_output_with_flash(
+                        filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
                             client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
+                        ctx.saw_rate_limit = ctx.saw_rate_limit or saw_429
                         if filtered:
                             shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ tại /tmp/work/history.jsonl]"
                             ctx.last_prompt_tokens += f_pt
                             ctx.last_completion_tokens += f_ct
+                        else:
+                            shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if (prev_writes == 0 and state.writes_2xx > 0) or (fn == "finish" and not result.done):
                         verify_now = True
@@ -353,9 +360,9 @@ class VNPTBuilderAgent(BaseAgent):
                     if result.image_url:
                         pending_images.append(result.image_url)
                     last_tool = fn
-                    after_ocr = result.is_ocr
-                    after_pin = result.is_pin
-                    has_image = result.is_image or bool(result.image_url)
+                    step_after_ocr = step_after_ocr or result.is_ocr
+                    step_after_pin = step_after_pin or result.is_pin
+                    step_has_image = step_has_image or result.is_image or bool(result.image_url)
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
@@ -371,6 +378,9 @@ class VNPTBuilderAgent(BaseAgent):
                                                    "effort": actual_effort, "reason": reason, "timed_out": timed_out})
                         await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
                         return
+                after_ocr = step_after_ocr
+                after_pin = step_after_pin
+                has_image = step_has_image
                 for img_url in pending_images:
                     messages.append({"role": "user", "content": [
                         {"type": "text", "text": "Ảnh màn hình / hình ảnh vừa chụp từ tool:"},

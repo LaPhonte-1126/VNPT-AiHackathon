@@ -304,7 +304,7 @@ async def _call_flash_extract(
     *,
     max_tokens: int = 500,
     timeout_sec: float = 12.0,
-) -> tuple[str, int, int]:
+) -> tuple[str, int, int, bool]:
     try:
         response = await asyncio.wait_for(
             client.chat.completions.create(
@@ -320,9 +320,9 @@ async def _call_flash_extract(
         )
         text = str(response.choices[0].message.content or "").strip()
         usage = getattr(response, "usage", None)
-        return text, int(getattr(usage, "prompt_tokens", 0) or 0), int(getattr(usage, "completion_tokens", 0) or 0)
-    except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError, ValueError):
-        return "", 0, 0
+        return text, int(getattr(usage, "prompt_tokens", 0) or 0), int(getattr(usage, "completion_tokens", 0) or 0), False
+    except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError, ValueError, IndexError) as exc:
+        return "", 0, 0, isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429
 
 
 async def summarize_dropped_with_flash(
@@ -333,9 +333,9 @@ async def summarize_dropped_with_flash(
     goal: str = "",
     state_summary: str = "",
     timeout_sec: float = 12.0,
-) -> tuple[str, int, int]:
+) -> tuple[str, int, int, bool]:
     if not dropped_preview:
-        return "", 0, 0
+        return "", 0, 0, False
     prompt = (
         "Dựa vào mục tiêu và trạng thái hiện tại, chỉ TRÍCH NGUYÊN VĂN các dữ kiện quan trọng "
         "(quy tắc/ngoại lệ nghiệp vụ, con số, ngày tháng, ID, đường dẫn file, endpoint, mã HTTP, lỗi) "
@@ -360,9 +360,9 @@ async def filter_long_output_with_flash(
     *,
     goal: str = "",
     timeout_sec: float = 10.0,
-) -> tuple[str, int, int]:
-    if not text or len(text) <= 8000:
-        return "", 0, 0
+) -> tuple[str, int, int, bool]:
+    if not text or len(text) <= 8000 or len(text) > 24000:
+        return "", 0, 0, False
     prompt = (
         "Lọc đầu ra công cụ quá dài theo mục tiêu đề bài. Chỉ TRÍCH NGUYÊN VĂN các đoạn/dòng/khóa JSON "
         "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
