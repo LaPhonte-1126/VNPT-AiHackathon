@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections import deque
 import hashlib
 import io
 import inspect
@@ -221,7 +222,7 @@ CONTAINER_PREINSTALL_SPECS: tuple[tuple[str, str], ...] = (
 
 def _select_turn_decision_with_escalate_cap(*args: Any, **kwargs: Any) -> tuple[str, bool, bool, str, str]:
     params = inspect.signature(select_turn_decision).parameters
-    for name in ("escalate_turns_used", "escalate_turn_cap"):
+    for name in ("escalate_turns_used", "escalate_turn_cap", "recent_error_count"):
         if name not in params:
             kwargs.pop(name, None)
     return select_turn_decision(*args, **kwargs)
@@ -1408,6 +1409,7 @@ class VNPTBuilderAgent(BaseAgent):
         pinned_indices: set[int] | None = None,
         request_timeout: float | None = None,
         deadline_ts: float | None = None,
+        allow_long_output: bool = False,
     ) -> Any:
         working_messages = messages
         kwargs: dict[str, Any] = {
@@ -1417,7 +1419,7 @@ class VNPTBuilderAgent(BaseAgent):
             "tool_choice": "required" if force_tool else "auto",
             "temperature": 0,
             "stream": False,
-            "max_tokens": 8192 if use_pro_effort else 4096,
+            "max_tokens": 8192 if use_pro_effort or allow_long_output else 4096,
             "parallel_tool_calls": True,
         }
         if use_pro_effort and "pro" in model.lower():
@@ -1434,12 +1436,18 @@ class VNPTBuilderAgent(BaseAgent):
                 kwargs["max_tokens"] = max(kwargs["max_tokens"], 8192)
 
         last_exc: Exception | None = None
+        call_started = time.monotonic()
         max_attempts = len(RATE_LIMIT_BACKOFF_SEC) + 1
         for attempt in range(max_attempts):
             try:
                 create_kwargs = dict(kwargs)
                 if request_timeout is not None:
-                    create_kwargs["timeout"] = request_timeout
+                    timeout_left = request_timeout - (time.monotonic() - call_started)
+                    if deadline_ts is not None:
+                        timeout_left = min(timeout_left, deadline_ts - time.monotonic())
+                    if timeout_left <= 0:
+                        raise asyncio.TimeoutError()
+                    create_kwargs["timeout"] = timeout_left
                 return await client.chat.completions.create(**create_kwargs)
             except BadRequestError as e:
                 msg = str(e).lower()
@@ -2881,6 +2889,8 @@ class VNPTBuilderAgent(BaseAgent):
         last_non_gui_out_sig = ""
         last_tool_name: str | None = None
         last_tool_args: dict[str, Any] | None = None
+        recent_tool_errors: deque[bool] = deque(maxlen=6)
+        prev_truncated = False
         total_in = 0
         total_out = 0
 
@@ -3213,6 +3223,7 @@ class VNPTBuilderAgent(BaseAgent):
                         step_tools = _kept
 
                 _sent_prompt_chars = _estimate_chars(send_messages)
+                _recent_error_count = sum(recent_tool_errors)
                 active_model, use_pro_effort, force_tool, step_effort, _route_reason = _select_turn_decision_with_escalate_cap(
                     models,
                     route_mode=route_mode,
@@ -3251,6 +3262,7 @@ class VNPTBuilderAgent(BaseAgent):
                     medium_finalize_done=medium_finalize_done,
                     escalate_turns_used=escalate_turns_used,
                     escalate_turn_cap=6,
+                    recent_error_count=_recent_error_count,
                 )
                 if _route_reason in ("escalate", "pro_cooldown", "errors", "loop"):
                     escalate_turns_used += 1
@@ -3288,6 +3300,7 @@ class VNPTBuilderAgent(BaseAgent):
                         last_u["content"] = f"{last_u.get('content') or ''}\n\n{budget_ln}".strip()
                     send_messages = [*send_messages[:-1], last_u]
                 _step_extra["prompt_role_chars"] = prompt_role_chars(send_messages, step_tools)
+                _step_extra["recent_tool_errors"] = _recent_error_count
                 orig_model = active_model
                 fallback_from: str | None = None
                 _llm_t0 = time.monotonic()
@@ -3305,10 +3318,13 @@ class VNPTBuilderAgent(BaseAgent):
                         pinned_indices=pinned_indices,
                         request_timeout=llm_cap,
                         deadline_ts=t0 + TASK_SOFT_BUDGET_SEC,
+                        allow_long_output=(last_tool_name == "exec_python" or prev_truncated),
                     )
                     _llm_dt = time.monotonic() - _llm_t0
                     latency_tracker.record_model(orig_model, _llm_dt)
                     _step_extra["llm_sec"] = round(_llm_dt, 2)
+                    if _llm_dt > llm_cap:
+                        _step_extra["llm_over_cap_sec"] = round(_llm_dt - llm_cap, 2)
                 except (RateLimitError, APIStatusError) as e:
                     is_rate_limit = isinstance(e, RateLimitError) or (
                         isinstance(e, APIStatusError) and getattr(e, "status_code", None) == 429
@@ -3316,6 +3332,9 @@ class VNPTBuilderAgent(BaseAgent):
                     if not is_rate_limit:
                         raise
                     _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
+                    if time.monotonic() - _llm_t0 > llm_cap:
+                        _step_extra["llm_over_cap_sec"] = round(time.monotonic() - _llm_t0 - llm_cap, 2)
+                    recent_tool_errors.append(False)
                     traj.add_step(
                         source="system",
                         message=f"LLM 429 ở bước {step_idx}; không fallback trong bucket RPM.",
@@ -3330,6 +3349,8 @@ class VNPTBuilderAgent(BaseAgent):
                 except (asyncio.TimeoutError, APITimeoutError):
                     latency_tracker.record_model(orig_model, llm_cap, timed_out=True)
                     _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
+                    if time.monotonic() - _llm_t0 > llm_cap:
+                        _step_extra["llm_over_cap_sec"] = round(time.monotonic() - _llm_t0 - llm_cap, 2)
                     _step_extra["timed_out"] = True
                     resp = None
                     elapsed_after = time.monotonic() - t0
@@ -3388,10 +3409,13 @@ class VNPTBuilderAgent(BaseAgent):
                                 latency_tracker.record_model(active_model, fb_timeout, timed_out=True)
                                 continue
                     if _stop_task_for_429:
+                        recent_tool_errors.append(False)
                         break
                     if _throttled_step:
+                        recent_tool_errors.append(False)
                         continue
                     if resp is None:
+                        recent_tool_errors.append(False)
                         consecutive_llm_timeouts += 1
                         rem_retry = TASK_SOFT_BUDGET_SEC - (time.monotonic() - t0)
                         if rem_retry >= 100.0 and consecutive_llm_timeouts < 2:
@@ -3408,6 +3432,7 @@ class VNPTBuilderAgent(BaseAgent):
                         break
                 consecutive_llm_timeouts = 0
                 if fallback_from:
+                    _step_extra["fallback_from"] = fallback_from
                     traj.add_step(
                         source="system",
                         message=f"Fallback model ở bước {step_idx}: {fallback_from.split('/')[-1]} -> {active_model.split('/')[-1]} (timeout {int(llm_cap)}s).",
@@ -3415,6 +3440,10 @@ class VNPTBuilderAgent(BaseAgent):
                 last_turn_image_msgs = 0
                 choice = resp.choices[0]
                 finish_reason = getattr(choice, "finish_reason", None)
+                _step_extra["llm_sec"] = round(time.monotonic() - _llm_t0, 2)
+                prev_truncated = finish_reason == "length"
+                if prev_truncated:
+                    _step_extra["truncated"] = True
                 msg = choice.message
                 usage = getattr(resp, "usage", None)
                 pt = int(getattr(usage, "prompt_tokens", 0) or 0)
@@ -3442,6 +3471,7 @@ class VNPTBuilderAgent(BaseAgent):
                 messages.append(assistant_entry)
 
                 if not raw_tcs:
+                    recent_tool_errors.append(False)
                     traj.add_step(
                         source="agent",
                         model_name=active_model,
@@ -3544,6 +3574,7 @@ class VNPTBuilderAgent(BaseAgent):
                 _turn_out_digest = ""
                 _turn_msg_start = len(messages)
                 _turn_tool_error = False
+                _turn_used_edit_file = False
                 for tc in raw_tcs:
                     rf_cache_key_to_bind: tuple[Any, ...] | None = None
                     fn_name = tc.function.name
@@ -3561,6 +3592,7 @@ class VNPTBuilderAgent(BaseAgent):
                         traj_obs.append({"content": tool_text})
                         messages.append({"role": "tool", "tool_call_id": tc.id, "content": tool_text})
                         continue
+                    _turn_used_edit_file = _turn_used_edit_file or fn_name == "edit_file"
 
                     if _is_truncated_v4(finish_reason, fn_name, args):
                         tool_text = (
@@ -3942,7 +3974,8 @@ class VNPTBuilderAgent(BaseAgent):
                                 _turn_tool_error = True
                                 if task_surface_type == "biz_only":
                                     escalate_next = True
-                                    pro_cooldown = max(pro_cooldown, 1)
+                                    if consecutive_errors >= 2 or sum(recent_tool_errors) + 1 >= 2:
+                                        pro_cooldown = max(pro_cooldown, 1)
                                     force_medium_next = True
 
                     elif fn_name == "extract_vision":
@@ -5639,9 +5672,9 @@ class VNPTBuilderAgent(BaseAgent):
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 1)
                         force_medium_next = True
-                if _turn_mut_delta > 0:
+                if _turn_mut_delta > 0 or _turn_used_edit_file:
                     py_rewrite_no_mut_streak = 0
-                elif _turn_had_py and _turn_py_big_len >= 2500 and (not last_py_save_as or _turn_py_save_as == last_py_save_as):
+                elif _turn_had_py and not _turn_used_edit_file and _turn_py_big_len >= 2500 and (not last_py_save_as or _turn_py_save_as == last_py_save_as):
                     py_rewrite_no_mut_streak += 1
                     if py_rewrite_no_mut_streak >= 2:
                         if task_surface_type == "biz_only":
@@ -5656,6 +5689,7 @@ class VNPTBuilderAgent(BaseAgent):
                                 f"{py_rewrite_no_mut_streak} lượt liên tiếp — dùng `edit_file('{_turn_py_save_as}', ...)` "
                                 "để sửa cục bộ chỗ lỗi hoặc chạy snippet ngắn kiểm tra đầu ra thô.)"
                             )
+                        last_pacing_nudge += " Dùng `edit_file` để vá đúng chỗ."
                     if py_rewrite_no_mut_streak >= 3 and consecutive_errors >= 1:
                         escalate_next = True
                         pro_cooldown = max(pro_cooldown, 1)
@@ -5664,6 +5698,7 @@ class VNPTBuilderAgent(BaseAgent):
                     last_py_save_as = _turn_py_save_as
                 if _turn_out_digest:
                     last_non_gui_out_sig = _turn_out_digest
+                recent_tool_errors.append(bool(_turn_tool_error))
                 latency_tracker.record(time.monotonic() - step_t0)
                 if orig_model == models.get("pro") and consecutive_errors == 0 and not _turn_tool_error:
                     pro_cooldown = 0

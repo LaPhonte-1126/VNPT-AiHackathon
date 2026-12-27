@@ -290,6 +290,7 @@ def select_turn_decision(
     medium_finalize_done: bool = False,
     escalate_turns_used: int = 0,
     escalate_turn_cap: int = 6,
+    recent_error_count: int = 0,
 ) -> tuple[str, bool, bool, str, str]:
     """Single source of truth for per-turn model AND reasoning effort selection.
 
@@ -337,6 +338,7 @@ def select_turn_decision(
         or is_py_fix
         or is_gui_hard
         or (finalize_mode and not medium_finalize_done and remaining_sec >= 90.0)
+        or (recent_error_count >= 2 and medium_turns_used < medium_turn_cap)
     )
 
     def _pick_pro_effort() -> str:
@@ -391,6 +393,13 @@ def select_turn_decision(
             pro_reason = "escalate"
     if not pro_reason and consecutive_errors >= 2 and pro_turns_used < hard_error_ceiling:
         pro_reason = "errors"
+    elif (
+        not pro_reason
+        and recent_error_count >= 2
+        and pro_turns_used < hard_error_ceiling
+        and escalate_turns_used < escalate_turn_cap
+    ):
+        pro_reason = "errors"
     elif not pro_reason and unproductive_loop:
         pro_reason = "loop"
     elif not pro_reason and saw_image_next and visual_detail_needed:
@@ -438,7 +447,8 @@ def select_turn_decision(
     if (
         flash_model
         and prompt_chars >= flash_ctx_threshold_chars
-        and last_tool_name in (None, "read_file", "run_bash", "extract_vision")
+        and last_tool_name in (None, "read_file", "run_bash")
+        and not str((last_tool_args or {}).get("path") or "").replace("\\", "/").startswith(("/tmp/work/ocr/", "/app/output/"))
     ):
         # Restrict non-thinking v-flash to read/discovery/OCR turns; compute/write scripts stay on v-swift/v-pro.
         return flash_model, False, True, "low", "flash_long_ctx"
@@ -477,6 +487,7 @@ def select_turn_model(
     medium_turns_used: int = 0,
     medium_turn_cap: int = 8,
     medium_finalize_done: bool = False,
+    recent_error_count: int = 0,
 ) -> tuple[str, bool, bool]:
     """Backward-compatible 3-tuple wrapper around `select_turn_decision`."""
     m, use_pro, force_tool, _, _ = select_turn_decision(
@@ -509,5 +520,6 @@ def select_turn_model(
         medium_turns_used=medium_turns_used,
         medium_turn_cap=medium_turn_cap,
         medium_finalize_done=medium_finalize_done,
+        recent_error_count=recent_error_count,
     )
     return m, use_pro, force_tool
