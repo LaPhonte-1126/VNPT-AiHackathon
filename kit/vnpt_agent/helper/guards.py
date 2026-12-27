@@ -411,7 +411,9 @@ def _check_python_guards(
     """Shared safety checks for exec_python so Python scripts cannot bypass bash guards."""
     if _is_raw_session_curl_command(code):
         return _raw_session_curl_hint()
-    code_no_comments = _strip_shell_comments_and_quotes(code)
+    code_no_comments = "\n".join(
+        line for line in code.splitlines() if not line.lstrip().startswith("#")
+    )
     if X11_KILL_RE.search(code_no_comments):
         return (
             "CHẶN TẮT Xvfb / XÓA LOCK X11 TRONG PYTHON: không gọi `pkill Xvfb`, `kill $(pgrep Xvfb)` hay xóa `/tmp/.X*-lock` "

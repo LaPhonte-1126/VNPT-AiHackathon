@@ -169,10 +169,3 @@ from .vn_encoding import (
     vni_to_unicode,
 )
 from .workspace import WorkspaceIndex
-
-
-def __getattr__(name: str):
-    """Keep stale callers callable after the idempotency guard was removed."""
-    if name == "check_exec_python_idempotency":
-        return lambda code, succeeded_write_hashes, warned_hashes: ("", None)
-    raise AttributeError(name)
