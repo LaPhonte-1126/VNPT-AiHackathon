@@ -1,351 +1,489 @@
-"""Tool schemas and system prompt for VNPT Track 2 harness."""
+"""Tool schemas, safety guards, and flat dispatch for VNPT tasks."""
 from __future__ import annotations
 
-_BASE_TOOL_SCHEMAS: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "exec_python",
-            "description": "Chạy Python với `vnpt_kit`.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "code": {"type": "string", "description": "Mã nguồn."},
-                    "save_as": {"type": "string", "default": "/tmp/solve.py", "description": "Tệp tạm."},
-                    "timeout_sec": {"type": "integer", "default": 45, "description": "Giây."},
-                },
-                "required": ["code"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "extract_vision",
-            "description": "OCR ảnh/PDF; lưu `/tmp/work/ocr/`.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "paths": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Ảnh/PDF cần OCR.",
-                    },
-                    "prompt": {"type": "string", "description": "Mục cần trích."},
-                    "page_start": {"type": "integer", "default": 1, "description": "Trang đầu."},
-                    "page_end": {"type": "integer", "default": 8, "description": "Trang cuối."},
-                    "high_precision": {"type": "boolean", "default": False, "description": "True khi dấu/chữ khó."},
-                    "force_reocr": {"type": "boolean", "default": False, "description": "True để OCR lại."},
-                },
-                "required": ["paths"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_bash",
-            "description": "Chạy bash tại `/app`.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Lệnh bash."},
-                    "timeout_sec": {"type": "integer", "default": 60},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "read_file",
-            "description": "Đọc tệp, PDF và ảnh.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Tệp cần đọc."},
-                    "start_line": {"type": "integer", "description": "Dòng đầu."},
-                    "max_lines": {"type": "integer", "description": "Tối đa 800."},
-                    "sheet": {"type": "string", "description": "Sheet."},
-                    "page_start": {"type": "integer", "description": "Trang đầu."},
-                    "page_end": {"type": "integer", "description": "Trang cuối."},
-                    "query": {"type": "string", "description": "Từ khóa."},
-                    "summarize": {
-                        "type": "boolean",
-                        "description": "Tóm tắt bằng LLM.",
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "write_file",
-            "description": "Ghi UTF-8 vào output.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ≤20s."},
-                },
-                "required": ["path", "content"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "edit_file",
-            "description": "Tìm-thay văn bản.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Tệp cần sửa."},
-                    "target": {"type": "string", "description": "Đoạn gốc."},
-                    "replacement": {"type": "string", "description": "Đoạn mới."},
-                    "edits": {
-                        "type": "array",
-                        "description": "Các cặp tìm-thay.",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "target": {"type": "string"},
-                                "replacement": {"type": "string"},
-                            },
-                            "required": ["target", "replacement"],
-                        },
-                    },
-                    "verify_cmd": {"type": "string", "description": "Lệnh kiểm tra ≤20s."},
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "view_image",
-            "description": "Xem ảnh, crop 1:1.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "max_dim": {"type": "integer", "default": 1280},
-                    "crop": {
-                        "type": "object",
-                        "description": "Vùng x,y,w,h.",
-                        "properties": {
-                            "x": {"type": "integer"},
-                            "y": {"type": "integer"},
-                            "w": {"type": "integer"},
-                            "h": {"type": "integer"},
-                        },
-                        "required": ["x", "y", "w", "h"],
-                    },
-                },
-                "required": ["path"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "gui_desktop",
-            "description": "Desktop: action đơn, actions nhiều bước dùng type; scroll chỉ x,y,dy, không dx.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "scroll_stitch", "wait"],
-                    },
-                    "actions": {
-                        "type": "array",
-                        "description": "Danh sách bước.",
-                        "items": {"type": "object"},
-                    },
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
-                    "to_x": {"type": "integer", "description": "X đích drag."},
-                    "to_y": {"type": "integer", "description": "Y đích drag."},
-                    "end_x": {"type": "integer"},
-                    "end_y": {"type": "integer"},
-                    "button": {"type": "string", "default": "left"},
-                    "text": {"type": "string"},
-                    "key": {"type": "string"},
-                    "keys": {"type": "array", "items": {"type": "string"}},
-                    "dy": {"type": "integer", "default": 0},
-                    "max_scrolls": {"type": "integer", "default": 3, "description": "Cuộn tối đa 1..4."},
-                    "seconds": {"type": "number", "default": 0.5},
-                    "take_screenshot": {"type": "boolean", "default": True},
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "x11_gui",
-            "description": "X11 `DISPLAY=:99`; actions dùng action; cấm dừng Xvfb/xóa lock.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["screenshot", "click", "double_click", "triple_click", "move", "type", "key", "scroll", "scroll_stitch", "wait"],
-                    },
-                    "actions": {
-                        "type": "array",
-                        "description": "Danh sách bước.",
-                        "items": {"type": "object"},
-                    },
-                    "x": {"type": "integer"},
-                    "y": {"type": "integer"},
-                    "text": {"type": "string"},
-                    "key": {"type": "string"},
-                    "scroll_dir": {"type": "string", "enum": ["up", "down"], "default": "down"},
-                    "scroll_clicks": {"type": "integer", "default": 3},
-                    "max_scrolls": {"type": "integer", "default": 3, "description": "Cuộn tối đa 1..4."},
-                    "seconds": {"type": "number", "default": 0.5},
-                    "take_screenshot": {"type": "boolean", "default": True},
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "pin_fact",
-            "description": "Ghim quy tắc qua nén.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "fact": {"type": "string", "description": "Nội dung ghim."},
-                    "key": {"type": "string", "description": "Khóa ghi đè/xóa."},
-                    "delete": {"type": "boolean", "description": "Xóa khóa."},
-                },
-                "required": [],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "run_parallel",
-            "description": "Chạy 2–4 lệnh bash song song.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "commands": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "2–4 lệnh bash.",
-                    },
-                    "timeout_sec": {"type": "integer", "default": 45},
-                },
-                "required": ["commands"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "start_job",
-            "description": "Chạy một lệnh nền.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string", "description": "Lệnh nền."},
-                    "label": {"type": "string", "description": "Nhãn."},
-                    "mem_mb_est": {"type": "integer", "default": 256, "description": "RAM MB."},
-                },
-                "required": ["command"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "check_jobs",
-            "description": "Trạng thái job.",
-            "parameters": {
-                "type": "object",
-                "properties": {},
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "kill_job",
-            "description": "Dừng job.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "job_id": {"type": "string", "description": "Mã job."},
-                },
-                "required": ["job_id"],
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
-            "name": "finish",
-            "description": "Kết thúc sau kiểm tra.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "summary": {"type": "string"},
-                },
-                "required": ["summary"],
-            },
-        },
-    },
-]
+import asyncio
+import ast
+import hashlib
+import json
+import os
+import re
+import shlex
+from dataclasses import dataclass
+from typing import Any, Awaitable, Callable
 
-TOOL_SCHEMAS: list[dict] = _BASE_TOOL_SCHEMAS
+from .context import StateCard
+from .gui import GuiState, execute_gui, read_image_data_url
+from .skills import detect_runtime_skills, render_skill_block, select_skills
+from .vision import extract_vision_batch
 
-def build_system_prompt(
-    *,
-    has_gui_api: bool = True,
-    has_x11: bool = True,
-    has_parallel: bool = True,
-    has_web_api: bool = True,
-    has_docs_or_images: bool = True,
-) -> str:
-    """Build the fixed (per-episode immutable) core prompt.
 
-    Surface-specific kit contracts and playbooks live in `helper/skills.py` (`skill_web_api`,
-    `skill_files_vn`, `skill_ocr`, `skill_gui`) and are injected once into the first user turn,
-    so this prefix never changes mid-episode and stays prompt-cache friendly.
-    """
-    parts = [
-        "Kỹ sư AI tự chủ VNPT Track 2 (Linux, `/app`, xuất `/app/output/`). Quy trình riêng từng bề mặt (web/API, tệp VN, OCR, GUI) nằm ở mục `Kỹ năng` của lượt người dùng đầu/ghi chú ghim sau đó.",
-        "1. **Dữ liệu gốc:** chỉ đọc `/app/files`, `/app/du_lieu_cu`, `/app/backup`; chỉ ghi `/app/output/`.",
-        "2. **Kế hoạch (`pin_fact(key='plan', ...)`):** ghim kế hoạch toàn bài ngắn gồm nguồn + quy tắc ngoại lệ, kênh ghi/queue `N` mục, sanity-check số học trước khi commit và read-back xác minh. Đọc quy chế xong ghim `key='policy'` 1 lần, không đọc lại. Email/phụ lục đính chính (`<=ngày chốt`) đè quy chế gốc; tính lại số bằng Python; đọc phủ định; sửa đúng phạm vi.\n"
-        "   - **Nhịp 3 pha:** (1) gom đọc/OCR song song → (2) tính bằng 1 script `exec_python` (`save_plan('plan', rows)` đóng băng baseline→target 1 lần, nhiều mục thêm `checklist` mặc định `\"pending\"`; loại trừ viết thành `skip` trong plan, so trạng thái bằng `assert_enum`) → (3) ghi bằng `apply_plan` (không tính lại % trên giá trị live) + read-back sớm; tới ~35–40% quỹ thời gian phải dừng đọc/phân trang để chạy batch write + read-back. Gom nhiều tool call độc lập trong 1 lượt.",
-        "3. **Code-as-Action:** chạy thẳng `exec_python` (tránh `write_file` rồi copy lại, tránh `python3 -c`, không `cat /tmp/work/outputs/cmd_*.txt`). Đọc 1 tệp >=3 lần thì chuyển sang `exec_python`.",
-        "4. **Hàm Python `/tmp/vnpt_kit.py`** (CHỈ gọi trong `exec_python`, KHÔNG phải tool trực tiếp; đã ưu tiên cài sẵn `requests`/`openpyxl`/`PIL`/`bs4`/`lxml`/`pypdf`/`pdfplumber`/`python-docx`/`chardet`/`pyyaml`/`pandas` khi setup thành công (fallback stdlib nếu thiếu); `/tmp` đã ở `sys.path`; chi tiết nhóm hàm theo bề mặt ở `Kỹ năng`):\n"
-        "   - Trạng thái: `save_state(key, obj)->str`, `load_state(key, default=None)->Any` (`plan`/`checklist` → `/tmp/work/<key>.json`), `save_plan(name, rows)->str` (`rows`: `list[dict(id, baseline, target)|dict(id, skip)]`), `plan_summary(work_dir='/tmp/work')->list[dict]` (đọc trạng thái kế hoạch), `apply_plan(name, write_fn, read_fn)->dict` (khóa `written/skipped/refused/failed/read_failed`; bỏ qua nếu live==target, từ chối nếu live!=baseline, `read_failed` nếu `live is None` mà có baseline), `enum_of(rows, field)->list[str]`, `assert_enum(rows, field, literal)->literal` (ValueError nếu không thuộc giá trị quan sát), `load_session(path='/app/.session')->HttpSession`.",
-        "5. **`/tmp/work/`:** tra `read_file(path, query=...)` thay vì lặp việc: `history.jsonl` | `outputs/cmd_*.txt` | `ocr/*.txt` | `jobs/j*.out` | `writes.jsonl`.",
+PROTECTED_DIRS = ("/app/files", "/app/du_lieu_cu", "/app/backup")
+
+
+@dataclass
+class RunCtx:
+    env: Any
+    client: Any
+    models: dict[str, str]
+    exec_fn: Callable[..., Awaitable[tuple[int, str, str]]]
+    upload_text_fn: Callable[[str, str], Awaitable[None]]
+    read_bytes_fn: Callable[[str], Awaitable[bytes | None] | bytes | None]
+    gui_backend: str
+    x11_display: str
+    state: StateCard
+    gui_state: GuiState
+    initial_hashes: dict[str, str]
+    remaining_sec: float
+    writes_line_count: int = 0
+    finish_warned_zero_write: bool = False
+    last_prompt_tokens: int = 0
+    last_completion_tokens: int = 0
+    saw_rate_limit: bool = False
+    has_web: bool = False
+    step: int = 0
+    last_action_sig: str = ""
+    repeated_action: bool = False
+
+
+@dataclass
+class ToolResult:
+    text: str
+    image_url: str | None = None
+    ok: bool = True
+    mut_2xx: int = 0
+    done: bool = False
+    is_ocr: bool = False
+    is_pin: bool = False
+    is_image: bool = False
+
+
+def _fn(name: str, desc: str, properties: dict, required: list[str] | None = None) -> dict:
+    return {"type": "function", "function": {"name": name, "description": desc,
+            "parameters": {"type": "object", "properties": properties,
+                           "required": required or []}}}
+
+
+def build_tool_schemas(*, has_gui: bool) -> list[dict]:
+    tools = [
+        _fn("run_bash", "Chạy shell trong /app.", {
+            "command": {"type": "string"}, "timeout_sec": {"type": "integer", "default": 60}},
+            ["command"]),
+        _fn("exec_python", "Chạy Python, tự đồng bộ writes 2xx và /app/output.", {
+            "code": {"type": "string"}, "timeout_sec": {"type": "integer", "default": 45}},
+            ["code"]),
+        _fn("read_file", "Đọc text, JSON, CSV, XLSX, PDF hoặc DOCX.", {
+            "path": {"type": "string"}, "start_line": {"type": "integer"},
+            "end_line": {"type": "integer"}, "sheet": {"type": "string"}},
+            ["path"]),
+        _fn("write_file", "Ghi tệp UTF-8.", {
+            "path": {"type": "string"}, "content": {"type": "string"}},
+            ["path", "content"]),
+        _fn("edit_file", "Tìm và thay văn bản.", {
+            "path": {"type": "string"}, "target": {"type": "string"},
+            "replacement": {"type": "string"}},
+            ["path", "target", "replacement"]),
+        _fn("view_image", "Xem ảnh hoặc crop, crop tối thiểu 28px.", {
+            "path": {"type": "string"}, "crop": {"type": "object"},
+            "max_dim": {"type": "integer", "default": 1280}},
+            ["path"]),
+        _fn("extract_vision", "OCR ảnh/PDF trực tiếp; lưu /tmp/work/ocr/*.txt.", {
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "prompt": {"type": "string"}, "high_precision": {"type": "boolean", "default": False}},
+            ["paths"]),
+        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
+            "key": {"type": "string"}, "fact": {"type": "string"}},
+            ["key", "fact"]),
+        _fn("finish", "Kết thúc khi đã kiểm chứng.", {"summary": {"type": "string"}}, ["summary"]),
     ]
-    ops: list[str] = []
-    if has_parallel:
-        ops.append("- Song song/nền: `run_parallel`, `start_job`/`check_jobs`/`kill_job`.")
-    if has_gui_api:
-        ops.append("- `gui_desktop` (`http://gui.local:8000`): đơn lẻ dùng `\"action\"`, trong `actions` dùng `\"type\"`; `scroll` chỉ `x,y,dy` (`[-10,10]`, `!=0`, không `dx`), `key` dùng `\"keys\"` (mảng; cấm `Ctrl+Plus`/`-`), `wait` dùng `\"seconds\"`.")
-    if has_x11:
-        ops.append("- `x11_gui`: `actions=[{\"action\":...}]`; cấm `pkill Xvfb`/xóa `/tmp/.X99-lock`.")
-    if ops:
-        parts.append("6. **Thao tác:**\n   " + "\n   ".join(ops))
-    parts.append("7. **Read-back trước `finish`:** kiểm trạng thái thật (API/UI), công thức `.xlsx` (không `None`), NFC, đủ mục. Luôn gọi tool mỗi lượt.")
-    parts.append("8. **Chống bịa:** không tự điền suy đoán cho mục chưa xác minh/chưa ghi thật; ghi rõ trạng thái thiếu kèm lý do.")
-    return "\n".join(parts)
+    if has_gui:
+        tools.insert(7, _fn("gui_act", "Thực thi desktop; actions dùng type và scroll dùng dy!=0; wait nhận seconds/ms cục bộ.", {
+            "actions": {"type": "array", "items": {"type": "object"}},
+            "take_screenshot": {"type": "boolean", "default": True}},
+            ["actions"]))
+    return tools
 
 
-SYSTEM_PROMPT = build_system_prompt(has_gui_api=True, has_x11=True, has_parallel=True)
+def build_system_prompt(has_gui: bool = False, has_web: bool = False) -> str:
+    """Fixed short core system prompt (prefix-cache friendly); surface skills go into messages[1]."""
+    del has_gui, has_web
+    return (
+        "Làm việc dựa trên bằng chứng thật, không suy đoán. "
+        "Quy trình chuẩn: đọc quy chế/dữ liệu gốc -> gọi `pin_fact` (có thể gọi chung lượt) để khóa điều kiện, ngoại lệ, mã lý do, schema và danh sách mục -> lập kế hoạch (`vnpt_kit.save_plan` nếu ghi hàng loạt) -> thực thi gom bước trong `exec_python` (chạy `/tmp/solve.py`, đã có `sys.path.insert(0, '/tmp')` và 11 thư viện phổ biến) -> đối chiếu lại kết quả thực tế (tệp `/app/output` và số lần ghi DB/API) trước khi gọi `finish`. "
+        "Dữ liệu gốc trong `/app/files`, `/app/du_lieu_cu`, `/app/backup` chỉ được đọc, tuyệt đối không sửa/xóa."
+    )
+
+
+def _path_protected(path: str) -> bool:
+    normalized = os.path.normpath(str(path).replace("\\", "/")).replace("\\", "/")
+    return any(normalized == root or normalized.startswith(root + "/") for root in PROTECTED_DIRS)
+
+
+def _targets_protected_write(name: str, text: str) -> bool:
+    """Block obvious mutations/deletions of PROTECTED_DIRS without blocking read access."""
+    if name == "run_bash":
+        for command in re.split(r";|&&|\|\||\||\n", text):
+            try:
+                tokens = shlex.split(command, posix=True)
+            except ValueError:
+                tokens = command.replace(">>", " >> ").replace(">", " > ").split()
+            if not tokens:
+                continue
+            executable = os.path.basename(tokens[0])
+            targets = tokens[1:]
+            if executable == "sed" and "-i" in targets:
+                targets = targets[targets.index("-i") + 1:]
+            if executable in {"rm", "mv", "unlink", "truncate", "tee", "chmod", "chown", "sed"} and any(_path_protected(t) for t in targets):
+                if executable != "sed" or "-i" in tokens[1:]:
+                    return True
+            for index, token in enumerate(tokens):
+                if token in (">", ">>") and index + 1 < len(tokens) and _path_protected(tokens[index + 1]):
+                    return True
+                if token.startswith(">") and token not in (">", ">>") and _path_protected(token.lstrip(">")):
+                    return True
+        return False
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return False
+    values: dict[str, str] = {}
+
+    def resolve(node: ast.AST | None) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return values.get(node.id)
+        return None
+
+    def is_protected(node: ast.AST | None) -> bool:
+        path = resolve(node)
+        return path is not None and _path_protected(path)
+
+    def dotted(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            return dotted(node.value) + "." + node.attr
+        return ""
+
+    class Visitor(ast.NodeVisitor):
+        blocked = False
+
+        def visit_Call(self, node: ast.Call) -> None:
+            func = node.func
+            call_name = dotted(func)
+            args = node.args
+            if call_name == "open" and args:
+                mode_node = args[1] if len(args) > 1 else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+                mode = resolve(mode_node) if mode_node is not None else "r"
+                if is_protected(args[0]) and mode is not None and any(char in mode for char in "wax+"):
+                    self.blocked = True
+            elif isinstance(func, ast.Attribute) and func.attr in {"write_text", "write_bytes", "unlink"}:
+                target = func.value
+                if isinstance(target, ast.Call) and dotted(target.func) in {"Path", "pathlib.Path"} and target.args and is_protected(target.args[0]):
+                    self.blocked = True
+                elif isinstance(target, ast.Name) and values.get(target.id) is not None and _path_protected(values[target.id]):
+                    self.blocked = True
+            elif call_name in {"os.remove", "os.unlink", "shutil.rmtree"} and args and is_protected(args[0]):
+                self.blocked = True
+            elif call_name in {"os.rename", "os.replace", "shutil.move"} and len(args) >= 2 and (is_protected(args[0]) or is_protected(args[1])):
+                self.blocked = True
+            self.generic_visit(node)
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            self.generic_visit(node.value)
+            value = resolve(node.value)
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if value is None:
+                        values.pop(target.id, None)
+                    else:
+                        values[target.id] = value
+
+        def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+            if node.value is not None:
+                self.generic_visit(node.value)
+                value = resolve(node.value)
+                if isinstance(node.target, ast.Name) and value is not None:
+                    values[node.target.id] = value
+
+    visitor = Visitor()
+    visitor.visit(tree)
+    return visitor.blocked
+
+
+def _blocks_xvfb(text: str) -> bool:
+    active = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    lowered = active.lower()
+    return ("pkill" in lowered or "killall" in lowered) and "xvfb" in lowered
+
+
+def _guard(name: str, args: dict) -> str:
+    if name in ("run_bash", "exec_python"):
+        text = str(args.get("command", "") or args.get("code", ""))
+        if _targets_protected_write(name, text):
+            return "Chặn: không được ghi/xóa/cập nhật trong PROTECTED_DIRS (/app/files, /app/du_lieu_cu, /app/backup)."
+    if name in ("write_file", "edit_file"):
+        text = str(args.get("path", ""))
+        if _path_protected(text):
+            return "Chặn: không được ghi/xóa/cập nhật trong PROTECTED_DIRS (/app/files, /app/du_lieu_cu, /app/backup)."
+    if name in ("run_bash", "exec_python"):
+        code = str(args.get("command", "") or args.get("code", ""))
+        if _blocks_xvfb(code):
+            return "Chặn: không được dừng hoặc kill Xvfb."
+    if name == "run_bash":
+        command = str(args.get("command", ""))
+        if "-b /app/.session" in command or "--cookie /app/.session" in command:
+            return 'Cookie hint: dùng curl -H "Cookie: $(cat /app/.session)" hoặc vnpt_kit.HttpSession.from_session_file("/app/.session").'
+    return ""
+
+
+async def _run_bash(args: dict, ctx: RunCtx) -> ToolResult:
+    guard = _guard("run_bash", args)
+    if guard:
+        return ToolResult(guard, ok=False)
+    timeout = max(5, min(int(args.get("timeout_sec", 60)), 180))
+    rc, out, err = await ctx.exec_fn(str(args["command"]), timeout)
+    return ToolResult((out or err).strip() or f"exit_code={rc}", ok=rc == 0)
+
+
+async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
+    guard = _guard("exec_python", args)
+    if guard:
+        return ToolResult(guard, ok=False)
+    code = str(args["code"])
+    await ctx.upload_text_fn("/tmp/solve.py", "import sys\nsys.path.insert(0, '/tmp')\n" + code)
+    timeout = max(5, min(int(args.get("timeout_sec", 45)), 180))
+    rc, out, err = await ctx.exec_fn("python3 /tmp/solve.py", timeout)
+    sync_code = (
+        "import json,glob,os,urllib.parse\n"
+        "n=0; endpoints=[]\n"
+        "try:\n"
+        " with open('/tmp/work/writes.jsonl','r',encoding='utf-8') as f:\n"
+        "  for x in f:\n"
+        "   if not x.strip(): continue\n"
+        "   r=json.loads(x)\n"
+        "   if r.get('ok') is not False and 200 <= int(r.get('status',0)) < 300:\n"
+        "    n+=1; u=urllib.parse.urlsplit(str(r.get('url',''))); endpoint=f\"{r.get('method','')} {u.scheme}://{u.netloc}{u.path}\".strip(); endpoints.append(endpoint)\n"
+        "except (OSError,ValueError,json.JSONDecodeError): pass\n"
+        "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
+        "print(json.dumps({'writes':n,'endpoints':list(dict.fromkeys(endpoints)),'output':outs}))"
+    )
+    s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
+    if s_rc == 0 and sync_out.strip():
+        payload = json.loads(sync_out.strip().splitlines()[-1])
+        ctx.state.writes_2xx = int(payload.get("writes", 0))
+        ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
+        ctx.state.output_files = sorted(payload.get("output", []))
+    text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
+    return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
+
+
+async def _read_file(args: dict, ctx: RunCtx) -> ToolResult:
+    guard = _guard("read_file", args)
+    if guard:
+        return ToolResult(guard, ok=False)
+    path = str(args["path"])
+    start, end = int(args.get("start_line", 1)), int(args.get("end_line", 800))
+    if path.lower().endswith(".xlsx"):
+        code = "import json,vnpt_kit; print(json.dumps(vnpt_kit.read_xlsx_sheets(" + repr(path) + "),ensure_ascii=False,default=str))"
+    elif path.lower().endswith(".pdf"):
+        code = "import vnpt_kit; print(vnpt_kit.read_pdf(" + repr(path) + "))"
+    elif path.lower().endswith(".docx"):
+        code = "import vnpt_kit; print('\\n'.join(vnpt_kit.read_docx(" + repr(path) + ")))"
+    else:
+        code = (
+            "p=" + repr(path) + "; lines=open(p,'r',encoding='utf-8',errors='replace').read().splitlines(); "
+            "print('\\n'.join(lines[max(0," + str(start - 1) + "):" + str(end) + "]))"
+        )
+    rc, out, err = await ctx.exec_fn("python3 -c " + shlex.quote("import sys; sys.path.insert(0,'/tmp'); " + code), 60)
+    return ToolResult((out or err).strip() or f"exit_code={rc}", ok=rc == 0)
+
+
+async def _write_file(args: dict, ctx: RunCtx) -> ToolResult:
+    guard = _guard("write_file", args)
+    if guard:
+        return ToolResult(guard, ok=False)
+    path = str(args["path"])
+    await ctx.upload_text_fn(path, str(args["content"]))
+    ctx.state.output_files = sorted(set(ctx.state.output_files + ([path] if path.startswith("/app/output") else [])))
+    return ToolResult(f"đã ghi {path}", ok=True)
+
+
+async def _edit_file(args: dict, ctx: RunCtx) -> ToolResult:
+    guard = _guard("edit_file", args)
+    if guard:
+        return ToolResult(guard, ok=False)
+    path, target, replacement = str(args["path"]), str(args["target"]), str(args["replacement"])
+    code = "p=" + repr(path) + ";s=open(p,encoding='utf-8').read(); "
+    code += "assert " + repr(target) + " in s, 'target không tìm thấy'; "
+    code += "open(p,'w',encoding='utf-8').write(s.replace(" + repr(target) + "," + repr(replacement) + ",1))"
+    await ctx.upload_text_fn("/tmp/edittool.py", code)
+    rc, out, err = await ctx.exec_fn("python3 /tmp/edittool.py", 30)
+    return ToolResult((out or err).strip() or f"đã sửa {path}", ok=rc == 0)
+
+
+async def _view_image(args: dict, ctx: RunCtx) -> ToolResult:
+    raw = ctx.read_bytes_fn(str(args["path"]))
+    raw = await raw if hasattr(raw, "__await__") else raw
+    if not raw:
+        return ToolResult("không đọc được ảnh", ok=False)
+    url, info, size = read_image_data_url(raw, max_dim=int(args.get("max_dim", 1280)),
+                                           crop=args.get("crop"))
+    return ToolResult(info + f" size={size}", image_url=url, ok=url is not None, is_image=url is not None)
+
+
+async def _extract_vision(args: dict, ctx: RunCtx) -> ToolResult:
+    summary, pt, ct, saw, ocr_paths = await extract_vision_batch(
+        ctx.client, ctx.models, ctx.exec_fn, ctx.upload_text_fn, ctx.read_bytes_fn,
+        [str(p) for p in args["paths"]],
+        prompt=str(args.get("prompt", "")),
+        high_precision=bool(args.get("high_precision", False)),
+        remaining_sec=ctx.remaining_sec,
+    )
+    ctx.last_prompt_tokens += pt
+    ctx.last_completion_tokens += ct
+    ctx.saw_rate_limit = ctx.saw_rate_limit or saw
+    ctx.state.ocr_files = list(dict.fromkeys(ctx.state.ocr_files + ocr_paths))
+    return ToolResult(summary, ok=bool(summary), is_ocr=True)
+
+
+async def _gui_act(args: dict, ctx: RunCtx) -> ToolResult:
+    text, url, changed, ok = await execute_gui(
+        ctx.exec_fn, ctx.read_bytes_fn, ctx.gui_backend, args, ctx.gui_state,
+        display=ctx.x11_display, take_screenshot=bool(args.get("take_screenshot", True)),
+    )
+    mut = ctx.gui_state.writes
+    ctx.state.writes_2xx += mut
+    ctx.gui_state.writes = 0
+    return ToolResult(text, image_url=url, ok=ok, mut_2xx=mut,
+                      is_image=url is not None)
+
+
+async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
+    key = str(args.get("key", "")).strip()
+    fact = str(args.get("fact", "")).strip()
+    if not key or not fact or fact in ("(đã ghim)", "đã ghim"):
+        return ToolResult("pin_fact bị từ chối: key/fact rỗng hoặc placeholder.", ok=False)
+    ctx.state.pinned[key[:120]] = fact[:1200]
+    return ToolResult(f"đã ghim {key}", ok=True, is_pin=True)
+
+
+async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
+    del args
+    py = (
+        "import hashlib,json,os\n"
+        "roots="+repr(PROTECTED_DIRS)+"\n"
+        "out={}\n"
+        "for r in roots:\n"
+        " if os.path.isdir(r):\n"
+        "  for dp,_,fs in os.walk(r):\n"
+        "   for f in fs:\n"
+        "    p=os.path.join(dp,f)\n"
+        "    try: out[p]=hashlib.sha256(open(p,'rb').read()).hexdigest()\n"
+        "    except OSError: pass\n"
+        "print(json.dumps(out))"
+    )
+    rc, out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(py), 30)
+    if rc == 0:
+        current = json.loads(out.strip().splitlines()[-1])
+        if current != ctx.initial_hashes:
+            return ToolResult("finish bị chặn: protected-dir hashes đã thay đổi.", ok=False)
+    if (ctx.gui_backend or ctx.has_web) and ctx.state.writes_2xx == 0:
+        if not ctx.finish_warned_zero_write and ctx.remaining_sec >= 45:
+            ctx.finish_warned_zero_write = True
+            output = ", ".join(ctx.state.output_files) if ctx.state.output_files else "(không có)"
+            return ToolResult(
+                f"[Trạng thái: writes_2xx=0, output={output}] Chưa ghi nhận mutation 2xx; kiểm tra lại hoặc thực hiện/lưu kết quả trước finish.",
+                ok=True,
+            )
+    return ToolResult("đã hoàn thành", ok=True, done=True)
+
+
+TOOL_HANDLERS = {
+    "run_bash": _run_bash,
+    "exec_python": _exec_python,
+    "read_file": _read_file,
+    "write_file": _write_file,
+    "edit_file": _edit_file,
+    "view_image": _view_image,
+    "extract_vision": _extract_vision,
+    "gui_act": _gui_act,
+    "pin_fact": _pin_fact,
+    "finish": _finish,
+}
+
+
+def _action_target(name: str, args: dict) -> str:
+    if name == "run_bash":
+        lines = str(args.get("command", "")).splitlines()
+        return (lines[0].strip() if lines else "")[:70]
+    if name == "exec_python":
+        for line in str(args.get("code", "")).splitlines():
+            t = line.strip()
+            if t and not t.startswith("#") and not t.startswith(("import ", "from ", "sys.path")):
+                return t[:70]
+        lines = str(args.get("code", "")).splitlines()
+        return (lines[0] if lines else "")[:70]
+    if name in ("read_file", "write_file", "edit_file", "view_image"):
+        return str(args.get("path", ""))[:70]
+    if name == "extract_vision":
+        return ",".join(str(p) for p in (args.get("paths") or []))[:70]
+    if name == "gui_act":
+        actions = args.get("actions")
+        return ",".join(str(a.get("type", "")) if isinstance(a, dict) else str(a) for a in (actions if isinstance(actions, list) else []))[:70]
+    return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:70]
+
+
+def _sig_of(entry: str) -> str:
+    parts = entry.split(" ", 1)
+    if len(parts) < 2:
+        return ""
+    rest = parts[1]
+    if rest.startswith("(x") and ")" in rest:
+        rest = rest[rest.index(")") + 1:].lstrip(" ")
+    return rest
+
+
+def _merge_prev(entry: str, step: int) -> str:
+    parts = entry.split(" ", 1)
+    rest = parts[1] if len(parts) > 1 else ""
+    count = 1
+    if rest.startswith("(x") and ")" in rest:
+        count = int(rest[2:rest.index(")")]) + 1
+        rest = rest[rest.index(")") + 1:].lstrip(" ")
+    else:
+        count = 2
+    start = parts[0].split("-", 1)[0]
+    if start.startswith("s"):
+        start = start[1:]
+    return f"s{int(start):02d}-s{int(step):02d} (x{count}) {rest}"
+
+
+async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        return ToolResult(f"tool không hỗ trợ: {name}", ok=False)
+    try:
+        result = await handler(args, ctx)
+    except KeyError as exc:
+        result = ToolResult(f"Thiếu tham số bắt buộc cho {name}: {exc}", ok=False)
+    except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+        result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
+    if name != "pin_fact":
+        exact_sig = hashlib.sha1(json.dumps(
+            {"n": name, "a": args, "ok": result.ok,
+             "h": hashlib.sha1((result.text or "").encode("utf-8", "replace")).hexdigest()[:12]},
+            sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")).hexdigest()[:16]
+        ctx.repeated_action = bool(ctx.last_action_sig and ctx.last_action_sig == exact_sig)
+        ctx.last_action_sig = exact_sig
+        target = _action_target(name, args)
+        result_head = result.text.splitlines()[0][:70] if result.text else ""
+        sig = f"{name}({'ok' if result.ok else 'err'}) [{target}] -> {result_head}"
+        entry = f"s{ctx.step:02d} {sig}"
+        actions = ctx.state.recent_actions
+        if actions and _sig_of(actions[-1]) == sig:
+            actions[-1] = _merge_prev(actions[-1], ctx.step)
+        else:
+            actions.append(entry)
+        ctx.state.recent_actions = [a[:300] for a in actions[-12:]]
+    return result

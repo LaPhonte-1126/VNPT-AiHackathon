@@ -1,0 +1,341 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import datetime as dt
+import json
+import os
+import re
+import shlex
+import time
+from typing import Any, Awaitable, Callable
+
+from openai import APIError, APITimeoutError, RateLimitError
+
+
+_MARKER = re.compile(r"<<<VNPT_DOC_(\d+)>>>")
+_PREAMBLE = re.compile(
+    r"^(?:dưới đây(?: là| là nội dung)?|đây là nội dung|nội dung trích xuất"
+    r"|sure[,!]?|here(?:'s| is)(?: the)?(?: extracted text| transcription| text| document)?"
+    r"|of course|certainly|chắc chắn|bản trích xuất)",
+    re.I,
+)
+_OUTRO = re.compile(
+    r"(?:hãy cho tôi biết|feel free|please (?:let me know|ask)|would you like|hope (?:this|that) helps)",
+    re.I,
+)
+
+
+def strip_ocr_chatter(text: str) -> str:
+    original = text.strip()
+    lines = text.strip().splitlines()
+    while lines:
+        line = lines[0].strip()
+        if not line:
+            lines.pop(0)
+        elif _PREAMBLE.match(line):
+            lines.pop(0)
+        else:
+            break
+    while lines:
+        line = lines[-1].strip()
+        if not line:
+            lines.pop()
+        elif _OUTRO.search(line) and (len(line) < 180 or "?" in line):
+            lines.pop()
+        else:
+            break
+    return "\n".join(lines).strip() or original
+
+
+def _parse_packed_ocr_response(text: str, count: int) -> list[str | None]:
+    matches = list(_MARKER.finditer(text))
+    parsed: list[str | None] = [None] * count
+    used: set[int] = set()
+    for match in matches:
+        index = int(match.group(1))
+        if index not in range(count) or index in used:
+            continue
+        used.add(index)
+        end = next((other.start() for other in matches if other.start() > match.start()), len(text))
+        segment = strip_ocr_chatter(text[match.end():end])
+        if segment:
+            parsed[index] = segment
+    return parsed
+
+
+def rate_limit_delay_sec(exc: Exception, attempt: int, remaining_sec: float) -> float:
+    is_429 = getattr(exc, "status_code", None) == 429 or "429" in str(exc)
+    if is_429:
+        boundary = 60 - dt.datetime.now().second + 2
+        return max(0.0, min(float(boundary), max(0.0, remaining_sec - 25.0)))
+    return min(float((3, 6, 12, 20)[max(0, min(attempt, 3))]), max(0.0, remaining_sec))
+
+
+def _is_429(exc: Exception) -> bool:
+    return getattr(exc, "status_code", None) == 429 or "429" in str(exc)
+
+
+def _slug(path: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(path)).strip("._")
+    return slug[:80] or "document"
+
+
+def _url(raw: bytes) -> str:
+    return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
+
+
+async def extract_vision_batch(
+    client,
+    models: dict,
+    exec_fn: Callable[[str, int], Awaitable[tuple[int, str, str]]],
+    upload_text_fn: Callable[[str, str], Awaitable[None]],
+    read_bytes_fn,
+    paths: list[str],
+    *,
+    prompt: str = "",
+    high_precision: bool = False,
+    remaining_sec: float = 300.0,
+) -> tuple[str, int, int, bool, list[str]]:
+    unique = list(dict.fromkeys(paths))
+    items: list[tuple[str, int | None, str, str]] = []
+
+    for path in unique:
+        if path.lower().endswith(".pdf"):
+            dpi = 220 if high_precision else 150
+            work = "/tmp/vnpt_ocr_pdf_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(path))[:40]
+            prefix = work + "/p"
+            cmd = (
+                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f 1 -l 20 "
+                f"{shlex.quote(path)} {shlex.quote(prefix)} && ls -1 {shlex.quote(prefix)}* 2>/dev/null"
+            )
+            try:
+                rc, out, err = await exec_fn(cmd, 35)
+            except (OSError, ValueError, asyncio.TimeoutError) as exc:
+                items.append((path, 1, "", f"Lỗi render PDF: {exc}"))
+                continue
+            if rc != 0:
+                items.append((path, 1, "", f"Lỗi render PDF rc={rc}: {(err or out)[:300]}"))
+                continue
+            rendered = [line.strip() for line in out.splitlines()
+                        if line.strip().lower().endswith((".png", ".jpg", ".jpeg"))]
+            rendered.sort(key=lambda value: int(m.group(1)) if (m := re.search(r"-(\d+)\.(?:png|jpe?g)$", value)) else 0)
+            for page, image_path in enumerate(rendered[:20], 1):
+                items.append((path, page, image_path, "image"))
+        else:
+            items.append((path, None, path, "image"))
+
+    flash = models.get("v-flash") or models.get("flash")
+    swift = models.get("v-swift") or models.get("swift")
+    pro = models.get("v-pro") or models.get("pro")
+    model = pro if high_precision and pro else flash or pro
+    if not model:
+        return "Không tìm thấy model vision.", 0, 0, False, []
+    batch_started = time.monotonic()
+
+    def rem() -> float:
+        return max(0.0, remaining_sec - (time.monotonic() - batch_started))
+
+    base_prompt = (
+        "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
+        "Trích xuất nguyên văn, giữ bảng Markdown, số, dấu thanh và tên riêng. "
+        "Nếu chữ khó đọc, dùng `[mờ]` hoặc `[nghi ngờ dấu]`; không đoán dấu. "
+        + (prompt.strip() + "\n" if prompt.strip() else "")
+    )
+    index: dict[str, Any] = {"by_source": {}, "by_ocr_path": {}}
+    blocks, segments = [], {}
+    pt = ct = 0
+    saw_rate_limit = False
+    ocr_paths: list[str] = []
+    ok_count = 0
+    err_429_count = 0
+    pack_size = 2 if high_precision else 4
+
+    sem = asyncio.Semaphore(2)
+
+    async def process_chunk(chunk):
+        valid = []
+        for source, page, image_path, kind in chunk:
+            if kind != "image":
+                continue
+            result = read_bytes_fn(image_path)
+            raw = await result if hasattr(result, "__await__") else result
+            if raw:
+                valid.append((source, page, image_path, raw))
+        if not valid:
+            return None
+
+        content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
+        if len(valid) > 1:
+            content[0]["text"] += (
+                "\nCó nhiều ảnh đính kèm. Trích xuất riêng từng ảnh theo thứ tự:\n"
+                + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
+                + "\nChỉ bắt đầu mỗi đoạn bằng marker tương ứng."
+            )
+        content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
+
+        response_text = ""
+        chunk_rate_limited = False
+        chunk_had_429 = False
+        saw_429_local = False
+        pt_inc = 0
+        ct_inc = 0
+        ok_chunk = 0
+        err_429_chunk = 0
+        attempt = 0
+        chunk_model = model
+        async with sem:
+            while attempt <= 1:
+                try:
+                    response = await asyncio.wait_for(
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
+                        timeout=min(45.0, max(5.0, rem())),
+                    )
+                    response_text = response.choices[0].message.content or ""
+                    usage = getattr(response, "usage", None)
+                    pt_inc = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct_inc = int(getattr(usage, "completion_tokens", 0) or 0)
+                    chunk_rate_limited = False
+                    break
+                except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                    if isinstance(exc, RateLimitError) or _is_429(exc):
+                        saw_429_local = True
+                        chunk_rate_limited = True
+                        chunk_had_429 = True
+                        if attempt == 0:
+                            alt = None
+                            if "pro" in chunk_model.lower():
+                                alt = swift
+                            elif "swift" in chunk_model.lower():
+                                alt = flash or pro
+                            elif "flash" in chunk_model.lower():
+                                alt = swift
+                            if alt and alt != chunk_model and rem() >= 25:
+                                chunk_model = alt
+                                attempt += 1
+                                continue
+                            delay = rate_limit_delay_sec(exc, 0, rem())
+                            if delay > 0 and rem() - delay >= 25:
+                                await asyncio.sleep(delay)
+                                attempt += 1
+                                continue
+                    break
+
+            parsed = (_parse_packed_ocr_response(response_text, len(valid))
+                      if len(valid) > 1 else [strip_ocr_chatter(response_text)])
+
+            single_429_indices: set[int] = set()
+            for i, missing in enumerate(parsed):
+                if missing or chunk_rate_limited:
+                    continue
+                source, page, image_path, raw = valid[i]
+                single = [
+                    {"type": "text", "text": base_prompt},
+                    {"type": "image_url", "image_url": {"url": _url(raw)}},
+                ]
+                try:
+                    response = await asyncio.wait_for(
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
+                        timeout=min(45.0, max(5.0, rem())),
+                    )
+                    parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
+                    usage = getattr(response, "usage", None)
+                    pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                    if isinstance(exc, RateLimitError) or _is_429(exc):
+                        saw_429_local = True
+                        single_429_indices.add(i)
+                    parsed[i] = None
+
+            texts = []
+            for i, (source, page, image_path, raw) in enumerate(valid):
+                if chunk_rate_limited or i in single_429_indices:
+                    text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
+                    err_429_chunk += 1
+                else:
+                    text = parsed[i] or "(Không đọc được)"
+                    if text != "(Không đọc được)":
+                        ok_chunk += 1
+                tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
+                if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
+                        and pro and rem() >= 25
+                        and any(tag in text.lower() for tag in tags)):
+                    try:
+                        response = await asyncio.wait_for(
+                            client.chat.completions.create(
+                                model=pro,
+                                reasoning_effort="low",
+                                messages=[{"role": "user", "content": [
+                                    {"type": "text", "text": base_prompt},
+                                    {"type": "image_url", "image_url": {"url": _url(raw)}},
+                                ]}],
+                            ),
+                            timeout=min(45.0, max(5.0, rem())),
+                        )
+                        reocr = strip_ocr_chatter(response.choices[0].message.content or "")
+                        if reocr:
+                            text = reocr
+                        usage = getattr(response, "usage", None)
+                        pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                    except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                        if isinstance(exc, RateLimitError) or _is_429(exc):
+                            saw_429_local = True
+                texts.append(text)
+
+        return {
+            "valid": valid,
+            "texts": texts,
+            "chunk_rate_limited": chunk_rate_limited,
+            "chunk_had_429": chunk_had_429,
+            "single_429_indices": single_429_indices,
+            "chunk_model": chunk_model,
+            "pt_inc": pt_inc,
+            "ct_inc": ct_inc,
+            "ok_chunk": ok_chunk,
+            "err_429_chunk": err_429_chunk,
+            "saw_429": saw_429_local,
+        }
+
+    chunks = [items[start:start + pack_size] for start in range(0, len(items), pack_size)]
+    chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks])
+
+    for result in chunk_results:
+        if result is None:
+            continue
+        pt += result["pt_inc"]
+        ct += result["ct_inc"]
+        ok_count += result["ok_chunk"]
+        err_429_count += result["err_429_chunk"]
+        if result["saw_429"]:
+            saw_rate_limit = True
+
+        valid = result["valid"]
+        texts = result["texts"]
+        chunk_model = result["chunk_model"]
+
+        for i, (source, page, image_path, raw) in enumerate(valid):
+            text = texts[i]
+            segments[(source, page)] = text
+            slug = _slug(source)
+            page_number = page or 1
+            ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
+            await upload_text_fn(ocr_path, text)
+            ocr_paths.append(ocr_path)
+            tier = "v-pro" if chunk_model == pro and pro else "v-swift"
+            record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
+                      "kind": "ocr", "tier": tier, "chars": len(text)}
+            index["by_ocr_path"][ocr_path] = record
+            index["by_source"].setdefault(source, []).append({
+                "page": page, "ocr_path": ocr_path, "label": record["label"],
+                "kind": "ocr", "tier": tier, "chars": len(text),
+            })
+            blocks.append(f"=== {record['label']} ===\n{text}")
+
+    try:
+        await upload_text_fn("/tmp/work/ocr/index.json", json.dumps(index, ensure_ascii=False, indent=2))
+    except (OSError, ValueError):
+        pass
+    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}]"
+    return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths
