@@ -252,6 +252,7 @@ class VNPTBuilderAgent(BaseAgent):
 
         try:
             for step in range(1, llm.MAX_STEPS + 1):
+                ctx.step = step
                 elapsed = time.monotonic() - started
                 ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - elapsed)
                 if ctx.remaining_sec <= 0:
@@ -262,10 +263,11 @@ class VNPTBuilderAgent(BaseAgent):
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
-                state_card = {"role": "user", "content": state.render()}
-                view_messages = [messages[0], messages[1], state_card] + messages[2:]
-                view_messages, cstats = compact_messages(view_messages, max_tokens=26000,
+                view_messages = [messages[0], messages[1]] + messages[2:]
+                view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
                                                          keep_recent_turns=6, tools=tool_schemas)
+                state_card = {"role": "user", "content": state.render()}
+                view_messages.append(state_card)
                 dropped_preview = cstats.get("dropped_preview", "")
                 summary_sig = hashlib.sha256(dropped_preview.encode("utf-8")).hexdigest() if dropped_preview else ""
                 if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
@@ -351,7 +353,9 @@ class VNPTBuilderAgent(BaseAgent):
                         else:
                             shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
-                    if (prev_writes == 0 and state.writes_2xx > 0) or (fn == "finish" and not result.done):
+                    if fn == "finish" and not result.done:
+                        verify_now = True
+                    elif fn != "gui_act" and prev_writes == 0 and state.writes_2xx > 0:
                         verify_now = True
                     new_skills = detect_runtime_skills(result.text, injected_skills)
                     if new_skills:

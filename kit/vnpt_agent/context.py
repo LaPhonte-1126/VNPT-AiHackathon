@@ -23,7 +23,7 @@ class StateCard:
         self.pinned = {str(k): str(v)[:1200] for k, v in list(self.pinned.items())[:120]}
         self.verified_endpoints = list(dict.fromkeys(str(p) for p in self.verified_endpoints))[:24]
         self.output_files = sorted(set(str(p) for p in self.output_files))
-        self.recent_actions = [str(v)[:300] for v in self.recent_actions[-8:]]
+        self.recent_actions = [str(v)[:300] for v in self.recent_actions[-12:]]
         self.ocr_files = list(dict.fromkeys(str(p) for p in self.ocr_files))
         self.loaded_skills = list(dict.fromkeys(str(v) for v in self.loaded_skills))
 
@@ -38,7 +38,9 @@ class StateCard:
         if self.ocr_files:
             lines.append("ocr_files=" + ", ".join(self.ocr_files))
         if self.recent_actions:
-            lines.append("recent_actions=" + " | ".join(self.recent_actions))
+            lines.append("recent_actions:")
+            for action in self.recent_actions:
+                lines.append("- " + action)
         if self.loaded_skills:
             lines.append("loaded_skills=" + ", ".join(self.loaded_skills))
         return "\n".join(lines)

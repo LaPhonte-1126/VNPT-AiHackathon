@@ -39,6 +39,7 @@ class RunCtx:
     last_completion_tokens: int = 0
     saw_rate_limit: bool = False
     has_web: bool = False
+    step: int = 0
 
 
 @dataclass
@@ -410,6 +411,51 @@ TOOL_HANDLERS = {
 }
 
 
+def _action_target(name: str, args: dict) -> str:
+    if name == "run_bash":
+        lines = str(args.get("command", "")).splitlines()
+        return (lines[0].strip() if lines else "")[:70]
+    if name == "exec_python":
+        for line in str(args.get("code", "")).splitlines():
+            t = line.strip()
+            if t and not t.startswith("#") and not t.startswith(("import ", "from ", "sys.path")):
+                return t[:70]
+        lines = str(args.get("code", "")).splitlines()
+        return (lines[0] if lines else "")[:70]
+    if name in ("read_file", "write_file", "edit_file", "view_image"):
+        return str(args.get("path", ""))[:70]
+    if name == "extract_vision":
+        return ",".join(str(p) for p in (args.get("paths") or []))[:70]
+    if name == "gui_act":
+        return ",".join(str(a.get("type", "")) for a in (args.get("actions") or []))[:70]
+    return json.dumps(args, ensure_ascii=False, separators=(",", ":"))[:70]
+
+
+def _sig_of(entry: str) -> str:
+    parts = entry.split(" ", 1)
+    if len(parts) < 2:
+        return ""
+    rest = parts[1]
+    if rest.startswith("(x") and ")" in rest:
+        rest = rest[rest.index(")") + 1:].lstrip(" ")
+    return rest
+
+
+def _merge_prev(entry: str, step: int) -> str:
+    parts = entry.split(" ", 1)
+    rest = parts[1] if len(parts) > 1 else ""
+    count = 1
+    if rest.startswith("(x") and ")" in rest:
+        count = int(rest[2:rest.index(")")]) + 1
+        rest = rest[rest.index(")") + 1:].lstrip(" ")
+    else:
+        count = 2
+    start = parts[0].split("-", 1)[0]
+    if start.startswith("s"):
+        start = start[1:]
+    return f"s{int(start):02d}-s{int(step):02d} (x{count}) {rest}"
+
+
 async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     handler = TOOL_HANDLERS.get(name)
     if handler is None:
@@ -421,6 +467,14 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
     if name != "pin_fact":
-        entry = f"{name}({'ok' if result.ok else 'err'}): {result.text.splitlines()[0][:60]}"
-        ctx.state.recent_actions = (ctx.state.recent_actions + [entry])[-8:]
+        target = _action_target(name, args)
+        result_head = result.text.splitlines()[0][:70] if result.text else ""
+        sig = f"{name}({'ok' if result.ok else 'err'}) [{target}] -> {result_head}"
+        entry = f"s{ctx.step:02d} {sig}"
+        actions = ctx.state.recent_actions
+        if actions and _sig_of(actions[-1]) == sig:
+            actions[-1] = _merge_prev(actions[-1], ctx.step)
+        else:
+            actions.append(entry)
+        ctx.state.recent_actions = [a[:300] for a in actions[-12:]]
     return result

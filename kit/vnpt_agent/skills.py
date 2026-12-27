@@ -15,7 +15,7 @@ _SKILL_TEXTS: dict[str, str] = {
 [SKILL: web_api]
 Lấy cookie từ file session qua HttpSession.from_session_file('/app/.session'), gửi dưới dạng raw header Cookie. KHÔNG dùng `curl -b /app/.session`; thay bằng `curl -H "Cookie: $(cat /app/.session)"`.
 Kiểu trả về vnpt_kit: get/head/post/post_form/put/patch/delete/get_bytes -> (status: int, raw: bytes) (decode `.decode('utf-8','replace')` hoặc `decode_vn_bytes(raw)[0]`); get_json/post_json/put_json/patch_json/delete_json -> (status: int, data); download(url, dest) -> dest: str (ném OSError nếu không 2xx).
-Mẫu gọi chính xác trong container: `import sys; sys.path.insert(0, '/tmp'); import vnpt_kit as vk; s = vk.HttpSession.from_session_file('/app/.session', base_url='http://host:port'); st, raw = s.get('/path')`; không có `vk.get(...)`, thuộc tính cookie là `s.cookie` (không phải `s.cookies`).
+Mẫu gọi chính xác trong container: `import sys; sys.path.insert(0, '/tmp'); import vnpt_kit as vk; s = vk.HttpSession.from_session_file('/app/.session', base_url='http://host:port'); st, raw = s.get('/path')`; không có `vk.get(...)`, thuộc tính cookie là `s.cookie` (không phải `s.cookies`). Dùng `s.post_json(url, data)` cho JSON body (`s.post` chỉ nhận raw `body=`, không nhận `json=`).
 Trước khi đoán endpoint ghi, luôn gọi discover_write_endpoints(text) / http_forms(html) / xem JS; extract_tables(html) trả về list[list[dict[str,str]]].
 Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè).
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
