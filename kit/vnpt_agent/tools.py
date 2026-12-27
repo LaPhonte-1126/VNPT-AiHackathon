@@ -265,14 +265,16 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         " with open('/tmp/work/writes.jsonl','r',encoding='utf-8') as f:\n"
         "  lines=[x for x in f if x.strip()]\n"
         "  total=len(lines)\n"
+        "  if total < prev_total: prev_total=0\n"
         "  for i,x in enumerate(lines):\n"
-        "   try: r=json.loads(x)\n"
-        "   except ValueError: continue\n"
-        "   if r.get('ok') is not False and 200 <= int(r.get('status',0)) < 300:\n"
+        "   try:\n"
+        "    r=json.loads(x)\n"
+        "    st=int(r.get('status',0) or 0)\n"
+        "   except (ValueError,TypeError): continue\n"
+        "   if r.get('ok') is not False and 200 <= st < 300:\n"
         "    n+=1; u=urllib.parse.urlsplit(str(r.get('url',''))); endpoint=f\"{r.get('method','')} {u.scheme}://{u.netloc}{u.path}\".strip(); endpoints.append(endpoint)\n"
-        "   if i >= prev_total:\n"
-        "    st=int(r.get('status',0))\n"
-        "    if st >= 400 or st == 0: err_tail += 1\n"
+        "   if i >= prev_total and (st >= 400 or st == 0):\n"
+        "    err_tail += 1\n"
         "except (OSError,ValueError,json.JSONDecodeError): pass\n"
         "outs=sorted(p for p in glob.glob('/app/output/**/*',recursive=True) if os.path.isfile(p))\n"
         "for p in outs:\n"
@@ -280,6 +282,7 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         " except OSError: pass\n"
         "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes}))"
     )
+    shrunk = ""
     s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
     if s_rc == 0 and sync_out.strip():
         payload = json.loads(sync_out.strip().splitlines()[-1])
