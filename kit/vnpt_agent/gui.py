@@ -238,7 +238,7 @@ def _api_payload(action: dict) -> list[dict]:
 
 def _api_script(payloads: list[dict], take_shot: bool) -> str:
     script = (
-        "import hashlib,json,os,time,urllib.request,urllib.error\n"
+        "import hashlib,json,os,sys,time,urllib.request,urllib.error\n"
         "if not os.path.exists('/app/.gui_token'): raise SystemExit(2)\n"
         "tok=open('/app/.gui_token').read().strip()\n"
         "hdr={'Authorization':'Bearer '+tok,'Content-Type':'application/json'}\n"
@@ -248,14 +248,14 @@ def _api_script(payloads: list[dict], take_shot: bool) -> str:
         "  time.sleep(item.get('seconds',0.35))\n"
         "  print('ACT['+str(i)+']: wait '+str(item.get('seconds',0.35)))\n"
         " else:\n"
-        "  if item.get('type')=='move': print('ACT['+str(i)+']: HTTP 400: gui_api không hỗ trợ type=move'); break\n"
+        "  if item.get('type')=='move': print('ACT['+str(i)+']: HTTP 400: gui_api không hỗ trợ type=move'); sys.exit(1)\n"
         "  req=urllib.request.Request('http://gui.local:8000/v1/action',data=json.dumps(item).encode(),headers=hdr,method='POST')\n"
         "  try:\n"
         "   with urllib.request.urlopen(req,timeout=20) as r: print('ACT['+str(i)+']:',r.read().decode('utf-8','replace')[:300])\n"
         "  except urllib.error.HTTPError as e:\n"
         "   body=e.read().decode('utf-8','replace')[:400]\n"
         "   print('ACT['+str(i)+']: HTTP '+str(e.code)+': '+body)\n"
-        "   break\n"
+        "   sys.exit(1)\n"
         " time.sleep(0.08)\n"
         f"if {take_shot!r}:\n"
         " req=urllib.request.Request('http://gui.local:8000/v1/screenshot',headers={'Authorization':'Bearer '+tok})\n"

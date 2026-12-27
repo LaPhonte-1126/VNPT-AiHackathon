@@ -180,6 +180,8 @@ async def extract_vision_batch(
         saw_429_local = False
         pt_inc = 0
         ct_inc = 0
+        ok_chunk = 0
+        err_429_chunk = 0
         attempt = 0
         chunk_model = model
         async with sem:
@@ -219,42 +221,80 @@ async def extract_vision_batch(
                                 continue
                     break
 
-        parsed = (_parse_packed_ocr_response(response_text, len(valid))
-                  if len(valid) > 1 else [strip_ocr_chatter(response_text)])
+            parsed = (_parse_packed_ocr_response(response_text, len(valid))
+                      if len(valid) > 1 else [strip_ocr_chatter(response_text)])
 
-        single_429_indices: set[int] = set()
-        for i, missing in enumerate(parsed):
-            if missing or chunk_rate_limited:
-                continue
-            source, page, image_path, raw = valid[i]
-            single = [
-                {"type": "text", "text": base_prompt},
-                {"type": "image_url", "image_url": {"url": _url(raw)}},
-            ]
-            try:
-                response = await asyncio.wait_for(
-                    client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
-                    timeout=min(45.0, max(5.0, rem())),
-                )
-                parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
-                usage = getattr(response, "usage", None)
-                pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
-                ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
-            except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
-                if isinstance(exc, RateLimitError) or _is_429(exc):
-                    saw_429_local = True
-                    single_429_indices.add(i)
-                parsed[i] = None
+            single_429_indices: set[int] = set()
+            for i, missing in enumerate(parsed):
+                if missing or chunk_rate_limited:
+                    continue
+                source, page, image_path, raw = valid[i]
+                single = [
+                    {"type": "text", "text": base_prompt},
+                    {"type": "image_url", "image_url": {"url": _url(raw)}},
+                ]
+                try:
+                    response = await asyncio.wait_for(
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
+                        timeout=min(45.0, max(5.0, rem())),
+                    )
+                    parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
+                    usage = getattr(response, "usage", None)
+                    pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                    ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                    if isinstance(exc, RateLimitError) or _is_429(exc):
+                        saw_429_local = True
+                        single_429_indices.add(i)
+                    parsed[i] = None
+
+            texts = []
+            for i, (source, page, image_path, raw) in enumerate(valid):
+                if chunk_rate_limited or i in single_429_indices:
+                    text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
+                    err_429_chunk += 1
+                else:
+                    text = parsed[i] or "(Không đọc được)"
+                    if text != "(Không đọc được)":
+                        ok_chunk += 1
+                tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
+                if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
+                        and pro and rem() >= 25
+                        and any(tag in text.lower() for tag in tags)):
+                    try:
+                        response = await asyncio.wait_for(
+                            client.chat.completions.create(
+                                model=pro,
+                                reasoning_effort="low",
+                                messages=[{"role": "user", "content": [
+                                    {"type": "text", "text": base_prompt},
+                                    {"type": "image_url", "image_url": {"url": _url(raw)}},
+                                ]}],
+                            ),
+                            timeout=min(45.0, max(5.0, rem())),
+                        )
+                        reocr = strip_ocr_chatter(response.choices[0].message.content or "")
+                        if reocr:
+                            text = reocr
+                        usage = getattr(response, "usage", None)
+                        pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                    except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                        if isinstance(exc, RateLimitError) or _is_429(exc):
+                            saw_429_local = True
+                texts.append(text)
 
         return {
             "valid": valid,
-            "parsed": parsed,
+            "texts": texts,
             "chunk_rate_limited": chunk_rate_limited,
             "chunk_had_429": chunk_had_429,
             "single_429_indices": single_429_indices,
             "chunk_model": chunk_model,
             "pt_inc": pt_inc,
             "ct_inc": ct_inc,
+            "ok_chunk": ok_chunk,
+            "err_429_chunk": err_429_chunk,
             "saw_429": saw_429_local,
         }
 
@@ -266,50 +306,17 @@ async def extract_vision_batch(
             continue
         pt += result["pt_inc"]
         ct += result["ct_inc"]
+        ok_count += result["ok_chunk"]
+        err_429_count += result["err_429_chunk"]
         if result["saw_429"]:
             saw_rate_limit = True
 
         valid = result["valid"]
-        parsed = result["parsed"]
-        chunk_rate_limited = result["chunk_rate_limited"]
-        chunk_had_429 = result["chunk_had_429"]
-        single_429_indices = result["single_429_indices"]
+        texts = result["texts"]
         chunk_model = result["chunk_model"]
 
         for i, (source, page, image_path, raw) in enumerate(valid):
-            if chunk_rate_limited or i in single_429_indices:
-                text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
-                err_429_count += 1
-            else:
-                text = parsed[i] or "(Không đọc được)"
-                if text != "(Không đọc được)":
-                    ok_count += 1
-            tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
-            if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
-                    and pro and rem() >= 25
-                    and any(tag in text.lower() for tag in tags)):
-                try:
-                    response = await asyncio.wait_for(
-                        client.chat.completions.create(
-                            model=pro,
-                            reasoning_effort="low",
-                            messages=[{"role": "user", "content": [
-                                {"type": "text", "text": base_prompt},
-                                {"type": "image_url", "image_url": {"url": _url(raw)}},
-                            ]}],
-                        ),
-                        timeout=min(45.0, max(5.0, rem())),
-                    )
-                    reocr = strip_ocr_chatter(response.choices[0].message.content or "")
-                    if reocr:
-                        text = reocr
-                    usage = getattr(response, "usage", None)
-                    pt += int(getattr(usage, "prompt_tokens", 0) or 0)
-                    ct += int(getattr(usage, "completion_tokens", 0) or 0)
-                except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
-                    if isinstance(exc, RateLimitError) or _is_429(exc):
-                        saw_rate_limit = True
-
+            text = texts[i]
             segments[(source, page)] = text
             slug = _slug(source)
             page_number = page or 1
