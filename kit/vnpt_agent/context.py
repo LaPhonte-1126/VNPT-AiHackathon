@@ -349,6 +349,16 @@ def compact_messages(
                 if changed:
                     message["content"] = summary
                     stats["truncated_tool_outputs"] = int(stats["truncated_tool_outputs"]) + 1
+        if estimate_tokens(result, tools) > max_tokens:
+            for index, message in enumerate(result):
+                if index in base_protected or index in recent_two or message.get("role") != "tool":
+                    continue
+                content = _content_text(message)
+                if len(content) > 2200:
+                    summary, changed = _summarize_tool_output(content, limit=1400)
+                    if changed:
+                        message["content"] = summary
+                        stats["truncated_tool_outputs"] = int(stats["truncated_tool_outputs"]) + 1
         if estimate_tokens(result, tools) <= max_tokens:
             break
         dropped_indices: set[int] = set()

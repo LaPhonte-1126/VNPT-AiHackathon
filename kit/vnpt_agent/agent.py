@@ -203,7 +203,8 @@ class VNPTBuilderAgent(BaseAgent):
             "  if len(files)>=80: break\n"
             " if len(files)>=80: break\n"
             "print(json.dumps({'app':app,'files':files,'session':os.path.isfile('/app/.session'),"
-            "'gui':os.path.isfile('/app/.gui_token'),'display':os.environ.get('DISPLAY','')}))"
+            "'gui':os.path.isfile('/app/.gui_token'),'display':os.environ.get('DISPLAY',''),"
+            "'x11_live':bool(glob.glob('/tmp/.X11-unix/X*'))}))"
         )
         rc, out, _ = await self._exec(env, "python3 -c " + shlex.quote(code), 30)
         probe = {}
@@ -214,7 +215,8 @@ class VNPTBuilderAgent(BaseAgent):
                 probe = {}
         await self._upload_text(env, "/tmp/vnpt_kit.py", VNPT_KIT_PY)
         display = str(probe.get("display") or "").strip()
-        backend = "gui_api" if probe.get("gui") else ("x11" if display else "")
+        x11_live = bool(probe.get("x11_live"))
+        backend = "gui_api" if probe.get("gui") else ("x11" if (display and x11_live) else "")
         text = "probe " + json.dumps(probe, ensure_ascii=False)
         app_files = [str(path) for path in probe.get("files", [])]
         return text, bool(probe.get("session")), backend, (display or ":99"), app_files

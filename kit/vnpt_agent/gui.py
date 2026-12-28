@@ -512,7 +512,8 @@ async def execute_gui(
             if mutating and not pure_screenshot:
                 state.stuck += 1
                 status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
-                image_url = None
+                if state.stuck != 2:
+                    image_url = None
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck

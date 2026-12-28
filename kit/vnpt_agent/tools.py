@@ -458,14 +458,15 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     fact = str(args.get("fact", "")).strip()
     if not key or not fact or fact in ("(đã ghim)", "đã ghim"):
         return ToolResult("pin_fact bị từ chối: key/fact rỗng hoặc placeholder.", ok=False)
+    is_new_key = key[:120] not in ctx.state.pinned
     ctx.state.pinned[key[:120]] = fact[:2000]
     if len(fact) > 2000:
         return ToolResult(
             f"đã ghim {key} (cảnh báo: bị cắt còn 2000/{len(fact)} ký tự; chia sang key khác để không mất dữ liệu)",
             ok=True,
-            is_pin=True,
+            is_pin=is_new_key,
         )
-    return ToolResult(f"đã ghim {key}", ok=True, is_pin=True)
+    return ToolResult(f"đã ghim {key}", ok=True, is_pin=is_new_key)
 
 
 async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
@@ -733,7 +734,9 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
         elif name == "gui_act" and isinstance(args, dict):
             norm_args = {k: v for k, v in args.items() if k != "take_screenshot"}
         if name == "gui_act":
-            h_src = re.sub(r"(?m)^stuck=.*$", "", result.text or "")
+            h_src = re.sub(r'"step"\s*:\s*\d+', '"step":0', result.text or "")
+            h_src = re.sub(r"(?m)^stuck=.*\n?", "", h_src)
+            h_src = re.sub(r"(?m)^\[CẢNH BÁO GUI KẸT[^\n]*\n?", "", h_src).strip()
         elif name == "view_image":
             h_src = (result.image_url or "") + chr(10) + (result.text or "")
         else:
