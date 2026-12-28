@@ -193,10 +193,15 @@ class HttpSession:
     def delete_json(self, url, **kwargs): return self._send("DELETE", url, parse_json=True, **kwargs)
 
     def download(self, url, dest, **kwargs):
+        dest = os.fspath(dest)
+        real = os.path.realpath(dest)
+        for p in ("/app/files", "/app/du_lieu_cu", "/app/backup"):
+            root = os.path.realpath(p)
+            if real == root or real.startswith(root + os.sep):
+                raise PermissionError(f"refused write to protected path: {dest}")
         status, raw = self.get_bytes(url, **kwargs)
         if not 200 <= status < 300:
             raise OSError(f"download failed with HTTP {status}")
-        dest = os.fspath(dest)
         os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(dest)))
         try:

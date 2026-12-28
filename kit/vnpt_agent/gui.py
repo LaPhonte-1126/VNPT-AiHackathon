@@ -67,7 +67,7 @@ def read_image_data_url(
                 font = ImageFont.load_default()
                 for gx in range(0, w, 100):
                     draw.text((gx + 2, 2), str(x + gx), fill=(70, 130, 255), font=font)
-                for gy in range(0, h, 100):
+                for gy in range(100, h, 100):
                     draw.text((2, gy + 2), str(y + gy), fill=(70, 130, 255), font=font)
             if click_xy:
                 cx, cy = click_xy[0] - x, click_xy[1] - y
@@ -297,8 +297,10 @@ async def execute_gui(
     pure_screenshot = all(a["type"] == "screenshot" for a in actions)
     outputs, frames = [], []
     ok = True
+    capture_ok = False
+    turn_click_xy: tuple[int, int] | None = None
 
-    for action in actions:
+    for idx, action in enumerate(actions):
         if action["type"] == "scroll_stitch":
             for _ in range(max(1, min(int(action.get("max_scrolls", 3)), 4))):
                 scroll = {"type": "scroll", "x": int(action.get("x", 640)), "y": int(action.get("y", 360)),
@@ -330,18 +332,33 @@ async def execute_gui(
         if backend == "gui_api":
             want_shot = take_screenshot and (action["type"] == "screenshot" or not pure_screenshot)
             rc, out, err = await exec_fn(_api_script(_api_payload(action), want_shot), 45)
+            if want_shot:
+                capture_ok = rc == 0
         else:
             kind = action["type"]
             cmd_items = []
+            pre_error = None
             if kind in ("click", "double_click", "triple_click", "move"):
                 x, y = int(action.get("x", 0)), int(action.get("y", 0))
                 cmd_items.append(f"xdotool mousemove {x} {y}")
-                if kind == "click":
-                    cmd_items.append("xdotool click 1")
-                elif kind == "double_click":
-                    cmd_items.append("xdotool click --repeat 2 1")
+                if kind in ("click", "double_click"):
+                    btn = {"left": "1", "middle": "2", "right": "3"}.get(
+                        str(action.get("button", "left")).strip().lower(), "1")
+                    repeat = "--repeat 2 " if kind == "double_click" else ""
+                    cmd_items.append(f"xdotool click {repeat}{btn}")
                 elif kind == "triple_click":
                     cmd_items.append("xdotool click 1 key ctrl+a")
+            elif kind == "drag":
+                tx, ty = action.get("to_x"), action.get("to_y")
+                if tx is None or ty is None:
+                    pre_error = "drag thiếu tọa độ đích hợp lệ (to_x, to_y)"
+                else:
+                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                    cmd_items.append(f"xdotool mousemove {x} {y} mousedown 1")
+                    cmd_items.append("sleep 0.08")
+                    cmd_items.append(f"xdotool mousemove {int(tx)} {int(ty)}")
+                    cmd_items.append("sleep 0.08")
+                    cmd_items.append("xdotool mouseup 1")
             elif kind == "type":
                 cmd_items.append(f"xdotool type --delay 20 -- {shlex.quote(str(action.get('text', '')))}")
             elif kind == "key":
@@ -366,35 +383,61 @@ async def execute_gui(
                 except (TypeError, ValueError):
                     xsec = 0.35
                 cmd_items.append(f"sleep {max(0.05, min(xsec, 20.0))}")
-            if take_screenshot:
-                cmd_items.append("sleep 0.15")
+            is_last = idx == len(actions) - 1
+            if take_screenshot and is_last:
+                cmd_items.append("rm -f /tmp/x11_shot.png")
+                cmd_items.append("sleep 0.3")
                 cmd_items.append("import -window root /tmp/x11_shot.png")
-            cmd = " && ".join(("DISPLAY=" + display + " " + c) if not c.startswith("sleep ") else c for c in cmd_items)
-            rc, out, err = await exec_fn(cmd or "true", 45)
+            if pre_error:
+                rc, out, err = 1, "", pre_error
+            else:
+                cmd = " && ".join(("DISPLAY=" + display + " " + c) if not c.startswith("sleep ") else c for c in cmd_items)
+                rc, out, err = await exec_fn(cmd or "true", 45)
+            if take_screenshot and is_last:
+                capture_ok = rc == 0
         if rc == 0:
             outputs.append(out)
+            if not pure_screenshot and action["type"] in ("click", "double_click", "triple_click", "move", "drag"):
+                tx, ty = (action.get("to_x"), action.get("to_y")) if action["type"] == "drag" else (None, None)
+                if tx is not None and ty is not None:
+                    turn_click_xy = (int(tx), int(ty))
+                elif action.get("x") is not None and action.get("y") is not None:
+                    turn_click_xy = (int(action["x"]), int(action["y"]))
         else:
             ok = False
             outputs.append(combine_out_err(out, err))
 
     raw = None
-    if take_screenshot:
+    if take_screenshot and capture_ok:
         read_path = "/tmp/gui_shot.png" if backend == "gui_api" else "/tmp/x11_shot.png"
         result = upload_or_read_fn(read_path)
         raw = await result if hasattr(result, "__await__") else result
 
-    sha = hashlib.sha256(raw).hexdigest() if raw else ""
+    image_url = None
+    native_size = shown_size = (0, 0)
+    img_info = ""
+    if raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as source:
+                native_size = source.size
+        except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
+            native_size = (0, 0)
+        image_url, img_info, shown_size = read_image_data_url(raw, grid=True, click_xy=turn_click_xy)
+    valid_raw = raw if image_url is not None else None
+
+    sha = hashlib.sha256(valid_raw).hexdigest() if valid_raw else ""
     previous_sha, previous_thumb = state.last_sha, state.last_thumb
     changed, status = False, ""
     if sha:
-        if sha not in state.seen_screens:
+        was_seen = sha in state.seen_screens
+        if not was_seen:
             state.seen_screens[sha] = len(state.seen_screens) + 1
         sid = state.seen_screens[sha]
         if sha == previous_sha:
             status = "KHÔNG đổi"
             if mutating and not pure_screenshot:
                 state.stuck += 1
-        elif previous_sha and sha in state.seen_screens:
+        elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck
         else:
@@ -402,20 +445,13 @@ async def execute_gui(
             changed = True
             if mutating:
                 state.stuck = 0
-        state.last_sha, state.last_thumb = sha, raw
+        state.last_sha, state.last_thumb = sha, valid_raw
 
-    if not pure_screenshot:
-        for action in actions:
-            if action["type"] in ("click", "double_click", "triple_click", "move", "drag"):
-                if action.get("x") is not None and action.get("y") is not None:
-                    state.last_click_xy = (int(action["x"]), int(action["y"]))
-    if mutating:
+    state.last_click_xy = turn_click_xy
+    if mutating and ok:
         state.writes += 1
 
-    image_url = None
-    if raw:
-        image_url, _, _ = read_image_data_url(raw)
-    diff = compute_thumb_diff(previous_thumb, raw)
+    diff = compute_thumb_diff(previous_thumb, valid_raw)
     text = "\n".join(part for part in outputs if part).strip()
     if status:
         text = (text + "\n" if text else "") + status
@@ -423,4 +459,14 @@ async def execute_gui(
         text += f"\nstuck={state.stuck}"
     if diff is not None:
         text += f"\ndiff={diff:.2f}%"
+    nw, nh = native_size
+    sw, sh = shown_size
+    if nw and nh:
+        text += f"\nnative={nw}x{nh}"
+        if sw and sh and (sw, sh) != (nw, nh):
+            text += f" shown={sw}x{sh}"
+    if raw and image_url is None:
+        text += f"\n[ảnh lỗi: {img_info}]"
+    if take_screenshot and not raw:
+        text += "\n(không chụp được ảnh mới)"
     return text or ("ok" if ok else "lỗi"), image_url, changed, ok

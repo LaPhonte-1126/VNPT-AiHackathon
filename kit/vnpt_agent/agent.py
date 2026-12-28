@@ -274,6 +274,7 @@ class VNPTBuilderAgent(BaseAgent):
         last_summary_sig = ""
         verify_now = False
         cooldown_until: dict[str, float] = {}
+        wrapup_warned = False
 
         def _record_step(msg: str) -> None:
             trajectory.add_step(source="agent", message=msg,
@@ -297,12 +298,17 @@ class VNPTBuilderAgent(BaseAgent):
                 ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - elapsed)
                 if ctx.remaining_sec <= 0:
                     break
+                wrapup_now = bool(ctx.remaining_sec <= 90 or step >= llm.MAX_STEPS - 2)
+                if wrapup_now and not wrapup_warned:
+                    verify_now = True
+                    wrapup_warned = True
                 route = llm.RouteState(step, "pro" if os.environ.get("VNPT_ROUTE_MODE") == "pro" else "balanced",
                                        last_tool, has_image, recent_errors, pro_turns,
                                        24, ctx.remaining_sec, after_ocr, after_pin, verify_now,
-                                       cooldown_until=cooldown_until,
-                                       repeated_action=ctx.repeated_action,
-                                       exec_issue=ctx.last_exec_issue)
+                                        cooldown_until=cooldown_until,
+                                        repeated_action=ctx.repeated_action,
+                                        exec_issue=ctx.last_exec_issue,
+                                        has_gui=bool(gui_backend))
                 ctx.last_exec_issue = ""
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
@@ -315,6 +321,17 @@ class VNPTBuilderAgent(BaseAgent):
                 state.has_web_or_gui = bool(has_web or gui_backend)
                 state_card = {"role": "user", "content": state.render()}
                 view_messages.append(state_card)
+                if wrapup_now:
+                    outputs = ", ".join(state.output_files) if state.output_files else "(chưa có tệp nào)"
+                    view_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[NHẮC KẾT THÚC] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
+                            f"writes_2xx={state.writes_2xx} | gui_actions={state.gui_actions} | output_files={outputs}. "
+                            "Nếu còn output bắt buộc thì ghi ngay; đối chiếu lại với dữ liệu thật rồi gọi finish. "
+                            "Đừng đọc lại tài liệu đã xem nếu không cần."
+                        ),
+                    })
                 dropped_preview = cstats.get("dropped_preview", "")
                 summary_sig = hashlib.sha256(dropped_preview.encode("utf-8")).hexdigest() if dropped_preview else ""
                 if (cstats.get("dropped_turns", 0) >= 2 and dropped_preview and summary_sig != last_summary_sig
@@ -340,12 +357,14 @@ class VNPTBuilderAgent(BaseAgent):
                 try:
                     swift_think = os.environ.get("VNPT_SWIFT_THINKING", "1") == "1"
                     max_out = 8192 if (model == models.get("pro") or last_tool == "exec_python" or (model == models.get("swift") and swift_think)) else 4096
+                    is_critical = llm.is_critical_route(route)
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
                         client, model, view_messages, tool_schemas,
                         effort=effort, max_tokens=max_out,
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason,
-                        cooldown_until=cooldown_until, alt_models=models)
+                        cooldown_until=cooldown_until, alt_models=models,
+                        allow_flash_on_failover=not is_critical)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
@@ -454,10 +473,21 @@ class VNPTBuilderAgent(BaseAgent):
                     step_after_ocr = step_after_ocr or result.is_ocr
                     step_after_pin = step_after_pin or result.is_pin
                     step_has_image = step_has_image or result.is_image or bool(result.image_url)
+                    escalated = False
+                    if fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 2:
+                        recent_errors += 1
+                        clean_step = False
+                        escalated = True
+                    if fn == "extract_vision" and ("[OCR ERROR 429]" in result.text or any(
+                            (part.split("]", 1)[0].split(",", 1)[0].strip().split() or [""])[0] not in ("", "0")
+                            for part in result.text.split("err_429=")[1:])):
+                        recent_errors += 1
+                        clean_step = False
+                        escalated = True
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
-                    if actual_model == models["pro"] and result.ok:
+                    if actual_model == models["pro"] and result.ok and not escalated:
                         recent_errors = 0
                     if result.done:
                         finished = True

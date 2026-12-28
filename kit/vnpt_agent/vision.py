@@ -47,7 +47,7 @@ def strip_ocr_chatter(text: str) -> str:
             lines.pop()
         else:
             break
-    return "\n".join(lines).strip() or original
+    return "\n".join(lines).strip()
 
 
 def _parse_packed_ocr_response(text: str, count: int) -> list[str | None]:
@@ -87,7 +87,7 @@ def _url(raw: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
-def _enhance_image_bytes(raw: bytes) -> bytes | None:
+def _enhance_image_bytes(raw: bytes, *, upscale_small: bool = True) -> bytes | None:
     try:
         import io
         from PIL import Image, ImageEnhance, ImageOps
@@ -95,6 +95,12 @@ def _enhance_image_bytes(raw: bytes) -> bytes | None:
         return None
     try:
         img = Image.open(io.BytesIO(raw)).convert("L")
+        if upscale_small and max(img.width, img.height) < 1600:
+            scale = min(2.0, 2400.0 / max(img.width, img.height))
+            img = img.resize(
+                (max(1, int(img.width * scale)), max(1, int(img.height * scale))),
+                Image.Resampling.LANCZOS,
+            )
         img = ImageOps.autocontrast(img, cutoff=1)
         img = ImageEnhance.Sharpness(img).enhance(1.6)
         buf = io.BytesIO()
@@ -166,6 +172,7 @@ async def extract_vision_batch(
         "Với họ tên / người nộp / người ký: đối chiếu thêm ở mục chữ ký, họ tên cuối trang, con dấu hoặc thông tin tài khoản (nếu có). "
         "Với mã số, số phiếu, ngày tháng: chú ý tránh nhầm bụi giấy/dấu chấm thừa dính vào chữ số (vd. `123.4` vs `1234`), đối chiếu quy luật dãy số liền kề nếu có nhiều tài liệu cùng loại. "
         "Các nét viết tay và dấu tiếng Việt dễ nhầm (`d/đ/t`, `m/n`, `0/6/8`, `1/7`, `3/5/8`, hỏi/ngã/sắc/huyền/nặng): nếu không chắc chắn, gắn `[mờ]` hoặc `[nghi ngờ dấu]` ngay cạnh từ/số đó để kiểm tra lại, tuyệt đối không tự đoán. "
+        "Nếu nét/dấu dính hoặc mờ nhập nhau (vd. dấu thanh dính vào nét chữ), ghi cách đọc chính và thêm `[nghi ngờ dấu]` ngay cạnh trường đó (không chỉ ghi chú chung ở cuối). "
         + (prompt.strip() + "\n" if prompt.strip() else "")
     )
     index: dict[str, Any] = {"by_source": {}, "by_ocr_path": {}}
@@ -175,7 +182,7 @@ async def extract_vision_batch(
     ocr_paths: list[str] = []
     ok_count = 0
     err_429_count = 0
-    pack_size = 2 if high_precision else 4
+    pack_size = 1 if high_precision else 4
 
     sem = asyncio.Semaphore(2)
 
@@ -200,6 +207,21 @@ async def extract_vision_batch(
             )
         content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
 
+        sent_dual_pass1 = False
+        pass1_est = 1500 * len(valid)
+        if high_precision and len(valid) == 1:
+            pass1_enh = _enhance_image_bytes(valid[0][3], upscale_small=True)
+            if pass1_enh is not None:
+                content.append({"type": "image_url", "image_url": {"url": _url(pass1_enh)}})
+                content[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản phóng nét & tăng tương phản để soi dấu và nét chữ nhỏ."
+                pass1_est = 3000
+                sent_dual_pass1 = True
+            else:
+                pass1_est = 1500
+        else:
+            sent_dual_pass1 = False
+            pass1_est = 1500 * len(valid)
+
         response_text = ""
         chunk_rate_limited = False
         chunk_had_429 = False
@@ -212,19 +234,21 @@ async def extract_vision_batch(
         chunk_model = model
         page_models: list[str] = []
         if pacer.cooldown_left(chunk_model) > 0:
-            order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
-            alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
-            if alt0:
-                chunk_model = alt0
+            if not (high_precision and pro and chunk_model == pro):
+                order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
+                alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
+                if alt0:
+                    chunk_model = alt0
         async with sem:
             while attempt <= 1:
                 try:
-                    await pacer.acquire(chunk_model, 1500 * len(valid), remaining_sec=rem(), role=_model_role(chunk_model, models))
+                    await pacer.acquire(chunk_model, pass1_est, remaining_sec=rem(), role=_model_role(chunk_model, models))
+                    extra_kw = {"reasoning_effort": "low"} if (pro and chunk_model == pro) else {}
                     response = await asyncio.wait_for(
-                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}], **extra_kw),
                         timeout=min(45.0, max(5.0, rem())),
                     )
-                    response_text = response.choices[0].message.content or ""
+                    response_text = (response.choices[0].message.content or "") if response.choices else ""
                     usage = getattr(response, "usage", None)
                     pt_inc = int(getattr(usage, "prompt_tokens", 0) or 0)
                     ct_inc = int(getattr(usage, "completion_tokens", 0) or 0)
@@ -240,7 +264,9 @@ async def extract_vision_batch(
                         pacer.mark_429(chunk_model, max(delay, 5.0))
                         if attempt == 0:
                             alt = None
-                            if "pro" in chunk_model.lower():
+                            if high_precision and pro and chunk_model == pro:
+                                alt = None
+                            elif "pro" in chunk_model.lower():
                                 alt = swift
                             elif "swift" in chunk_model.lower():
                                 alt = flash or pro
@@ -262,8 +288,43 @@ async def extract_vision_batch(
                       if len(valid) > 1 else [strip_ocr_chatter(response_text)])
 
             single_429_indices: set[int] = set()
+            already_pro_dual = (high_precision and sent_dual_pass1 and chunk_model == pro and bool(pro))
             for i, missing in enumerate(parsed):
-                if missing or chunk_rate_limited:
+                if chunk_rate_limited:
+                    continue
+                if already_pro_dual:
+                    if missing:
+                        continue
+                    # pass 1 dual-image pro trả rỗng -> retry 1 lần trên pro, tái dùng dual content, không reasoning_effort
+                    if rem() < 25:
+                        continue
+                    pt_before = pt_inc
+                    ct_before = ct_inc
+                    try:
+                        await pacer.acquire(pro, pass1_est, remaining_sec=rem(), role=_model_role(pro, models))
+                        response = await asyncio.wait_for(
+                            client.chat.completions.create(model=pro, messages=[{"role": "user", "content": content}]),
+                            timeout=min(45.0, max(5.0, rem())),
+                        )
+                        parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
+                        usage = getattr(response, "usage", None)
+                        pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
+                        ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                        pacer.record_usage(pro, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(pro, models))
+                    except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                        if isinstance(exc, RateLimitError) or _is_429(exc):
+                            saw_429_local = True
+                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
+                            single_429_indices.add(i)
+                        else:
+                            pacer.record_usage(pro, 0, role=_model_role(pro, models))
+                            parsed[i] = f"[OCR ERROR {type(exc).__name__}] ({str(exc)[:120]})"
+                            continue
+                        parsed[i] = None
+                    continue
+                if missing:
+                    continue
+                if rem() < 25:
                     continue
                 source, page, image_path, raw = valid[i]
                 single = [
@@ -278,7 +339,7 @@ async def extract_vision_batch(
                         client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
                         timeout=min(45.0, max(5.0, rem())),
                     )
-                    parsed[i] = strip_ocr_chatter(response.choices[0].message.content or "") or None
+                    parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
                     usage = getattr(response, "usage", None)
                     pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
                     ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
@@ -290,6 +351,8 @@ async def extract_vision_batch(
                         single_429_indices.add(i)
                     else:
                         pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
+                        parsed[i] = f"[OCR ERROR {type(exc).__name__}] ({str(exc)[:120]})"
+                        continue
                     parsed[i] = None
 
             texts = []
@@ -305,6 +368,7 @@ async def extract_vision_batch(
                 tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
                 if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
                         and pro and rem() >= 25
+                        and not already_pro_dual
                         and any(tag in text.lower() for tag in tags)):
                     pt_before = pt_inc
                     ct_before = ct_inc
@@ -316,11 +380,16 @@ async def extract_vision_batch(
                             try:
                                 rc, _out, _err = await exec_fn(f"pdftoppm -png -r 240 -f {page} -l {page} -singlefile {shlex.quote(source)} {shlex.quote(hi_prefix)}", 25)
                                 if rc == 0:
-                                    hi_bytes = read_bytes_fn(hi_prefix + ".png")
-                                    hi_bytes = await hi_bytes if hasattr(hi_bytes, "__await__") else hi_bytes
+                                    try:
+                                        hi_bytes = read_bytes_fn(hi_prefix + ".png")
+                                        hi_bytes = await hi_bytes if hasattr(hi_bytes, "__await__") else hi_bytes
+                                    finally:
+                                        try:
+                                            await exec_fn(f"rm -f {shlex.quote(hi_prefix + '.png')}", 5)
+                                        except (OSError, ValueError, asyncio.TimeoutError):
+                                            pass
                                     if hi_bytes:
                                         reocr_raw = hi_bytes
-                                    await exec_fn(f"rm -f {shlex.quote(hi_prefix + '.png')}", 5)
                             except (OSError, ValueError, asyncio.TimeoutError):
                                 reocr_raw = raw
                         enh = _enhance_image_bytes(reocr_raw)
@@ -340,7 +409,7 @@ async def extract_vision_batch(
                             ),
                             timeout=min(45.0, max(5.0, rem())),
                         )
-                        reocr = strip_ocr_chatter(response.choices[0].message.content or "")
+                        reocr = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "")
                         if reocr:
                             text = reocr
                             page_models[i] = pro

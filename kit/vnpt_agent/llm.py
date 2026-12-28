@@ -37,8 +37,10 @@ class GatewayPacer:
     def cooldown_left(self, model: str) -> float:
         return max(0.0, self.cooldown_until.get(model, 0.0) - time.monotonic())
 
-    def mark_429(self, model: str, wait_sec: float) -> None:
+    def mark_429(self, model: str, wait_sec: float, *, match_pending: bool = True) -> None:
         self.cooldown_until[model] = time.monotonic() + float(wait_sec)
+        if not match_pending:
+            return
         # HTTP 429 hit RPM but consumed 0 tokens; settle latest pending reservation in-place.
         for entry in reversed(self.events):
             if entry["model"] == model and not entry.get("recorded"):
@@ -46,15 +48,16 @@ class GatewayPacer:
                 entry["recorded"] = True
                 return
 
-    def record_usage(self, model: str, total_tokens: int, *, role: str = "") -> None:
+    def record_usage(self, model: str, total_tokens: int, *, role: str = "", match_pending: bool = True) -> None:
         if not self.enabled:
             return
         now = time.monotonic()
-        for entry in reversed(self.events):
-            if entry["model"] == model and not entry.get("recorded"):
-                entry["tokens"] = total_tokens
-                entry["recorded"] = True
-                return
+        if match_pending:
+            for entry in reversed(self.events):
+                if entry["model"] == model and not entry.get("recorded"):
+                    entry["tokens"] = total_tokens
+                    entry["recorded"] = True
+                    return
         self.events.append({"ts": now, "model": model, "role": role, "tokens": total_tokens, "recorded": True})
 
     def reset(self) -> None:
@@ -166,6 +169,7 @@ class RouteState:
     repeated_action: bool = False
     exec_issue: str = ""
     cooldown_until: dict[str, float] | None = None
+    has_gui: bool = False
 
 
 def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None, *, remaining_sec: float = 300.0, allow_flash: bool = True) -> tuple[str, str]:
@@ -182,15 +186,30 @@ def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, f
     return "", ""
 
 
-def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float) -> bool:
-    allow = remaining_sec < 90.0
-    if cooldown_until:
-        now = time.monotonic()
-        pro_cd = cooldown_until.get(models.get("pro", ""), 0.0) - now
-        swift_cd = cooldown_until.get(models.get("swift", ""), 0.0) - now
-        if pro_cd > 15.0 and swift_cd > 15.0:
-            allow = True
-    return allow
+def is_critical_route(st: RouteState) -> bool:
+    return bool(
+        st.verify_now
+        or st.step == 1
+        or st.after_pin
+        or st.has_gui
+        or st.has_image
+        or st.recent_errors >= 1
+        or st.repeated_action
+        or st.exec_issue
+        or st.last_tool == "extract_vision"
+        or st.after_ocr
+    )
+
+
+def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float = 300.0, *, critical: bool = False) -> bool:
+    if critical:
+        return False
+    if not cooldown_until:
+        return False
+    now = time.monotonic()
+    pro_cd = cooldown_until.get(models.get("pro", ""), 0.0) - now
+    swift_cd = cooldown_until.get(models.get("swift", ""), 0.0) - now
+    return pro_cd > 10.0 and swift_cd > 10.0
 
 
 def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
@@ -221,24 +240,18 @@ def choose_model(
         chosen = models["pro"]
         effort = "xhigh" if st.step == 1 or st.after_pin else ("medium" if st.recent_errors >= 1 or st.has_image else "low")
         reason = "forced pro route"
-    elif st.verify_now:
-        chosen = models["pro"]
-        effort = "medium"
-        reason = "verification turn"
-    elif st.pro_turns >= st.pro_turn_cap and st.remaining_sec < 180.0:
-        if st.recent_errors < 2 and not st.has_image:
-            chosen = models["swift"]
-            effort = ""
-            reason = "pro-turn cap with low remaining time"
     elif st.step == 1 or st.after_pin:
         chosen = models["pro"]
         effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
         reason = "step 1 or after pin"
-    elif st.has_image or st.recent_errors >= 1 or (st.repeated_action and st.pro_turns < st.pro_turn_cap):
+    elif st.verify_now:
         chosen = models["pro"]
-        effort = "medium" if st.recent_errors >= 1 or st.repeated_action else "low"
-        reason = ("repeated identical action" if st.repeated_action and st.pro_turns < st.pro_turn_cap
-                  else ("image or error recovery" if st.has_image else "error recovery"))
+        effort = "medium"
+        reason = "verification turn"
+    elif st.has_image or st.recent_errors >= 1 or st.repeated_action or st.exec_issue:
+        chosen = models["pro"]
+        effort = "medium" if st.recent_errors >= 1 or st.repeated_action or st.exec_issue else "low"
+        reason = "repeated identical action" if st.repeated_action else ("image or error recovery" if st.has_image else (f"exec issue ({st.exec_issue})" if st.exec_issue else "error recovery"))
     elif st.last_tool == "extract_vision" or st.after_ocr:
         if st.pro_turns < st.pro_turn_cap:
             chosen = models["pro"]
@@ -248,12 +261,8 @@ def choose_model(
             chosen = models["swift"]
             effort = ""
             reason = "vision pro-turn cap reached"
-    elif st.exec_issue and st.pro_turns < st.pro_turn_cap:
-        chosen = models["pro"]
-        effort = "medium"
-        reason = f"exec issue ({st.exec_issue})"
     # Cross-pool 429 failover: skip a cooling-down chosen model.
-    allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec)
+    allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec, critical=is_critical_route(st))
     if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
         if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
@@ -280,6 +289,7 @@ async def call_llm(
     route_reason: str = "",
     cooldown_until: dict[str, float] | None = None,
     alt_models: dict[str, str] | None = None,
+    allow_flash_on_failover: bool = True,
 ) -> tuple[Any, str, str, float, bool]:
     """Call the chat completions API with bounded retries and timeout fallback."""
     del route_reason
@@ -326,6 +336,8 @@ async def call_llm(
         call_kwargs.update(sampling_kwargs(actual_model))
         if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
             call_kwargs["reasoning_effort"] = actual_effort
+        if _model_role(actual_model, alt_models) == "flash":
+            call_kwargs["max_tokens"] = min(max_tokens, 4096)
 
         est = 0
         for m in messages:
@@ -350,54 +362,76 @@ async def call_llm(
             if usage is not None:
                 total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
             if total:
-                pacer.record_usage(actual_model, int(total), role=_model_role(actual_model, alt_models))
+                pacer.record_usage(actual_model, int(total), role=_model_role(actual_model, alt_models), match_pending=False)
             return response, actual_model, actual_effort, elapsed, False
         except (APITimeoutError, asyncio.TimeoutError, OSError):
-            pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
+            pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
             elapsed = time.monotonic() - started
-            if remaining_sec - elapsed >= 60.0 and fallback_model:
-                actual_model = fallback_model
-                actual_effort = ""
-                fallback_timeout = min(35.0, max(12.0, remaining_sec - elapsed - 20.0))
-                call_kwargs = {
-                    "model": actual_model,
-                    "messages": messages,
-                    "max_tokens": max_tokens,
-                    "timeout": fallback_timeout,
-                }
-                if tools is not None:
-                    call_kwargs["tools"] = tools
-                call_kwargs.update(sampling_kwargs(actual_model))
-                try:
-                    response = await client.chat.completions.create(**call_kwargs)
-                    elapsed2 = time.monotonic() - started
-                    usage = getattr(response, "usage", None)
-                    total = 0
-                    if usage is not None:
-                        total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
-                    pacer.record_usage(actual_model, int(total or 0), role=_model_role(actual_model, alt_models))
-                    return response, actual_model, actual_effort, elapsed2, True
-                except (APITimeoutError, asyncio.TimeoutError, OSError):
-                    pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
-                    return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
-            raise
+            fb_model, fb_effort = "", ""
+            if alt_models:
+                fb_model, fb_effort = _alt_pool(
+                    actual_model, alt_models, cooldown_until=cooldown_until,
+                    allow_flash=(allow_flash_on_failover and _allow_flash(
+                        alt_models, cooldown_until, max(0.0, remaining_sec - elapsed),
+                        critical=not allow_flash_on_failover)))
+            elif fallback_model and fallback_model != actual_model:
+                fb_model, fb_effort = fallback_model, ""
+            if not fb_model or remaining_sec - elapsed < 60.0:
+                raise
+            actual_model = fb_model
+            actual_effort = fb_effort
+            fallback_timeout = min(35.0, max(12.0, remaining_sec - elapsed - 20.0))
+            call_kwargs = {
+                "model": actual_model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "timeout": fallback_timeout,
+            }
+            if tools is not None:
+                call_kwargs["tools"] = tools
+            call_kwargs.update(sampling_kwargs(actual_model))
+            if _model_role(actual_model, alt_models) == "pro" and fb_effort:
+                call_kwargs["reasoning_effort"] = fb_effort
+            if _model_role(actual_model, alt_models) == "flash":
+                call_kwargs["max_tokens"] = min(max_tokens, 4096)
+            try:
+                response = await client.chat.completions.create(**call_kwargs)
+                elapsed2 = time.monotonic() - started
+                usage = getattr(response, "usage", None)
+                total = 0
+                if usage is not None:
+                    total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
+                pacer.record_usage(actual_model, int(total or 0), role=_model_role(actual_model, alt_models), match_pending=False)
+                return response, actual_model, actual_effort, elapsed2, True
+            except (RateLimitError, APIError) as exc:
+                if not (isinstance(exc, RateLimitError) or _status_code(exc) == 429):
+                    pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
+                    raise
+                fb_wait = max(rate_limit_wait(exc, 1, max(0.0, remaining_sec - elapsed)), 5.0)
+                pacer.mark_429(fb_model, fb_wait, match_pending=False)
+                if cooldown_until is not None:
+                    cooldown_until[fb_model] = time.monotonic() + fb_wait
+                return _empty_timeout_response(), fb_model, fb_effort, time.monotonic() - started, True
+            except (APITimeoutError, asyncio.TimeoutError, OSError):
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
+                return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
         except (RateLimitError, APIError) as exc:
             is_429 = isinstance(exc, RateLimitError) or _status_code(exc) == 429
             if not is_429:
-                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
-                raise
-            if attempt >= 3:
-                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
             elapsed = time.monotonic() - started
             left = max(0.0, remaining_sec - elapsed)
             wait = rate_limit_wait(exc, attempt, left)
-            pacer.mark_429(actual_model, max(wait, 5.0))
+            pacer.mark_429(actual_model, max(wait, 5.0), match_pending=False)
             if cooldown_until is not None:
                 cooldown_until[actual_model] = time.monotonic() + max(wait, 5.0)
+            if attempt >= 3:
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
+                raise
             if attempt < 3 and wait > 10.0 and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
-                                            allow_flash=_allow_flash(alt_models, cooldown_until, left))
+                                            allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort
@@ -405,7 +439,8 @@ async def call_llm(
             if wait > 0:
                 await asyncio.sleep(min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait)
             if alt_models:
-                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until, allow_flash=_allow_flash(alt_models, cooldown_until, left))
+                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
+                                            allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort
