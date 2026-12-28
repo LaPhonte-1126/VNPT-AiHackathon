@@ -30,7 +30,14 @@ from .context import (
 from .gui import GuiState
 from .kit_py import VNPT_KIT_PY
 from .skills import SKILL_KEYS, detect_runtime_skills, render_skill_block, select_skills
-from .tools import RunCtx, build_system_prompt, build_tool_schemas, dispatch_tool
+from .tools import (
+    RunCtx,
+    build_system_prompt,
+    build_tool_schemas,
+    dispatch_tool,
+    extract_expected_outputs,
+    find_missing_outputs,
+)
 from .trajectory import TrajectoryWriter
 
 
@@ -236,7 +243,8 @@ class VNPTBuilderAgent(BaseAgent):
         ctx = RunCtx(environment, client, models, exec_fn, upload_text,
                      lambda path: self._read_bytes(environment, path),
                      gui_backend, x11_display, state, gui_state,
-                     initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web)
+                     initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web,
+                     expected_outputs=extract_expected_outputs(instruction))
         skill_keys = select_skills(
             has_web=has_web,
             gui_backend=gui_backend,
@@ -298,7 +306,7 @@ class VNPTBuilderAgent(BaseAgent):
                 ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - elapsed)
                 if ctx.remaining_sec <= 0:
                     break
-                wrapup_now = bool(ctx.remaining_sec <= 90 or step >= llm.MAX_STEPS - 2)
+                wrapup_now = bool(ctx.remaining_sec <= 105 or step >= llm.MAX_STEPS - 2)
                 if wrapup_now and not wrapup_warned:
                     verify_now = True
                     wrapup_warned = True
@@ -331,11 +339,16 @@ class VNPTBuilderAgent(BaseAgent):
                 view_messages.append(state_card)
                 if wrapup_now:
                     outputs = ", ".join(state.output_files) if state.output_files else "(chưa có tệp nào)"
+                    missing_expected = find_missing_outputs(ctx.expected_outputs, state.output_files)
+                    missing_note = (
+                        f" | chưa thấy output bắt buộc trong state: {', '.join(missing_expected)} (nếu chưa tạo thì ghi ngay)"
+                        if missing_expected else ""
+                    )
                     view_messages.append({
                         "role": "user",
                         "content": (
                             f"[NHẮC KẾT THÚC] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
-                            f"writes_2xx={state.writes_2xx} | gui_actions={state.gui_actions} | output_files={outputs}. "
+                            f"writes_2xx={state.writes_2xx} | gui_actions={state.gui_actions} | output_files={outputs}{missing_note}. "
                             "Nếu còn output bắt buộc thì ghi ngay; đối chiếu lại với dữ liệu thật rồi gọi finish. "
                             "Đừng đọc lại tài liệu đã xem nếu không cần."
                         ),

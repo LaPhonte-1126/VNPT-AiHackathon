@@ -51,6 +51,7 @@ Khung chi tiết/bảng bị cắt: trên trình duyệt thử thu nhỏ (`ctrl+
 Trên app desktop có khung ảnh/chứng từ bị tràn: giữ cửa sổ vừa khít màn hình (tránh `windowmove` âm hoặc `windowsize` vượt màn hình làm lệch tọa độ và che nút); kéo thanh cuộn hết sang trái rồi hết sang phải (chụp 1 lượt, có thể phóng to bằng `view_image(crop=...)` hoặc `extract_vision`) và kiểm tra cả trường trống (`Chứng từ`/`Ghi chú`/`Trạng thái`) trước khi chốt quyết định cho từng bản ghi.
 **Ghi snapshot trước khi sửa:** ghi lại trạng thái gốc (`before`) trước khi approve/reject/edit, đọc lại UI/DB sau khi thay đổi trước khi ghi đầu ra cuối cùng.
 Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Không lặp cắt các góc trống lặp đi lặp lại; kiểm tra từng bản đã render một lần, quyết định theo chính sách, thực hiện lưu/chấp thuận/từ chối, rồi đọc lại UI/CSDL để xác thực. Bảng X11 đầy dọc: chụp screenshot và batch extract_vision(paths=[...]).
+Sau khi bấm Lưu/Gửi/Duyệt trên form hoặc dialog, bắt buộc thấy phản hồi trạng thái thật trên màn hình (thông báo đã lưu, cột trạng thái đổi, hoặc mở lại bản ghi vẫn thấy giá trị mới) — không tự kết luận đã lưu chỉ vì vừa click.
 Trước khi gọi `finish()`, kiểm chứng từng mục `[ ]` trong `[Kế hoạch đã ghim]` (pin_fact với key='plan') trực tiếp với UI/DB thật và chỉ đổi `[ ] -> [x]` sau khi đã xác minh.
 """,
 }

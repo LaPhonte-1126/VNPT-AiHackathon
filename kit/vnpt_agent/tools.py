@@ -20,6 +20,30 @@ from .vision import extract_vision_batch
 PROTECTED_DIRS = ("/app/files", "/app/du_lieu_cu", "/app/backup")
 
 
+def extract_expected_outputs(instruction: str) -> list[str]:
+    matches = re.findall(r"/app/output/[A-Za-z0-9_.\-/]+", instruction or "")
+    cleaned: list[str] = []
+    for raw in matches:
+        item = raw.rstrip(".,;:)")
+        if not item or item in ("/app/output", "/app/output/"):
+            continue
+        cleaned.append(item)
+    return list(dict.fromkeys(cleaned))
+
+
+def find_missing_outputs(expected: list[str], actual_files: list[str]) -> list[str]:
+    actual = [str(p) for p in actual_files]
+    missing: list[str] = []
+    for exp in expected:
+        if exp.endswith("/"):
+            present = any(p.startswith(exp) for p in actual)
+        else:
+            present = (exp in actual) or any(p.startswith(exp + "/") for p in actual)
+        if not present:
+            missing.append(exp)
+    return missing
+
+
 @dataclass
 class RunCtx:
     env: Any
@@ -47,6 +71,7 @@ class RunCtx:
     repeated_action: bool = False
     last_writes_total: int = 0
     last_exec_issue: str = ""
+    expected_outputs: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -553,6 +578,10 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
     hashes = result_obj.get("hashes", {}) if result_obj else {}
     outputs = result_obj.get("outputs", []) if result_obj else []
     issues = result_obj.get("issues", []) if result_obj else []
+    actual_paths = [o["path"] for o in outputs]
+    missing_expected = find_missing_outputs(ctx.expected_outputs, actual_paths) if (rc == 0 and result_obj is not None) else []
+    for m in missing_expected:
+        issues.append(f"THIẾU output bắt buộc theo đề: {m}")
 
     # Hard-block if protected-dir hashes changed (only when the exec succeeded)
     if rc == 0 and result_obj is not None and hashes != ctx.initial_hashes:
@@ -565,7 +594,8 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         .encode("utf-8", "replace")
     ).hexdigest()[:16]
 
-    if ctx.remaining_sec >= 45 and ctx.finish_checks < 2 and sig != ctx.finish_checked_sig:
+    must_bounce_missing = bool(missing_expected and ctx.remaining_sec >= 25 and ctx.finish_checks < 3)
+    if must_bounce_missing or (ctx.remaining_sec >= 45 and ctx.finish_checks < 2 and sig != ctx.finish_checked_sig):
         ctx.finish_checked_sig = sig
         ctx.finish_checks += 1
         # Build output text for the check response
@@ -576,8 +606,15 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         if unchecked > 0:
             header += f" | unchecked_plan={unchecked}"
         lines.append(header)
-        # explicitly note gui_actions chỉ là thao tác UI, không xác nhận ghi DB
-        lines.append("[Ghi chú] gui_actions chỉ là thao tác UI, không xác nhận ghi DB")
+        if ctx.gui_backend and ctx.state.writes_2xx == 0:
+            lines.append(
+                "[Ghi chú] gui_actions chỉ là thao tác UI, KHÔNG xác nhận đã ghi DB. "
+                "Nếu bài yêu cầu Lưu/Gửi/Duyệt trên GUI, hãy kiểm tra trực tiếp trên ảnh màn hình hiện tại "
+                "(thông báo đã lưu / trạng thái đổi / mở lại thấy giá trị mới) — KHÔNG tự kết luận đã lưu chỉ vì vừa click; "
+                "nếu màn hình chưa đổi hãy bấm lại đúng tâm nút rồi mới finish."
+            )
+        else:
+            lines.append("[Ghi chú] gui_actions chỉ là thao tác UI, không xác nhận ghi DB")
         # [Kế hoạch đã ghim] - truncated to <=1200 chars
         if plan:
             plan_truncated = plan[:1200] if len(plan) > 1200 else plan
