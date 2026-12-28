@@ -12,6 +12,8 @@ from typing import Any, Awaitable, Callable
 
 from openai import APIError, APITimeoutError, RateLimitError
 
+from .llm import _model_role, pacer
+
 
 _MARKER = re.compile(r"<<<VNPT_DOC_(\d+)>>>")
 _PREAMBLE = re.compile(
@@ -187,9 +189,15 @@ async def extract_vision_batch(
         err_429_chunk = 0
         attempt = 0
         chunk_model = model
+        if pacer.cooldown_left(chunk_model) > 0:
+            order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
+            alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
+            if alt0:
+                chunk_model = alt0
         async with sem:
             while attempt <= 1:
                 try:
+                    await pacer.acquire(chunk_model, 1500 * len(valid), remaining_sec=rem(), role=_model_role(chunk_model, models))
                     response = await asyncio.wait_for(
                         client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}]),
                         timeout=min(45.0, max(5.0, rem())),
@@ -199,12 +207,15 @@ async def extract_vision_batch(
                     pt_inc = int(getattr(usage, "prompt_tokens", 0) or 0)
                     ct_inc = int(getattr(usage, "completion_tokens", 0) or 0)
                     chunk_rate_limited = False
+                    pacer.record_usage(chunk_model, pt_inc + ct_inc, role=_model_role(chunk_model, models))
                     break
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                     if isinstance(exc, RateLimitError) or _is_429(exc):
                         saw_429_local = True
                         chunk_rate_limited = True
                         chunk_had_429 = True
+                        delay = rate_limit_delay_sec(exc, 0, rem())
+                        pacer.mark_429(chunk_model, max(delay, 5.0))
                         if attempt == 0:
                             alt = None
                             if "pro" in chunk_model.lower():
@@ -217,11 +228,12 @@ async def extract_vision_batch(
                                 chunk_model = alt
                                 attempt += 1
                                 continue
-                            delay = rate_limit_delay_sec(exc, 0, rem())
                             if delay > 0 and rem() - delay >= 25:
                                 await asyncio.sleep(delay)
                                 attempt += 1
                                 continue
+                    else:
+                        pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
                     break
 
             parsed = (_parse_packed_ocr_response(response_text, len(valid))
@@ -236,7 +248,10 @@ async def extract_vision_batch(
                     {"type": "text", "text": base_prompt},
                     {"type": "image_url", "image_url": {"url": _url(raw)}},
                 ]
+                pt_before = pt_inc
+                ct_before = ct_inc
                 try:
+                    await pacer.acquire(chunk_model, 1500, remaining_sec=rem(), role=_model_role(chunk_model, models))
                     response = await asyncio.wait_for(
                         client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
                         timeout=min(45.0, max(5.0, rem())),
@@ -245,10 +260,14 @@ async def extract_vision_batch(
                     usage = getattr(response, "usage", None)
                     pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
                     ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                    pacer.record_usage(chunk_model, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(chunk_model, models))
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                     if isinstance(exc, RateLimitError) or _is_429(exc):
                         saw_429_local = True
+                        pacer.mark_429(chunk_model, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
                         single_429_indices.add(i)
+                    else:
+                        pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
                     parsed[i] = None
 
             texts = []
@@ -258,13 +277,16 @@ async def extract_vision_batch(
                     err_429_chunk += 1
                 else:
                     text = parsed[i] or "[OCR ERROR empty] (Không đọc được)"
-                    if text != "(Không đọc được)":
+                    if not text.startswith("[OCR ERROR "):
                         ok_chunk += 1
                 tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
                 if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
                         and pro and rem() >= 25
                         and any(tag in text.lower() for tag in tags)):
+                    pt_before = pt_inc
+                    ct_before = ct_inc
                     try:
+                        await pacer.acquire(pro, 1500, remaining_sec=rem(), role=_model_role(pro, models))
                         response = await asyncio.wait_for(
                             client.chat.completions.create(
                                 model=pro,
@@ -282,9 +304,13 @@ async def extract_vision_batch(
                         usage = getattr(response, "usage", None)
                         pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
                         ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
+                        pacer.record_usage(pro, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(pro, models))
                     except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                         if isinstance(exc, RateLimitError) or _is_429(exc):
                             saw_429_local = True
+                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
+                        else:
+                            pacer.record_usage(pro, 0, role=_model_role(pro, models))
                 texts.append(text)
 
         return {

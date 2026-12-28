@@ -275,6 +275,21 @@ class VNPTBuilderAgent(BaseAgent):
         verify_now = False
         cooldown_until: dict[str, float] = {}
 
+        def _record_step(msg: str) -> None:
+            trajectory.add_step(source="agent", message=msg,
+                                model_name=actual_model, prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens, tool_calls=tool_calls,
+                                observations=observations,
+                                extra={"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
+                                       "effort": actual_effort, "reason": reason, "timed_out": timed_out})
+            if trace_full:
+                trace_rows.append({"step_id": len(trace_rows) + 1, "model_name": actual_model,
+                                   "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                                   "tool_calls": tool_calls, "observations_full": observations,
+                                   "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
+                                             "effort": actual_effort, "reason": reason, "timed_out": timed_out}})
+                trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
+
         try:
             for step in range(1, llm.MAX_STEPS + 1):
                 ctx.step = step
@@ -384,10 +399,10 @@ class VNPTBuilderAgent(BaseAgent):
                     if fn != "pin_fact":
                         step_repeated = step_repeated or ctx.repeated_action
                     tool_calls.append({"name": fn, "arguments": args})
-                    observations.append({"tool": fn, "ok": result.ok, "text": result.text[:2000]})
+                    shown_text = result.text
+                    filtered_by_flash = False
                     history.append(format_history_line(step, "tool", result.text))
                     history_dirty = True
-                    shown_text = result.text
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
                             and len(result.text) > 8000 and time.monotonic() >= ctx.flash_cooldown_until
                             and ctx.remaining_sec >= 90 and models.get("flash")):
@@ -400,11 +415,20 @@ class VNPTBuilderAgent(BaseAgent):
                             shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
                             ctx.last_prompt_tokens += f_pt
                             ctx.last_completion_tokens += f_ct
+                            filtered_by_flash = True
                         else:
                             shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
                     if not result.is_ocr and len(shown_text) > 24000:
                         await sync_history()
                         shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; bản đầy đủ tại /tmp/work/history.jsonl (JSONL từng dòng)]\n\n" + shown_text[-6000:]
+                    observations.append({
+                        "tool": fn,
+                        "ok": result.ok,
+                        "text": result.text[:8000],
+                        "raw_len": len(result.text),
+                        "shown_len": len(shown_text),
+                        "filtered_by_flash": filtered_by_flash,
+                    })
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if fn == "finish" and not result.done:
                         verify_now = True
@@ -428,19 +452,7 @@ class VNPTBuilderAgent(BaseAgent):
                         recent_errors = 0
                     if result.done:
                         finished = True
-                        trajectory.add_step(source="agent", message=str(getattr(message, "content", "") or "finished"),
-                                            model_name=actual_model, prompt_tokens=prompt_tokens,
-                                            completion_tokens=completion_tokens, tool_calls=tool_calls,
-                                            observations=observations,
-                                            extra={"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                                   "effort": actual_effort, "reason": reason, "timed_out": timed_out})
-                        if trace_full:
-                            trace_rows.append({"step_id": len(trace_rows) + 1, "model_name": actual_model,
-                                               "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                                               "tool_calls": tool_calls, "observations_full": observations,
-                                               "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                                         "effort": actual_effort, "reason": reason, "timed_out": timed_out}})
-                            trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
+                        _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
                 ctx.repeated_action = step_repeated
@@ -458,20 +470,7 @@ class VNPTBuilderAgent(BaseAgent):
                     pro_turns += 1
                 else:
                     clean_step = bool(clean_step)
-                trajectory.add_step(source="agent", message=str(getattr(message, "content", "") or ""),
-                                    model_name=actual_model, prompt_tokens=prompt_tokens,
-                                    completion_tokens=completion_tokens, tool_calls=tool_calls,
-                                    observations=observations,
-                                    extra={"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                           "effort": actual_effort, "reason": reason, "timed_out": timed_out})
-                if trace_full:
-                    row = {"step_id": len(trace_rows) + 1, "model_name": actual_model,
-                           "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                           "tool_calls": tool_calls, "observations_full": observations,
-                           "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                     "effort": actual_effort, "reason": reason, "timed_out": timed_out}}
-                    trace_rows.append(row)
-                    trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
+                _record_step(str(getattr(message, "content", "") or ""))
                 ctx.last_prompt_tokens = prompt_tokens
                 ctx.last_completion_tokens = completion_tokens
                 if not raw_calls:

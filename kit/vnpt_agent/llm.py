@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,6 +14,102 @@ from openai import APIError, APITimeoutError, RateLimitError
 TASK_TIMEOUT_SEC = max(120, int(os.environ.get("VNPT_TASK_TIMEOUT_SEC", "600")))
 TASK_SOFT_BUDGET_SEC = max(60, TASK_TIMEOUT_SEC - 60)
 MAX_STEPS = 75
+
+
+class GatewayPacer:
+    def __init__(self) -> None:
+        self.window = 60.0
+        self.rpm = int(os.environ.get("VNPT_PACER_RPM", "19"))
+        self.tpm = int(os.environ.get("VNPT_PACER_TPM", "190000"))
+        self.model_tpm = {"flash": 76000, "swift": 63000, "pro": 50000}
+        self.enabled = os.environ.get("VNPT_PACER", "1") != "0"
+        self.events: list[dict] = []
+        self.cooldown_until: dict[str, float] = {}
+        self._locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+    def _lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if loop not in self._locks:
+            self._locks[loop] = asyncio.Lock()
+        return self._locks[loop]
+
+    def cooldown_left(self, model: str) -> float:
+        return max(0.0, self.cooldown_until.get(model, 0.0) - time.monotonic())
+
+    def mark_429(self, model: str, wait_sec: float) -> None:
+        self.cooldown_until[model] = time.monotonic() + float(wait_sec)
+        # HTTP 429 hit RPM but consumed 0 tokens; settle latest pending reservation in-place.
+        for entry in reversed(self.events):
+            if entry["model"] == model and not entry.get("recorded"):
+                entry["tokens"] = 0
+                entry["recorded"] = True
+                return
+
+    def record_usage(self, model: str, total_tokens: int, *, role: str = "") -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        for entry in reversed(self.events):
+            if entry["model"] == model and not entry.get("recorded"):
+                entry["tokens"] = total_tokens
+                entry["recorded"] = True
+                return
+        self.events.append({"ts": now, "model": model, "role": role, "tokens": total_tokens, "recorded": True})
+
+    def reset(self) -> None:
+        self.events.clear()
+        self.cooldown_until.clear()
+
+    def _wait_for_budget(self, current: int, est: int, limit: int, now: float, role: str = "") -> float:
+        if current + est <= limit:
+            return 0.0
+        acc = current
+        for e in sorted(self.events, key=lambda x: x["ts"]):
+            if role and e["role"] != role:
+                continue
+            acc -= e["tokens"]
+            if acc + est <= limit:
+                return max(0.0, e["ts"] + self.window - now)
+        return self.window
+
+    async def acquire(self, model: str, est_tokens: int = 2000, *, remaining_sec: float = 300.0, role: str = "") -> float:
+        if not self.enabled:
+            return 0.0
+        est = max(500, est_tokens)
+        slept = 0.0
+        while True:
+            async with self._lock():
+                now = time.monotonic()
+                self.events[:] = [e for e in self.events if now - e["ts"] < self.window]
+                need = self.cooldown_left(model)
+                total_tokens = sum(e["tokens"] for e in self.events)
+                role_tokens = sum(e["tokens"] for e in self.events if e["role"] == role) if role else 0
+                if len(self.events) >= self.rpm:
+                    oldest = min(e["ts"] for e in self.events)
+                    need = max(need, oldest + self.window - now)
+                need = max(need, self._wait_for_budget(total_tokens, est, self.tpm, now))
+                if role:
+                    need = max(need, self._wait_for_budget(role_tokens, est, self.model_tpm.get(role, self.tpm), now, role))
+                cap = max(0.0, remaining_sec - 25.0)
+                if need <= 0 or cap <= 0:
+                    self.events.append({"ts": now, "model": model, "role": role, "tokens": est, "recorded": False})
+                    return slept
+            wait = min(need, 5.0)
+            if slept + wait > cap:
+                wait = max(0.0, cap - slept)
+            if wait <= 0:
+                async with self._lock():
+                    self.events.append({"ts": time.monotonic(), "model": model, "role": role, "tokens": est, "recorded": False})
+                return slept
+            await asyncio.sleep(wait)
+            slept += wait
+            if slept >= cap:
+                async with self._lock():
+                    self.events.append({"ts": time.monotonic(), "model": model, "role": role, "tokens": est, "recorded": False})
+                return slept
+
+
+pacer = GatewayPacer()
 
 
 def pick_models(raw_env: str | None, fallback_model: str) -> dict[str, str]:
@@ -69,16 +166,29 @@ class RouteState:
     cooldown_until: dict[str, float] | None = None
 
 
-def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None) -> tuple[str, str]:
+def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None, *, remaining_sec: float = 300.0, allow_flash: bool = True) -> tuple[str, str]:
     """Cross-pool alternate for 429 failover: pro<->swift<->flash, skipping cooling-down models."""
     role = _model_role(selected, models)
     order = {"pro": ("swift", "flash"), "swift": ("pro", "flash"), "flash": ("swift", "pro")}.get(role, ())
     now = time.monotonic()
     for alt_role in order:
+        if alt_role == "flash" and not allow_flash:
+            continue
         alt = models.get(alt_role, "")
         if alt and alt != selected and (not cooldown_until or cooldown_until.get(alt, 0.0) <= now):
             return alt, "low" if alt_role == "pro" else ""
     return "", ""
+
+
+def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float) -> bool:
+    allow = remaining_sec < 90.0
+    if cooldown_until:
+        now = time.monotonic()
+        pro_cd = cooldown_until.get(models.get("pro", ""), 0.0) - now
+        swift_cd = cooldown_until.get(models.get("swift", ""), 0.0) - now
+        if pro_cd > 15.0 and swift_cd > 15.0:
+            allow = True
+    return allow
 
 
 def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
@@ -141,8 +251,9 @@ def choose_model(
         effort = "medium"
         reason = f"exec issue ({st.exec_issue})"
     # Cross-pool 429 failover: skip a cooling-down chosen model.
+    allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec)
     if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
-        alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until)
+        alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
         if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
             chosen, effort = alt, alt_effort
             reason += " (429 failover)"
@@ -214,11 +325,33 @@ async def call_llm(
         if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
             call_kwargs["reasoning_effort"] = actual_effort
 
+        est = 0
+        for m in messages:
+            c = m.get("content", "")
+            if isinstance(c, list):
+                for part in c:
+                    if isinstance(part, dict) and part.get("type") == "image_url":
+                        est += 1500
+                    else:
+                        est += len(str(part)) // 4
+            else:
+                est += len(str(c)) // 4
+        est_tokens = max(500, est)
+        left_now = max(0.0, remaining_sec - (time.monotonic() - started))
+        await pacer.acquire(actual_model, est_tokens, remaining_sec=left_now, role=_model_role(actual_model, alt_models))
+
         try:
             response = await client.chat.completions.create(**call_kwargs)
             elapsed = time.monotonic() - started
+            usage = getattr(response, "usage", None)
+            total = 0
+            if usage is not None:
+                total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
+            if total:
+                pacer.record_usage(actual_model, int(total), role=_model_role(actual_model, alt_models))
             return response, actual_model, actual_effort, elapsed, False
         except (APITimeoutError, asyncio.TimeoutError, OSError):
+            pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
             elapsed = time.monotonic() - started
             if remaining_sec - elapsed >= 60.0 and fallback_model:
                 actual_model = fallback_model
@@ -233,30 +366,48 @@ async def call_llm(
                 if tools is not None:
                     call_kwargs["tools"] = tools
                 call_kwargs.update(sampling_kwargs(actual_model))
+                await pacer.acquire(actual_model, est_tokens, remaining_sec=max(0.0, remaining_sec - elapsed), role=_model_role(actual_model, alt_models))
                 try:
                     response = await client.chat.completions.create(**call_kwargs)
-                    return response, actual_model, actual_effort, time.monotonic() - started, True
+                    elapsed2 = time.monotonic() - started
+                    usage = getattr(response, "usage", None)
+                    total = 0
+                    if usage is not None:
+                        total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
+                    pacer.record_usage(actual_model, int(total or 0), role=_model_role(actual_model, alt_models))
+                    return response, actual_model, actual_effort, elapsed2, True
                 except (APITimeoutError, asyncio.TimeoutError, OSError):
+                    pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
                     return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
             raise
         except (RateLimitError, APIError) as exc:
             is_429 = isinstance(exc, RateLimitError) or _status_code(exc) == 429
             if not is_429:
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
                 raise
             if attempt >= 3:
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models))
                 raise
             elapsed = time.monotonic() - started
             left = max(0.0, remaining_sec - elapsed)
             wait = rate_limit_wait(exc, attempt, left)
+            pacer.mark_429(actual_model, max(wait, 5.0))
             if cooldown_until is not None:
                 cooldown_until[actual_model] = time.monotonic() + max(wait, 5.0)
             if attempt < 3 and wait > 10.0 and alt_models:
-                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until)
+                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
+                                            allow_flash=_allow_flash(alt_models, cooldown_until, left))
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort
                     continue
-            await asyncio.sleep(wait)
+            if wait > 0:
+                await asyncio.sleep(min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait)
+            if alt_models:
+                alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until, allow_flash=_allow_flash(alt_models, cooldown_until, left))
+                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                    actual_model = alt
+                    actual_effort = alt_effort
 
     raise RuntimeError("LLM retry loop exited unexpectedly")
 
