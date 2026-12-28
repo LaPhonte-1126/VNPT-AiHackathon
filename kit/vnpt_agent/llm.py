@@ -23,6 +23,7 @@ class GatewayPacer:
         self.tpm = int(os.environ.get("VNPT_PACER_TPM", "190000"))
         self.model_tpm = {"flash": 76000, "swift": 63000, "pro": 50000}
         self.enabled = os.environ.get("VNPT_PACER", "1") != "0"
+        self.pace_tpm = os.environ.get("VNPT_PACER_TPM_SLEEP", "0") == "1"
         self.events: list[dict] = []
         self.cooldown_until: dict[str, float] = {}
         self._locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
@@ -87,9 +88,10 @@ class GatewayPacer:
                 if len(self.events) >= self.rpm:
                     oldest = min(e["ts"] for e in self.events)
                     need = max(need, oldest + self.window - now)
-                need = max(need, self._wait_for_budget(total_tokens, est, self.tpm, now))
-                if role:
-                    need = max(need, self._wait_for_budget(role_tokens, est, self.model_tpm.get(role, self.tpm), now, role))
+                if self.pace_tpm:
+                    need = max(need, self._wait_for_budget(total_tokens, est, self.tpm, now))
+                    if role:
+                        need = max(need, self._wait_for_budget(role_tokens, est, self.model_tpm.get(role, self.tpm), now, role))
                 cap = max(0.0, remaining_sec - 25.0)
                 if need <= 0 or cap <= 0:
                     self.events.append({"ts": now, "model": model, "role": role, "tokens": est, "recorded": False})
@@ -337,8 +339,8 @@ async def call_llm(
             else:
                 est += len(str(c)) // 4
         est_tokens = max(500, est)
-        left_now = max(0.0, remaining_sec - (time.monotonic() - started))
-        await pacer.acquire(actual_model, est_tokens, remaining_sec=left_now, role=_model_role(actual_model, alt_models))
+        # Do NOT proactively sleep on estimated TPM in call_llm (throttled -n 2 to 15-48s/step in b0023).
+        # GatewayPacer gates OCR bursts in vision.py; main turns rely on real 429 cooldown + instant failover.
 
         try:
             response = await client.chat.completions.create(**call_kwargs)
@@ -366,7 +368,6 @@ async def call_llm(
                 if tools is not None:
                     call_kwargs["tools"] = tools
                 call_kwargs.update(sampling_kwargs(actual_model))
-                await pacer.acquire(actual_model, est_tokens, remaining_sec=max(0.0, remaining_sec - elapsed), role=_model_role(actual_model, alt_models))
                 try:
                     response = await client.chat.completions.create(**call_kwargs)
                     elapsed2 = time.monotonic() - started
