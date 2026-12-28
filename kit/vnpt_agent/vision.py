@@ -87,6 +87,23 @@ def _url(raw: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
 
 
+def _enhance_image_bytes(raw: bytes) -> bytes | None:
+    try:
+        import io
+        from PIL import Image, ImageEnhance, ImageOps
+    except (ImportError, OSError, ValueError):
+        return None
+    try:
+        img = Image.open(io.BytesIO(raw)).convert("L")
+        img = ImageOps.autocontrast(img, cutoff=1)
+        img = ImageEnhance.Sharpness(img).enhance(1.6)
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        return buf.getvalue()
+    except (ImportError, OSError, ValueError):
+        return None
+
+
 async def extract_vision_batch(
     client,
     models: dict,
@@ -145,6 +162,10 @@ async def extract_vision_batch(
         "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
         "Trích xuất nguyên văn, giữ bảng Markdown, số, dấu thanh và tên riêng. "
         "Nếu chữ khó đọc, dùng `[mờ]` hoặc `[nghi ngờ dấu]`; không đoán dấu. "
+        "Với số tiền: đối chiếu số với dòng viết bằng chữ và tổng cộng các dòng (nếu có). "
+        "Với họ tên / người nộp / người ký: đối chiếu thêm ở mục chữ ký, họ tên cuối trang, con dấu hoặc thông tin tài khoản (nếu có). "
+        "Với mã số, số phiếu, ngày tháng: chú ý tránh nhầm bụi giấy/dấu chấm thừa dính vào chữ số (vd. `123.4` vs `1234`), đối chiếu quy luật dãy số liền kề nếu có nhiều tài liệu cùng loại. "
+        "Các nét viết tay và dấu tiếng Việt dễ nhầm (`d/đ/t`, `m/n`, `0/6/8`, `1/7`, `3/5/8`, hỏi/ngã/sắc/huyền/nặng): nếu không chắc chắn, gắn `[mờ]` hoặc `[nghi ngờ dấu]` ngay cạnh từ/số đó để kiểm tra lại, tuyệt đối không tự đoán. "
         + (prompt.strip() + "\n" if prompt.strip() else "")
     )
     index: dict[str, Any] = {"by_source": {}, "by_ocr_path": {}}
@@ -189,6 +210,7 @@ async def extract_vision_batch(
         err_429_chunk = 0
         attempt = 0
         chunk_model = model
+        page_models: list[str] = []
         if pacer.cooldown_left(chunk_model) > 0:
             order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
             alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
@@ -271,6 +293,7 @@ async def extract_vision_batch(
                     parsed[i] = None
 
             texts = []
+            page_models = [chunk_model] * len(valid)
             for i, (source, page, image_path, raw) in enumerate(valid):
                 if chunk_rate_limited or i in single_429_indices:
                     text = "[OCR ERROR 429] (Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
@@ -286,21 +309,41 @@ async def extract_vision_batch(
                     pt_before = pt_inc
                     ct_before = ct_inc
                     try:
-                        await pacer.acquire(pro, 1500, remaining_sec=rem(), role=_model_role(pro, models))
+                        reocr_raw = raw
+                        # re-render at higher dpi for pdf pages (only if not already high_precision)
+                        if page is not None and not high_precision:
+                            hi_prefix = f"/tmp/vnpt_ocr_hi_{_slug(source)}_{page}_{i}"
+                            try:
+                                rc, _out, _err = await exec_fn(f"pdftoppm -png -r 240 -f {page} -l {page} -singlefile {shlex.quote(source)} {shlex.quote(hi_prefix)}", 25)
+                                if rc == 0:
+                                    hi_bytes = read_bytes_fn(hi_prefix + ".png")
+                                    hi_bytes = await hi_bytes if hasattr(hi_bytes, "__await__") else hi_bytes
+                                    if hi_bytes:
+                                        reocr_raw = hi_bytes
+                                    await exec_fn(f"rm -f {shlex.quote(hi_prefix + '.png')}", 5)
+                            except (OSError, ValueError, asyncio.TimeoutError):
+                                reocr_raw = raw
+                        enh = _enhance_image_bytes(reocr_raw)
+                        content_msgs = [
+                            {"type": "text", "text": base_prompt},
+                            {"type": "image_url", "image_url": {"url": _url(reocr_raw)}},
+                        ]
+                        if enh is not None:
+                            content_msgs.append({"type": "image_url", "image_url": {"url": _url(enh)}})
+                            content_msgs[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản tăng tương phản/làm nét để đối chiếu nét chữ mờ."
+                        await pacer.acquire(pro, 3000 if enh is not None else 1500, remaining_sec=rem(), role=_model_role(pro, models))
                         response = await asyncio.wait_for(
                             client.chat.completions.create(
                                 model=pro,
                                 reasoning_effort="low",
-                                messages=[{"role": "user", "content": [
-                                    {"type": "text", "text": base_prompt},
-                                    {"type": "image_url", "image_url": {"url": _url(raw)}},
-                                ]}],
+                                messages=[{"role": "user", "content": content_msgs}],
                             ),
                             timeout=min(45.0, max(5.0, rem())),
                         )
                         reocr = strip_ocr_chatter(response.choices[0].message.content or "")
                         if reocr:
                             text = reocr
+                            page_models[i] = pro
                         usage = getattr(response, "usage", None)
                         pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
                         ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
@@ -325,6 +368,7 @@ async def extract_vision_batch(
             "ok_chunk": ok_chunk,
             "err_429_chunk": err_429_chunk,
             "saw_429": saw_429_local,
+            "page_models": page_models,
         }
 
     chunks = [items[start:start + pack_size] for start in range(0, len(items), pack_size)]
@@ -343,6 +387,7 @@ async def extract_vision_batch(
         valid = result["valid"]
         texts = result["texts"]
         chunk_model = result["chunk_model"]
+        page_models = result.get("page_models", [])
 
         for i, (source, page, image_path, raw) in enumerate(valid):
             text = texts[i]
@@ -352,7 +397,14 @@ async def extract_vision_batch(
             ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
             await upload_text_fn(ocr_path, text)
             ocr_paths.append(ocr_path)
-            tier = "v-pro" if chunk_model == pro and pro else "v-swift"
+            pm = page_models[i] if i < len(page_models) else chunk_model
+            pm = pm or chunk_model
+            if pm == pro and pro:
+                tier = "v-pro"
+            elif pm == flash and flash:
+                tier = "v-flash"
+            else:
+                tier = "v-swift"
             record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
                       "kind": "ocr", "tier": tier, "chars": len(text)}
             index["by_ocr_path"][ocr_path] = record

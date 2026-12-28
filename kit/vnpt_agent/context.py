@@ -418,19 +418,29 @@ async def filter_long_output_with_flash(
     text: str,
     *,
     goal: str = "",
+    min_len: int = 8000,
     timeout_sec: float = 10.0,
 ) -> tuple[str, int, int, bool]:
-    if not text or len(text) <= 8000:
+    if not text or len(text) <= min_len:
         return "", 0, 0, False
     if len(text) > 24000:
         text_for_flash = text[:12000] + "\n...[giữa đã lược khi lọc]...\n" + text[-12000:]
     else:
         text_for_flash = text
-    prompt = (
-        "Lọc đầu ra công cụ quá dài theo mục tiêu đề bài. Chỉ TRÍCH NGUYÊN VĂN các đoạn/dòng/khóa JSON "
-        "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
-        "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
-    )
+    # Khi min_len < 8000 (output >4000 chars lỗi): dùng prompt súc nhất chỉ trích root error/status, file/line, 1-line check hint
+    if min_len < 8000:
+        prompt = (
+            "TRích xuất chính xác (không diễn giải, không tính toán, không suy đoán): "
+            "1) Nguyên nhân gốc/các lỗi root, 2) File và dòng số liên quan, 3) 1 dòng kiểm tra gợi ý liên quan. "
+            "DÒNG RA: [nguồn lỗi] <file:line> - <status/error> | [check gợi ý] <1 dòng khớp với tiêu chí>. "
+            "Trích xuất verbatim từ nội dung đưa ra dưới đây."
+        )
+    else:
+        prompt = (
+            "Lọc đầu ra công cụ quá dài theo mục tiêu đề bài. Chỉ TRÍCH NGUYÊN VĂN các đoạn/dòng/khóa JSON "
+            "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
+            "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
+        )
     user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text_for_flash}"
     return await _call_flash_extract(client, model, prompt, user_text, max_tokens=700, timeout_sec=timeout_sec)
 

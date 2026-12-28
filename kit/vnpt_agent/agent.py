@@ -403,16 +403,25 @@ class VNPTBuilderAgent(BaseAgent):
                     filtered_by_flash = False
                     history.append(format_history_line(step, "tool", result.text))
                     history_dirty = True
+                    trigger = len(result.text) > 8000 or (not result.ok and len(result.text) > 4000)
+                    min_len = 4000 if not result.ok else 8000
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
-                            and len(result.text) > 8000 and time.monotonic() >= ctx.flash_cooldown_until
+                            and trigger and time.monotonic() >= ctx.flash_cooldown_until
                             and ctx.remaining_sec >= 90 and models.get("flash")):
                         await sync_history()
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
-                            client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
+                            client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0, min_len=min_len)
                         if saw_429:
                             ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                         if filtered:
-                            shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
+                            if not result.ok:
+                                shown_text = (
+                                    f"[v-flash chẩn đoán lỗi từ {len(result.text)} ký tự]\n{filtered}\n\n"
+                                    f"[Nguyên văn đầu/cuối — đầy đủ tại /tmp/work/history.jsonl]\n"
+                                    f"{result.text[:2000]}\n...\n{result.text[-1500:]}"
+                                )
+                            else:
+                                shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
                             ctx.last_prompt_tokens += f_pt
                             ctx.last_completion_tokens += f_ct
                             filtered_by_flash = True
