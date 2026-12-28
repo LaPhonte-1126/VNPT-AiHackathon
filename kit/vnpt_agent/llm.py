@@ -257,10 +257,15 @@ def choose_model(
         chosen = models["pro"]
         effort = "medium"
         reason = "verification turn"
-    elif st.has_image or st.recent_errors >= 1 or st.repeated_action or st.exec_issue:
+    elif st.has_image or st.recent_errors >= 1 or st.repeated_action or st.exec_issue or st.has_gui:
         chosen = models["pro"]
         effort = "medium" if st.recent_errors >= 1 or st.repeated_action or st.exec_issue else "low"
-        reason = "repeated identical action" if st.repeated_action else ("image or error recovery" if st.has_image else (f"exec issue ({st.exec_issue})" if st.exec_issue else "error recovery"))
+        reason = (
+            "repeated identical action" if st.repeated_action
+            else ("image or error recovery" if st.has_image
+                  else (f"exec issue ({st.exec_issue})" if st.exec_issue
+                        else ("GUI turn" if st.has_gui else "error recovery")))
+        )
     elif st.last_tool == "extract_vision" or st.after_ocr:
         if st.pro_turns < st.pro_turn_cap:
             chosen = models["pro"]

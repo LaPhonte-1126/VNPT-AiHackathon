@@ -373,7 +373,7 @@ class VNPTBuilderAgent(BaseAgent):
                         route_reason=reason,
                         cooldown_until=cooldown_until, alt_models=models,
                         allow_flash_on_failover=not is_critical,
-                        hold_pro_on_429=bool(model == models.get("pro") and (route.verify_now or route.repeated_action or route.recent_errors >= 1 or (route.has_gui and route.has_image))))
+                        hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)))
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
