@@ -11,6 +11,12 @@ from typing import Awaitable, Callable
 
 from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
+def combine_out_err(out: str, err: str) -> str:
+    """Combine stdout and stderr, ensuring stderr is never swallowed when stdout is non-empty."""
+    if out.strip() and err.strip():
+        return f"{out.rstrip()}\n[stderr]\n{err.lstrip()}"
+    return out or err
+
 
 @dataclass
 class GuiState:
@@ -314,7 +320,7 @@ async def execute_gui(
                         frames.append(raw)
                 else:
                     ok = False
-                    outputs.append(out or err)
+                    outputs.append(combine_out_err(out, err))
             stitched, stitch_ok = stitch_scroll_frames(frames, 2160)
             if stitch_ok:
                 url = "data:image/png;base64," + base64.b64encode(stitched).decode("ascii")
@@ -369,7 +375,7 @@ async def execute_gui(
             outputs.append(out)
         else:
             ok = False
-            outputs.append(out or err)
+            outputs.append(combine_out_err(out, err))
 
     raw = None
     if take_screenshot:

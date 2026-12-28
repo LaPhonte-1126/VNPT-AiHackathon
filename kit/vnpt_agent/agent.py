@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import shlex
+import sys
 import tarfile
 import tempfile
 import time
@@ -125,15 +126,27 @@ class VNPTBuilderAgent(BaseAgent):
         except (asyncio.TimeoutError, TimeoutError, RuntimeError) as exc:
             return 124, "", f"Command timed out: {exc}" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else str(exc)
 
-    async def _upload_text(self, env: BaseEnvironment, remote_path: str, content: str) -> None:
+    async def _upload_text(self, env: BaseEnvironment, remote_path: str, content: str, *, timeout_sec=None, best_effort=False) -> bool:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp", delete=False) as local:
             local.write(content)
             local_path = pathlib.Path(local.name)
         try:
-            parent = str(pathlib.PurePosixPath(remote_path).parent)
-            if parent not in ("", "."):
-                await self._exec(env, "mkdir -p " + shlex.quote(parent), 30)
-            await env.upload_file(local_path, remote_path)
+            async def _do():
+                parent = str(pathlib.PurePosixPath(remote_path).parent)
+                if parent not in ("", "."):
+                    await self._exec(env, "mkdir -p " + shlex.quote(parent), 30)
+                await env.upload_file(local_path, remote_path)
+            if timeout_sec is None:
+                await _do()
+            else:
+                await asyncio.wait_for(_do(), timeout=timeout_sec)
+            return True
+        except (asyncio.TimeoutError, TimeoutError, OSError, RuntimeError) as exc:
+            if best_effort:
+                print(f"[vnpt] upload skipped/timeout {remote_path}: {exc}", file=sys.stderr)
+            else:
+                raise
+            return False
         finally:
             local_path.unlink(missing_ok=True)
 
@@ -217,8 +230,8 @@ class VNPTBuilderAgent(BaseAgent):
 
         async def exec_fn(cmd: str, timeout: int) -> tuple[int, str, str]:
             return await self._exec(environment, cmd, timeout)
-        async def upload_text(path: str, text: str) -> None:
-            await self._upload_text(environment, path, text)
+        async def upload_text(path: str, text: str, *, timeout_sec=None, best_effort=False) -> bool:
+            return await self._upload_text(environment, path, text, timeout_sec=timeout_sec, best_effort=best_effort)
 
         ctx = RunCtx(environment, client, models, exec_fn, upload_text,
                      lambda path: self._read_bytes(environment, path),
@@ -240,6 +253,15 @@ class VNPTBuilderAgent(BaseAgent):
             {"role": "user", "content": intro},
         ]
         history: list[str] = []
+        history_dirty = False
+
+        async def sync_history() -> None:
+            nonlocal history_dirty
+            if not history_dirty:
+                return
+            ok = await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n", timeout_sec=15.0, best_effort=True)
+            if ok:
+                history_dirty = False
         trace_rows: list[dict[str, Any]] = []
         finished = False
         started = time.monotonic()
@@ -298,7 +320,7 @@ class VNPTBuilderAgent(BaseAgent):
                         ctx.last_prompt_tokens += s_pt
                         ctx.last_completion_tokens += s_ct
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
-                    await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                    await sync_history()
                 llm_started = time.monotonic()
                 try:
                     swift_think = os.environ.get("VNPT_SWIFT_THINKING", "1") == "1"
@@ -314,6 +336,7 @@ class VNPTBuilderAgent(BaseAgent):
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
+                    history_dirty = True
                     if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
                         if model == models.get("flash"):
                             ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
@@ -322,6 +345,7 @@ class VNPTBuilderAgent(BaseAgent):
                 if not choices:
                     recent_errors += 1
                     history.append(format_history_line(step, "tool", "LLM returned empty response/timeout"))
+                    history_dirty = True
                     continue
                 message = choices[0].message
                 usage = getattr(response, "usage", None)
@@ -362,11 +386,12 @@ class VNPTBuilderAgent(BaseAgent):
                     tool_calls.append({"name": fn, "arguments": args})
                     observations.append({"tool": fn, "ok": result.ok, "text": result.text[:2000]})
                     history.append(format_history_line(step, "tool", result.text))
+                    history_dirty = True
                     shown_text = result.text
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
                             and len(result.text) > 8000 and time.monotonic() >= ctx.flash_cooldown_until
                             and ctx.remaining_sec >= 90 and models.get("flash")):
-                        await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                        await sync_history()
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
                             client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0)
                         if saw_429:
@@ -378,7 +403,7 @@ class VNPTBuilderAgent(BaseAgent):
                         else:
                             shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
                     if not result.is_ocr and len(shown_text) > 24000:
-                        await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                        await sync_history()
                         shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; bản đầy đủ tại /tmp/work/history.jsonl (JSONL từng dòng)]\n\n" + shown_text[-6000:]
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if fn == "finish" and not result.done:
@@ -416,7 +441,7 @@ class VNPTBuilderAgent(BaseAgent):
                                                "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
                                                          "effort": actual_effort, "reason": reason, "timed_out": timed_out}})
                             trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
-                        await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                        await sync_history()
                         return
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
@@ -455,5 +480,6 @@ class VNPTBuilderAgent(BaseAgent):
             if not finished:
                 history.append(format_history_line( llm.MAX_STEPS, "assistant",
                                                    "Tóm tắt cuối: dừng do hết soft budget hoặc đạt giới hạn bước."))
-            await upload_text("/tmp/work/history.jsonl", "\n".join(history) + "\n")
+                history_dirty = True
+            await sync_history()
             await client.close()

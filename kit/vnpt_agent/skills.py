@@ -16,7 +16,7 @@ Lưu ý xác nhận 2 bước: nhiều web app trả HTTP 200 kèm trang HTML <f
 Trước khi gọi s.post(...), luôn kiểm tra vk.http_forms(html) / vk.discover_write_endpoints(html) thay vì đoán URL và không bọc s.post trong try/except nuốt lỗi HTTP.
 Mẫu gọi chính xác trong container: `import sys; sys.path.insert(0, '/tmp'); import vnpt_kit as vk; s = vk.HttpSession.from_session_file('/app/.session', base_url='http://host:port'); st, raw = s.get('/path')`; không có `vk.get(...)`, thuộc tính cookie là `s.cookie` (không phải `s.cookies`). Dùng `s.post_json(url, data)` cho JSON body (`s.post(url, body=...)` chỉ nhận `body=`, không nhận `data=`/`json=`).
 Trước khi đoán endpoint ghi, luôn gọi discover_write_endpoints(text) / http_forms(html) / xem JS; extract_tables(html) trả về list[list[dict[str,str]]].
-Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè).
+Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeout hoặc status 0 -> GET read-back (không bao giờ gửi lại ghi mù); idempotent skip tránh ghi trùng (allow_duplicate=True chỉ khi cố ý ghi đè). idempotent_skip trả status=0 + {"idempotent_skip": True, "http_sent": False}; kiểm tra DB/UI trước khi truyền allow_duplicate=True, không coi status=0 kèm idempotent_skip là crash mạng.
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
 Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trước khi ghi, cập nhật pin_fact(key='plan', ...) với danh sách mục [ ]/[x] cùng save_plan(key, items), thực thi apply_plan(plan_path, apply_fn), xem plan_summary(), và sau mỗi ghi 2xx luôn GET đọc lại trạng thái/số lượng thực; chỉ đảo [ ]→[x] sau khi POST/write và GET đọc lại đều thành công.
 **Ghi snapshot trước khi thay đổi:** luôn ghi lại trạng thái gốc (`before`) trước khi thực hiện POST/write — chụp body/hash để so sánh diff/classification sau khi ghi, thay vì đọc đè lên DB/temp files đã ghi đè.
@@ -26,7 +26,7 @@ Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trướ
 Tuân theo tên file đầu ra và schema mục tiêu (KHÔNG thêm prefix hay file thừa trong /app/output); quét tất cả định dạng trong /app/files.
 Phân tích có cấu trúc: read_xlsx_sheets(path) -> {sheet: {max_row, max_col, cells, formulas, merged_cells}}; read_table(path, sheet=None) -> list[dict]; read_docx(path) -> list[str]; read_xml(path, max_items=200) -> list[dict]; read_pdf(path, page_start=1, page_end=None) -> str; read_json/write_json/write_csv/search_files.
 Container không có fitz/pymupdf; đọc PDF bằng vk.read_pdf(path), pypdf, pdfplumber, hoặc pdftoppm.
-Sửa Excel: update_xlsx_cells(path, sheet, updates, out_path=None) để bảo toàn layout, sau đó recalc_xlsx(path) và kiểm tra lỗi công thức (#REF!, #DIV/0!, #VALUE!, #NAME?, None).
+Sửa Excel: update_xlsx_cells(path, sheet, updates, out_path=None) để bảo toàn layout, sau đó recalc_xlsx(path) và kiểm tra lỗi công thức (#REF!, #DIV/0!, #VALUE!, #NAME?, None). Đọc .xlsx lớn dùng openpyxl.load_workbook(..., read_only=True) và thử script nặng trên slice nhỏ / kèm timeout.
 Vệ sinh VN/thời gian: decode_vn_bytes(raw) -> (text, enc), parse_vn_number(val), parse_vn_date(val), normalize_nfc(s), strip_vn_accents(s), match_vn_entity(text, candidates); luôn kiểm tra múi giờ (UTC vs UTC+7), mã hóa, trùng lặp, khoảng ngày và phạm vi chính sách trước khi tổng hợp.
 """,
     "ocr": """\

@@ -254,10 +254,10 @@ async def extract_vision_batch(
             texts = []
             for i, (source, page, image_path, raw) in enumerate(valid):
                 if chunk_rate_limited or i in single_429_indices:
-                    text = "(Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
+                    text = "[OCR ERROR 429] (Lỗi 429 quá tải API — chưa OCR được trang này, hãy thử lại)"
                     err_429_chunk += 1
                 else:
-                    text = parsed[i] or "(Không đọc được)"
+                    text = parsed[i] or "[OCR ERROR empty] (Không đọc được)"
                     if text != "(Không đọc được)":
                         ok_chunk += 1
                 tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
@@ -342,5 +342,5 @@ async def extract_vision_batch(
         pass
     _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}]"
     if pdf_notices:
-        _summary += " " + " ".join(pdf_notices)
+        _summary = " ".join(pdf_notices) + " " + _summary
     return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths

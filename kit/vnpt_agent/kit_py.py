@@ -133,7 +133,7 @@ class HttpSession:
             print(f"[vnpt] SKIPPED identical {method} {target} (HTTP 2xx already recorded for this exact payload). "
                   f"Verify DB/UI state first; pass allow_duplicate=True ONLY if state has NOT changed.",
                   file=sys.stderr)
-            return 200, {"idempotent_skip": True}
+            return 0, {"idempotent_skip": True, "http_sent": False, "note": "NOT sent — identical 2xx write already logged. Read DB/UI state; pass allow_duplicate=True ONLY if state did not change."}
         request_headers = dict(headers or {})
         request_headers.setdefault("User-Agent", "VNPT-Agent/1.0")
         if content_type:
@@ -408,7 +408,11 @@ def decode_vn_bytes(raw: bytes) -> tuple[str, str]:
         if enc:
             try: return raw.decode(enc), enc
             except (UnicodeDecodeError, LookupError): pass
-    return raw.decode("cp1252", "replace"), "cp1252"
+    decoded = raw.decode("cp1252", "replace")
+    n = decoded.count("\ufffd")
+    if n:
+        print(f'[vnpt] decode_vn_bytes: fallback cp1252 ({n} replacement chars)', file=sys.stderr)
+    return decoded, "cp1252"
 
 
 def _read_csv(path):
@@ -567,14 +571,27 @@ def read_pdf(path, page_start=1, page_end=None, timeout=20) -> str:
         text = "\n".join(page.extract_text() or "" for page in pages)
     except (OSError, ValueError, zipfile.BadZipFile): text = ""
     if text.strip(): return text
+    pdf_err = ""
     if shutil.which("pdftotext"):
         args = ["pdftotext", "-f", str(max(1, page_start))]
         if page_end is not None: args += ["-l", str(page_end)]
         args += ["-layout", path, "-"]
         try:
             proc = subprocess.run(args, capture_output=True, timeout=timeout)
-            if proc.returncode == 0: return proc.stdout.decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError): pass
+            if proc.returncode == 0:
+                out = proc.stdout.decode("utf-8", "replace")
+                if out.strip():
+                    return out
+                text = out
+            else:
+                pdf_err = f"pdftotext rc={proc.returncode}: {proc.stderr.decode('utf-8', 'replace').strip()[:200]}"
+        except (OSError, subprocess.SubprocessError) as exc:
+            pdf_err = f"pdftotext error: {exc}"
+    if not text.strip():
+        if pdf_err:
+            print(f"[vnpt] read_pdf: failed for {path} ({pdf_err})", file=sys.stderr)
+        else:
+            print(f"[vnpt] read_pdf: empty text for {path} (may be scanned PDF — use OCR/view_image)", file=sys.stderr)
     return text
 
 
@@ -590,10 +607,15 @@ def read_docx(path) -> list[str]:
 def read_xml(path, max_items=200) -> list[dict]:
     root = ET.parse(path).getroot()
     result = []
+    total = 0
     for node in root.iter():
-        if node is root or len(result) >= max_items: continue
+        if node is root: continue
+        total += 1
+        if len(result) >= max_items: continue
         result.append({"tag": node.tag.rsplit("}", 1)[-1], "text": (node.text or "").strip(),
                        "attrs": dict(node.attrib)})
+    if total > max_items:
+        print(f"[vnpt] read_xml: truncated at max_items={max_items}", file=sys.stderr)
     return result
 
 
@@ -610,7 +632,9 @@ def search_files(root="/app", contains=None, exts=None, max_hits=40) -> list[dic
                 except OSError: continue
                 if contains.lower() not in text.lower(): continue
             hits.append({"path": path, "name": name, "size": os.path.getsize(path)})
-            if len(hits) >= max_hits: return hits
+            if len(hits) >= max_hits:
+                print(f"[vnpt] search_files: truncated at max_hits={max_hits}", file=sys.stderr)
+                return hits
     return hits
 
 

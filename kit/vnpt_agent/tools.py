@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
 from .context import StateCard
-from .gui import GuiState, execute_gui, read_image_data_url
+from .gui import GuiState, combine_out_err, execute_gui, read_image_data_url
 from .skills import detect_runtime_skills, render_skill_block, select_skills
 from .vision import extract_vision_batch
 
@@ -247,7 +247,7 @@ async def _run_bash(args: dict, ctx: RunCtx) -> ToolResult:
         return ToolResult(guard, ok=False)
     timeout = max(5, min(int(args.get("timeout_sec", 60)), 180))
     rc, out, err = await ctx.exec_fn(str(args["command"]), timeout)
-    return ToolResult((out or err).strip() or f"exit_code={rc}", ok=rc == 0)
+    return ToolResult(combine_out_err(out, err).strip() or f"exit_code={rc}", ok=rc == 0)
 
 
 async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
@@ -297,7 +297,8 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes,'forms':list(dict.fromkeys(forms))[-12:]}))"
     )
     shrunk = ""
-    s_rc, sync_out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
+    sync_warn = ""
+    s_rc, sync_out, s_err = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
     if s_rc == 0 and sync_out.strip():
         payload = json.loads(sync_out.strip().splitlines()[-1])
         ctx.state.writes_2xx = int(payload.get("writes", 0))
@@ -312,7 +313,10 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[-12:]
         err_tail = int(payload.get("err_tail", 0))
         ctx.last_exec_issue = "http>=400" if err_tail > 0 else ""
-    text = "\n".join(part for part in (out.strip(), err.strip()) if part) or f"exit_code={rc}"
+    else:
+        detail = (s_err or sync_out).strip()[:200]
+        sync_warn = f"\n[vnpt] state sync failed (rc={s_rc}): {detail or 'empty output'} — StateCard writes/output may be stale"
+    text = (combine_out_err(out, err).strip() or f"exit_code={rc}") + sync_warn
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 
 
@@ -334,7 +338,7 @@ async def _read_file(args: dict, ctx: RunCtx) -> ToolResult:
             "print('\\n'.join(lines[max(0," + str(start - 1) + "):" + str(end) + "]))"
         )
     rc, out, err = await ctx.exec_fn("python3 -c " + shlex.quote("import sys; sys.path.insert(0,'/tmp'); " + code), 60)
-    return ToolResult((out or err).strip() or f"exit_code={rc}", ok=rc == 0)
+    return ToolResult(combine_out_err(out, err).strip() or f"exit_code={rc}", ok=rc == 0)
 
 
 async def _write_file(args: dict, ctx: RunCtx) -> ToolResult:
@@ -357,7 +361,7 @@ async def _edit_file(args: dict, ctx: RunCtx) -> ToolResult:
     code += "open(p,'w',encoding='utf-8').write(s.replace(" + repr(target) + "," + repr(replacement) + ",1))"
     await ctx.upload_text_fn("/tmp/edittool.py", code)
     rc, out, err = await ctx.exec_fn("python3 /tmp/edittool.py", 30)
-    return ToolResult((out or err).strip() or f"đã sửa {path}", ok=rc == 0)
+    return ToolResult(combine_out_err(out, err).strip() or f"đã sửa {path}", ok=rc == 0)
 
 
 async def _view_image(args: dict, ctx: RunCtx) -> ToolResult:
@@ -490,6 +494,11 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         lines.append(header)
         # explicitly note gui_actions chỉ là thao tác UI, không xác nhận ghi DB
         lines.append("[Ghi chú] gui_actions chỉ là thao tác UI, không xác nhận ghi DB")
+        # [Kế hoạch đã ghim] - truncated to <=1200 chars
+        plan = ctx.state.pinned.get("plan", "")
+        if plan:
+            plan_truncated = plan[:1200] if len(plan) > 1200 else plan
+            lines.append(f"[Kế hoạch đã ghim] {plan_truncated}")
         if summary:
             lines.append(summary)
         # /app/output exact list with sizes and verbatim previews
@@ -511,9 +520,10 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
             lines.append("(không có file)")
         # Concise factual instruction
         lines.append(
-            "đối chiếu nguyên văn tên khóa/giá trị trong /app/output/* và trạng thái ghi thật (UI/DB) "
-            "với đề bài gốc và dữ liệu trước→sau; nếu lệch thì sửa rồi gọi finish() lại, "
-            "nếu đã đúng (hoặc bài chỉ đọc) thì gọi finish() lại để kết thúc"
+            "đối chiếu [Kế hoạch đã ghim] và summary với dữ liệu nguyên văn trong /app/output/* "
+            "cùng trạng thái DB/UI thật (sửa nếu mâu thuẫn, vd. duyệt vs từ chối); "
+            "nếu bài cần ghi mà http_writes_2xx=0 thì kiểm tra lại DB/UI trước; "
+            "nếu đã đúng (hoặc bài chỉ đọc/từ chối không ghi DB) thì gọi finish() lại để kết thúc"
         )
         text = "\n".join(lines)
         return ToolResult(text, ok=True)  # done=False — agent.py:381 automatically sets verify_now = True
