@@ -312,6 +312,14 @@ class VNPTBuilderAgent(BaseAgent):
                 ctx.last_exec_issue = ""
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
+                if model == models.get("pro") and llm.should_hold_pro(route):
+                    cd_until = cooldown_until.get(models["pro"], 0.0)
+                    now = time.monotonic()
+                    if cd_until > now:
+                        cd_wait = min(cd_until - now, max(0.0, ctx.remaining_sec - 60.0))
+                        if cd_wait > 0:
+                            await asyncio.sleep(cd_wait)
+                            ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - (time.monotonic() - started))
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
                 view_messages = [messages[0], messages[1]] + messages[2:]
                 view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
@@ -364,7 +372,8 @@ class VNPTBuilderAgent(BaseAgent):
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason,
                         cooldown_until=cooldown_until, alt_models=models,
-                        allow_flash_on_failover=not is_critical)
+                        allow_flash_on_failover=not is_critical,
+                        hold_pro_on_429=bool(model == models.get("pro") and (route.verify_now or route.repeated_action or route.recent_errors >= 1 or (route.has_gui and route.has_image))))
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
@@ -472,7 +481,7 @@ class VNPTBuilderAgent(BaseAgent):
                     last_tool = fn
                     step_after_ocr = step_after_ocr or result.is_ocr
                     step_after_pin = step_after_pin or result.is_pin
-                    step_has_image = step_has_image or result.is_image or bool(result.image_url)
+                    step_has_image = step_has_image or result.is_image or bool(result.image_url) or (fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 1)
                     escalated = False
                     if fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 2:
                         recent_errors += 1
@@ -487,7 +496,7 @@ class VNPTBuilderAgent(BaseAgent):
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
-                    if actual_model == models["pro"] and result.ok and not escalated:
+                    if actual_model == models["pro"] and result.ok and not escalated and getattr(gui_state, "stuck", 0) < 2:
                         recent_errors = 0
                     if result.done:
                         finished = True

@@ -424,6 +424,7 @@ async def execute_gui(
             native_size = (0, 0)
         image_url, img_info, shown_size = read_image_data_url(raw, grid=True, click_xy=turn_click_xy)
     valid_raw = raw if image_url is not None else None
+    read_error = bool(raw and image_url is None)
 
     sha = hashlib.sha256(valid_raw).hexdigest() if valid_raw else ""
     previous_sha, previous_thumb = state.last_sha, state.last_thumb
@@ -437,6 +438,8 @@ async def execute_gui(
             status = "KHÔNG đổi"
             if mutating and not pure_screenshot:
                 state.stuck += 1
+                status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
+                image_url = None
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck
@@ -465,7 +468,7 @@ async def execute_gui(
         text += f"\nnative={nw}x{nh}"
         if sw and sh and (sw, sh) != (nw, nh):
             text += f" shown={sw}x{sh}"
-    if raw and image_url is None:
+    if read_error:
         text += f"\n[ảnh lỗi: {img_info}]"
     if take_screenshot and not raw:
         text += "\n(không chụp được ảnh mới)"

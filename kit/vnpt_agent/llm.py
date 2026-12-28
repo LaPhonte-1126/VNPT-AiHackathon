@@ -228,6 +228,15 @@ def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
     return ""
 
 
+def should_hold_pro(st: RouteState) -> bool:
+    return bool(
+        st.verify_now
+        or st.repeated_action
+        or st.recent_errors >= 1
+        or (st.has_gui and st.has_image)
+    )
+
+
 def choose_model(
     st: RouteState,
     models: dict[str, str],
@@ -264,6 +273,10 @@ def choose_model(
     # Cross-pool 429 failover: skip a cooling-down chosen model.
     allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec, critical=is_critical_route(st))
     if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
+        if chosen == models.get("pro") and should_hold_pro(st):
+            cd_left = st.cooldown_until[chosen] - time.monotonic()
+            if cd_left <= 45.0 and st.remaining_sec - cd_left >= 60.0:
+                return chosen, effort, reason + " (hold pro)"
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
         if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
             chosen, effort = alt, alt_effort
@@ -290,6 +303,7 @@ async def call_llm(
     cooldown_until: dict[str, float] | None = None,
     alt_models: dict[str, str] | None = None,
     allow_flash_on_failover: bool = True,
+    hold_pro_on_429: bool = False,
 ) -> tuple[Any, str, str, float, bool]:
     """Call the chat completions API with bounded retries and timeout fallback."""
     del route_reason
@@ -429,7 +443,9 @@ async def call_llm(
             if attempt >= 3:
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
-            if attempt < 3 and wait > 10.0 and alt_models:
+            hold_pro = (hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
+                        and wait <= 45.0 and left - wait >= 60.0)
+            if (not hold_pro) and attempt < 3 and wait > 10.0 and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
@@ -437,8 +453,8 @@ async def call_llm(
                     actual_effort = alt_effort
                     continue
             if wait > 0:
-                await asyncio.sleep(min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait)
-            if alt_models:
+                await asyncio.sleep(wait if hold_pro else (min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait))
+            if (not hold_pro) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
                 if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
