@@ -128,28 +128,90 @@ async def extract_vision_batch(
 
     for path in unique:
         if path.lower().endswith(".pdf"):
+            probe_py = (
+                "import json, shutil, subprocess\n"
+                f"p = {path!r}\n"
+                "pages = 20\n"
+                "if shutil.which('pdfinfo'):\n"
+                "  r = subprocess.run(['pdfinfo', p], capture_output=True, text=True, timeout=5)\n"
+                "  for ln in (r.stdout or '').splitlines():\n"
+                "    if ln.startswith('Pages:'):\n"
+                "      v = ln.split(':', 1)[1].strip()\n"
+                "      if v.isdigit(): pages = int(v)\n"
+                "      break\n"
+                "texts = {}\n"
+                "scans = []\n"
+                "has_pdftotext = bool(shutil.which('pdftotext'))\n"
+                "for pg in range(1, min(pages, 20) + 1):\n"
+                "  if has_pdftotext:\n"
+                "    try:\n"
+                "      t = subprocess.run(['pdftotext', '-layout', '-f', str(pg), '-l', str(pg), p, '-'], capture_output=True, text=True, timeout=8)\n"
+                "      txt = (t.stdout or '').strip()\n"
+                "      if t.returncode == 0 and len(''.join(txt.split())) >= 100 and txt.count('\\ufffd') <= 3:\n"
+                "        texts[str(pg)] = txt\n"
+                "        continue\n"
+                "    except Exception:\n"
+                "      pass\n"
+                "  scans.append(pg)\n"
+                "print(json.dumps({'total_pages': pages, 'texts': texts, 'scans': scans}, ensure_ascii=False))\n"
+            )
+            text_pages: dict[str, str] = {}
+            scan_pages: list[int] | None = None
+            total_pages = 0
+            try:
+                prc, pout, _ = await exec_fn("python3 -c " + shlex.quote(probe_py), 35)
+                if prc == 0 and pout.strip():
+                    pinfo = json.loads(pout.strip().splitlines()[-1])
+                    total_pages = int(pinfo.get("total_pages") or 0)
+                    text_pages = dict(pinfo.get("texts") or {})
+                    scan_pages = [int(x) for x in (pinfo.get("scans") or [])]
+            except (OSError, ValueError, json.JSONDecodeError, asyncio.TimeoutError):
+                scan_pages = None
+            if total_pages > 20:
+                pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(path)} có {total_pages} trang (>20); đã xử lý trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
+            if scan_pages is not None and not scan_pages:
+                for pg_k in sorted(text_pages, key=lambda x: int(x)):
+                    items.append((path, int(pg_k), text_pages[pg_k], "text"))
+                continue
+            page_map: dict[int, tuple[str, str]] = {int(pg_k): (txt, "text") for pg_k, txt in text_pages.items()}
             dpi = 220 if high_precision else 150
             work = "/tmp/vnpt_ocr_pdf_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(path))[:40]
             prefix = work + "/p"
+            f_start = min(scan_pages) if scan_pages else 1
+            f_end = max(scan_pages) if scan_pages else 21
             cmd = (
-                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f 1 -l 21 "
+                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f {f_start} -l {f_end} "
                 f"{shlex.quote(path)} {shlex.quote(prefix)} && ls -1 {shlex.quote(prefix)}* 2>/dev/null"
             )
             try:
                 rc, out, err = await exec_fn(cmd, 35)
             except (OSError, ValueError, asyncio.TimeoutError) as exc:
-                items.append((path, 1, "", f"Lỗi render PDF: {exc}"))
+                for pg in sorted(page_map):
+                    items.append((path, pg, page_map[pg][0], "text"))
+                items.append((path, f_start, "", f"Lỗi render PDF: {exc}"))
                 continue
             if rc != 0:
-                items.append((path, 1, "", f"Lỗi render PDF rc={rc}: {(err or out)[:300]}"))
+                for pg in sorted(page_map):
+                    items.append((path, pg, page_map[pg][0], "text"))
+                items.append((path, f_start, "", f"Lỗi render PDF rc={rc}: {(err or out)[:300]}"))
                 continue
             rendered = [line.strip() for line in out.splitlines()
                         if line.strip().lower().endswith((".png", ".jpg", ".jpeg"))]
             rendered.sort(key=lambda value: int(m.group(1)) if (m := re.search(r"-(\d+)\.(?:png|jpe?g)$", value)) else 0)
-            if len(rendered) > 20:
+            if scan_pages is None and len(rendered) > 20:
                 pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(path)} có >20 trang; đã render trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
-            for page, image_path in enumerate(rendered[:20], 1):
-                items.append((path, page, image_path, "image"))
+            scan_set = set(scan_pages) if scan_pages is not None else None
+            for idx_r, image_path in enumerate(rendered):
+                m_pg = re.search(r"-(\d+)\.(?:png|jpe?g)$", image_path)
+                pg_num = int(m_pg.group(1)) if m_pg else (f_start + idx_r)
+                if pg_num > 20:
+                    continue
+                if scan_set is not None and pg_num not in scan_set:
+                    continue
+                page_map[pg_num] = (image_path, "image")
+            for pg_num in sorted(page_map):
+                val, kind = page_map[pg_num]
+                items.append((path, pg_num, val, kind))
         else:
             items.append((path, None, path, "image"))
 
@@ -245,7 +307,7 @@ async def extract_vision_batch(
                     await pacer.acquire(chunk_model, pass1_est, remaining_sec=rem(), role=_model_role(chunk_model, models))
                     extra_kw = {"reasoning_effort": "low"} if (pro and chunk_model == pro) else {}
                     response = await asyncio.wait_for(
-                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}], **extra_kw),
+                        client.chat.completions.create(model=chunk_model, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": content}], **extra_kw),
                         timeout=min(45.0, max(5.0, rem())),
                     )
                     response_text = (response.choices[0].message.content or "") if response.choices else ""
@@ -303,7 +365,7 @@ async def extract_vision_batch(
                     try:
                         await pacer.acquire(pro, pass1_est, remaining_sec=rem(), role=_model_role(pro, models))
                         response = await asyncio.wait_for(
-                            client.chat.completions.create(model=pro, messages=[{"role": "user", "content": content}]),
+                            client.chat.completions.create(model=pro, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": content}]),
                             timeout=min(45.0, max(5.0, rem())),
                         )
                         parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
@@ -336,7 +398,7 @@ async def extract_vision_batch(
                 try:
                     await pacer.acquire(chunk_model, 1500, remaining_sec=rem(), role=_model_role(chunk_model, models))
                     response = await asyncio.wait_for(
-                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
+                        client.chat.completions.create(model=chunk_model, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": single}]),
                         timeout=min(45.0, max(5.0, rem())),
                     )
                     parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
@@ -405,6 +467,8 @@ async def extract_vision_batch(
                             client.chat.completions.create(
                                 model=pro,
                                 reasoning_effort="low",
+                                temperature=0.0,
+                                max_tokens=3072,
                                 messages=[{"role": "user", "content": content_msgs}],
                             ),
                             timeout=min(45.0, max(5.0, rem())),
@@ -440,8 +504,14 @@ async def extract_vision_batch(
             "page_models": page_models,
         }
 
-    chunks = [items[start:start + pack_size] for start in range(0, len(items), pack_size)]
-    chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks])
+    text_items = [(src, pg, val) for src, pg, val, kind in items if kind == "text"]
+    image_items = [(src, pg, val, kind) for src, pg, val, kind in items if kind == "image"]
+    chunks = [image_items[start:start + pack_size] for start in range(0, len(image_items), pack_size)]
+    chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks]) if chunks else []
+
+    out_records: list[tuple[str, int, str, str, str]] = []
+    for src, pg, txt in text_items:
+        out_records.append((src, pg or 1, txt, "pdftotext", "pdftotext"))
 
     for result in chunk_results:
         if result is None:
@@ -460,12 +530,7 @@ async def extract_vision_batch(
 
         for i, (source, page, image_path, raw) in enumerate(valid):
             text = texts[i]
-            segments[(source, page)] = text
-            slug = _slug(source)
             page_number = page or 1
-            ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
-            await upload_text_fn(ocr_path, text)
-            ocr_paths.append(ocr_path)
             pm = page_models[i] if i < len(page_models) else chunk_model
             pm = pm or chunk_model
             if pm == pro and pro:
@@ -474,20 +539,33 @@ async def extract_vision_batch(
                 tier = "v-flash"
             else:
                 tier = "v-swift"
-            record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
-                      "kind": "ocr", "tier": tier, "chars": len(text)}
-            index["by_ocr_path"][ocr_path] = record
-            index["by_source"].setdefault(source, []).append({
-                "page": page, "ocr_path": ocr_path, "label": record["label"],
-                "kind": "ocr", "tier": tier, "chars": len(text),
-            })
-            blocks.append(f"=== {record['label']} ===\n{text}")
+            out_records.append((source, page_number, text, "ocr", tier))
+
+    order_map = {src: idx for idx, src in enumerate(unique)}
+    out_records.sort(key=lambda rec: (order_map.get(rec[0], 999), rec[1]))
+    for source, page_number, text, rec_kind, tier in out_records:
+        segments[(source, page_number)] = text
+        slug = _slug(source)
+        ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
+        await upload_text_fn(ocr_path, text)
+        ocr_paths.append(ocr_path)
+        label = f"{source} p{page_number}" if (source.lower().endswith(".pdf") or page_number > 1) else source
+        record = {"source_path": source, "page": page_number, "label": label,
+                  "kind": rec_kind, "tier": tier, "chars": len(text)}
+        index["by_ocr_path"][ocr_path] = record
+        index["by_source"].setdefault(source, []).append({
+            "page": page_number, "ocr_path": ocr_path, "label": record["label"],
+            "kind": rec_kind, "tier": tier, "chars": len(text),
+        })
+        blocks.append(f"=== {record['label']} ({tier}) ===\n{text}")
+    ok_count += len(text_items)
 
     try:
         await upload_text_fn("/tmp/work/ocr/index.json", json.dumps(index, ensure_ascii=False, indent=2))
     except (OSError, ValueError):
         pass
-    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}]"
+    text_note = f", pdftotext={len(text_items)}" if text_items else ""
+    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}{text_note}, err_429={err_429_count}]"
     if pdf_notices:
         _summary = " ".join(pdf_notices) + " " + _summary
     return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths

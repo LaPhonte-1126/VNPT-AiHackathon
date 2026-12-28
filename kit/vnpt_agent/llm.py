@@ -172,16 +172,23 @@ class RouteState:
     has_gui: bool = False
 
 
+def _effective_cooldown_left(model: str, cooldown_until: dict[str, float] | None) -> float:
+    now = time.monotonic()
+    local_cd = (cooldown_until.get(model, 0.0) - now) if cooldown_until else 0.0
+    shared_cd = pacer.cooldown_left(model)
+    return max(0.0, local_cd, shared_cd)
+
+
 def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None, *, remaining_sec: float = 300.0, allow_flash: bool = True) -> tuple[str, str]:
     """Cross-pool alternate for 429 failover: pro<->swift<->flash, skipping cooling-down models."""
+    del remaining_sec
     role = _model_role(selected, models)
     order = {"pro": ("swift", "flash"), "swift": ("pro", "flash"), "flash": ("swift", "pro")}.get(role, ())
-    now = time.monotonic()
     for alt_role in order:
         if alt_role == "flash" and not allow_flash:
             continue
         alt = models.get(alt_role, "")
-        if alt and alt != selected and (not cooldown_until or cooldown_until.get(alt, 0.0) <= now):
+        if alt and alt != selected and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
             return alt, "low" if alt_role == "pro" else ""
     return "", ""
 
@@ -204,11 +211,8 @@ def is_critical_route(st: RouteState) -> bool:
 def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float = 300.0, *, critical: bool = False) -> bool:
     if critical:
         return False
-    if not cooldown_until:
-        return False
-    now = time.monotonic()
-    pro_cd = cooldown_until.get(models.get("pro", ""), 0.0) - now
-    swift_cd = cooldown_until.get(models.get("swift", ""), 0.0) - now
+    pro_cd = _effective_cooldown_left(models.get("pro", ""), cooldown_until)
+    swift_cd = _effective_cooldown_left(models.get("swift", ""), cooldown_until)
     return pro_cd > 10.0 and swift_cd > 10.0
 
 
@@ -277,13 +281,13 @@ def choose_model(
             reason = "vision pro-turn cap reached"
     # Cross-pool 429 failover: skip a cooling-down chosen model.
     allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec, critical=is_critical_route(st))
-    if st.cooldown_until and st.cooldown_until.get(chosen, 0.0) > time.monotonic():
+    cd_left = _effective_cooldown_left(chosen, st.cooldown_until)
+    if cd_left > 0.0:
         if chosen == models.get("pro") and should_hold_pro(st):
-            cd_left = st.cooldown_until[chosen] - time.monotonic()
             if cd_left <= 45.0 and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
-        if alt and (not st.cooldown_until or st.cooldown_until.get(alt, 0.0) <= time.monotonic()):
+        if alt and _effective_cooldown_left(alt, st.cooldown_until) <= 0.0:
             chosen, effort = alt, alt_effort
             reason += " (429 failover)"
     return chosen, effort, reason
@@ -453,7 +457,7 @@ async def call_llm(
             if (not hold_pro) and attempt < 3 and wait > 10.0 and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                     actual_model = alt
                     actual_effort = alt_effort
                     continue
@@ -462,7 +466,7 @@ async def call_llm(
             if (not hold_pro) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                     actual_model = alt
                     actual_effort = alt_effort
 

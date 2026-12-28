@@ -21,7 +21,7 @@ def main() -> None:
             sid = s.get("step_id")
             mn = (s.get("model_name") or "").split("/")[-1]
             pt = (s.get("metrics") or {}).get("prompt_tokens") or 0
-            tcs = [(tc.get("function_name"), str(tc.get("arguments", ""))[:100]) for tc in s.get("tool_calls", [])]
+            tcs = [((tc.get("function_name") or tc.get("name")), str(tc.get("arguments", ""))[:100]) for tc in s.get("tool_calls", [])]
             obs = [str(o.get("content", "")).replace("\n", " ")[:95] for o in (s.get("observation") or {}).get("results", [])]
             print(f"  S{sid} [{mn} pt={pt}]: {tcs} -> {obs}")
 

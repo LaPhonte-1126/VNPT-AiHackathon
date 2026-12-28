@@ -115,7 +115,16 @@ def _copy_messages(messages: list[dict]) -> list[dict]:
         if isinstance(item.get("content"), list):
             item["content"] = [dict(p) if isinstance(p, dict) else p for p in item["content"]]
         if isinstance(item.get("tool_calls"), list):
-            item["tool_calls"] = [dict(c) if isinstance(c, dict) else c for c in item["tool_calls"]]
+            new_calls = []
+            for c in item["tool_calls"]:
+                if isinstance(c, dict):
+                    nc = dict(c)
+                    if isinstance(nc.get("function"), dict):
+                        nc["function"] = dict(nc["function"])
+                    new_calls.append(nc)
+                else:
+                    new_calls.append(c)
+            item["tool_calls"] = new_calls
         copied.append(item)
     return copied
 
@@ -130,7 +139,7 @@ def _content_text(message: dict) -> str:
     return ""
 
 
-def _strip_old_images_keep_recent(messages: list[dict], keep: int = 2) -> int:
+def _strip_old_images_keep_recent(messages: list[dict], keep: int = 1) -> int:
     positions = []
     for message in messages:
         content = message.get("content")
@@ -155,6 +164,28 @@ def _compact_json(value: Any, limit: int = 300) -> str:
     except (TypeError, ValueError):
         text = str(value)
     return text if len(text) <= limit else text[:limit] + "..."
+
+
+def _shrink_tool_call_args(raw_args: str, cap: int = 320) -> str:
+    """Keep valid JSON while shrinking huge historical assistant tool_call payloads."""
+    if len(raw_args) <= cap + 80:
+        return raw_args
+    marker = "\n...[đã rút gọn]...\n"
+    head = cap // 2
+    tail = max(16, cap - head - len(marker))
+    try:
+        parsed = json.loads(raw_args)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw_args[:head] + marker + raw_args[-tail:]
+    if not isinstance(parsed, dict):
+        return raw_args
+    slim: dict[str, Any] = {}
+    for k, v in parsed.items():
+        if isinstance(v, str) and len(v) > cap:
+            slim[k] = v[:head] + marker + v[-tail:]
+        else:
+            slim[k] = v
+    return json.dumps(slim, ensure_ascii=False)
 
 
 def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
@@ -246,6 +277,7 @@ def compact_messages(
         "compacted_tokens": 0,
         "stripped_images": _strip_old_images_keep_recent(result),
         "truncated_tool_outputs": 0,
+        "shrunk_tool_args": 0,
         "dropped_messages": 0,
         "dropped_turns": 0,
         "dropped_preview": "",
@@ -290,6 +322,24 @@ def compact_messages(
         if keep > 0:
             for turn in turns[-keep:]:
                 protected.update(turn)
+        recent_two = set()
+        for turn in turns[-2:]:
+            recent_two.update(turn)
+        for index, message in enumerate(result):
+            if index in base_protected or index in recent_two or message.get("role") != "assistant":
+                continue
+            tcs = message.get("tool_calls")
+            if not isinstance(tcs, list):
+                continue
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn_obj = tc.get("function")
+                if isinstance(fn_obj, dict) and isinstance(fn_obj.get("arguments"), str) and len(fn_obj["arguments"]) > 400:
+                    shrunk = _shrink_tool_call_args(fn_obj["arguments"], cap=320)
+                    if shrunk != fn_obj["arguments"]:
+                        fn_obj["arguments"] = shrunk
+                        stats["shrunk_tool_args"] = int(stats["shrunk_tool_args"]) + 1
         if estimate_tokens(result, tools) > max_tokens:
             for index, message in enumerate(result):
                 if index in protected or message.get("role") != "tool":

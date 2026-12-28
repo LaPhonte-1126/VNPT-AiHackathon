@@ -129,6 +129,50 @@ def compute_thumb_diff(raw_a: bytes | None, raw_b: bytes | None) -> float | None
         return None
 
 
+_GUI_API_KEY_ALIASES: dict[str, str] = {
+    "return": "enter",
+    "kp_enter": "enter",
+    "escape": "esc",
+    "page_down": "pagedown",
+    "pgdn": "pagedown",
+    "next": "pagedown",
+    "page_up": "pageup",
+    "pgup": "pageup",
+    "prior": "pageup",
+    "control": "ctrl",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "minus": "-",
+    "plus": "=",
+    "equal": "=",
+    "equals": "=",
+}
+
+_X11_KEY_ALIASES: dict[str, str] = {
+    "enter": "Return",
+    "return": "Return",
+    "kp_enter": "Return",
+    "esc": "Escape",
+    "escape": "Escape",
+    "pagedown": "Page_Down",
+    "page_down": "Page_Down",
+    "pgdn": "Page_Down",
+    "pageup": "Page_Up",
+    "page_up": "Page_Up",
+    "pgup": "Page_Up",
+    "backspace": "BackSpace",
+    "delete": "Delete",
+    "del": "Delete",
+    "tab": "Tab",
+    "space": "space",
+    "control": "ctrl",
+}
+
+
 def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
     raw = args.get("actions")
     if isinstance(raw, list):
@@ -179,7 +223,7 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
                 return [], "scroll cần dy là số nguyên"
             if dy == 0:
                 return [], "scroll bị từ chối: dy == 0"
-            action["dy"] = dy
+            action["dy"] = max(-10, min(10, dy))
         if kind in ("click", "double_click", "triple_click", "move", "drag", "scroll"):
             x = _int_coord(action.get("x", 0))
             y = _int_coord(action.get("y", 0))
@@ -201,6 +245,7 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
             for key in keys:
                 if key.strip().lower() in blocked:
                     return [], f"phím bị chặn: {key}"
+            action["keys"] = [_GUI_API_KEY_ALIASES.get(k.strip().lower(), k) for k in keys]
         result.append(action)
     return (result, None) if result else ([], "actions rỗng")
 
@@ -212,7 +257,7 @@ def _api_payload(action: dict) -> list[dict]:
                 {"type": "key", "keys": ["ctrl", "a"]}]
     if kind in ("click", "double_click", "move"):
         payload = {"type": kind, "x": int(action.get("x", 0)), "y": int(action.get("y", 0))}
-        if kind != "move":
+        if kind == "click":
             payload["button"] = str(action.get("button") or "left")
         return [payload]
     if kind == "drag":
@@ -222,7 +267,9 @@ def _api_payload(action: dict) -> list[dict]:
     if kind == "type":
         return [{"type": "type", "text": str(action.get("text", ""))}]
     if kind == "key":
-        return [{"type": "key", "keys": action.get("keys") or []}]
+        raw_keys = action.get("keys") or []
+        norm_keys = [_GUI_API_KEY_ALIASES.get(str(k).strip().lower(), str(k)) for k in raw_keys if str(k).strip()]
+        return [{"type": "key", "keys": norm_keys}]
     if kind == "scroll":
         return [{"type": "scroll", "x": int(action.get("x", 0)), "y": int(action.get("y", 0)), "dy": int(action["dy"])}]
     if kind == "wait":
@@ -300,112 +347,138 @@ async def execute_gui(
     capture_ok = False
     turn_click_xy: tuple[int, int] | None = None
 
-    for idx, action in enumerate(actions):
-        if action["type"] == "scroll_stitch":
-            for _ in range(max(1, min(int(action.get("max_scrolls", 3)), 4))):
-                scroll = {"type": "scroll", "x": int(action.get("x", 640)), "y": int(action.get("y", 360)),
-                          "dy": int(action.get("dy", -8) or -8)}
-                if backend == "gui_api":
-                    rc, out, err = await exec_fn(_api_script(_api_payload(scroll), True), 45)
-                    read_path = "/tmp/gui_shot.png"
-                else:
-                    dy = int(scroll["dy"])
-                    btn = "4" if dy > 0 else "5"
-                    cmd = f"DISPLAY={display} xdotool mousemove {scroll['x']} {scroll['y']} click --repeat {max(1, min(abs(dy), 10))} {btn} && sleep 0.15 && DISPLAY={display} import -window root /tmp/x11_shot.png"
-                    rc, out, err = await exec_fn(cmd, 45)
-                    read_path = "/tmp/x11_shot.png"
-                if rc == 0:
-                    outputs.append(out)
-                    result = upload_or_read_fn(read_path)
-                    raw = await result if hasattr(result, "__await__") else result
-                    if raw:
-                        frames.append(raw)
-                else:
-                    ok = False
-                    outputs.append(combine_out_err(out, err))
-            stitched, stitch_ok = stitch_scroll_frames(frames, 2160)
-            if stitch_ok:
-                url = "data:image/png;base64," + base64.b64encode(stitched).decode("ascii")
-                return f"scroll_stitch OK ({len(frames)} khung)", url, True, ok
-            return "scroll_stitch lỗi: không chụp được khung hình.", None, False, False
-
-        if backend == "gui_api":
-            want_shot = take_screenshot and (action["type"] == "screenshot" or not pure_screenshot)
-            rc, out, err = await exec_fn(_api_script(_api_payload(action), want_shot), 45)
-            if want_shot:
-                capture_ok = rc == 0
-        else:
-            kind = action["type"]
-            cmd_items = []
-            pre_error = None
-            if kind in ("click", "double_click", "triple_click", "move"):
-                x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                cmd_items.append(f"xdotool mousemove {x} {y}")
-                if kind in ("click", "double_click"):
-                    btn = {"left": "1", "middle": "2", "right": "3"}.get(
-                        str(action.get("button", "left")).strip().lower(), "1")
-                    repeat = "--repeat 2 " if kind == "double_click" else ""
-                    cmd_items.append(f"xdotool click {repeat}{btn}")
-                elif kind == "triple_click":
-                    cmd_items.append("xdotool click 1 key ctrl+a")
-            elif kind == "drag":
-                tx, ty = action.get("to_x"), action.get("to_y")
-                if tx is None or ty is None:
-                    pre_error = "drag thiếu tọa độ đích hợp lệ (to_x, to_y)"
-                else:
-                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
-                    cmd_items.append(f"xdotool mousemove {x} {y} mousedown 1")
-                    cmd_items.append("sleep 0.08")
-                    cmd_items.append(f"xdotool mousemove {int(tx)} {int(ty)}")
-                    cmd_items.append("sleep 0.08")
-                    cmd_items.append("xdotool mouseup 1")
-            elif kind == "type":
-                cmd_items.append(f"xdotool type --delay 20 -- {shlex.quote(str(action.get('text', '')))}")
-            elif kind == "key":
-                keys = action.get("keys") or []
-                if keys:
-                    cmd_items.append("xdotool key -- " + shlex.quote("+".join(keys)))
-            elif kind == "scroll":
-                dy = int(action["dy"])
-                btn = "4" if dy > 0 else "5"
-                cmd_items.append(f"xdotool mousemove {int(action.get('x', 0))} {int(action.get('y', 0))}")
-                cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dy), 20))} {btn}")
-            elif kind == "wait":
-                if action.get("seconds") is not None:
-                    xsec = action.get("seconds")
-                else:
-                    try:
-                        xsec = float(action.get("ms", 350)) / 1000.0
-                    except (TypeError, ValueError):
-                        xsec = 0.35
-                try:
-                    xsec = float(xsec)
-                except (TypeError, ValueError):
-                    xsec = 0.35
-                cmd_items.append(f"sleep {max(0.05, min(xsec, 20.0))}")
-            is_last = idx == len(actions) - 1
-            if take_screenshot and is_last:
-                cmd_items.append("rm -f /tmp/x11_shot.png")
-                cmd_items.append("sleep 0.3")
-                cmd_items.append("import -window root /tmp/x11_shot.png")
-            if pre_error:
-                rc, out, err = 1, "", pre_error
-            else:
-                cmd = " && ".join(("DISPLAY=" + display + " " + c) if not c.startswith("sleep ") else c for c in cmd_items)
-                rc, out, err = await exec_fn(cmd or "true", 45)
-            if take_screenshot and is_last:
-                capture_ok = rc == 0
+    has_stitch = any(a["type"] == "scroll_stitch" for a in actions)
+    if backend == "gui_api" and not has_stitch:
+        payloads: list[dict] = []
+        for action in actions:
+            if action["type"] == "screenshot":
+                continue
+            payloads.extend(_api_payload(action))
+        want_shot = take_screenshot or pure_screenshot
+        timeout = min(60, 35 + 3 * len(payloads))
+        rc, out, err = await exec_fn(_api_script(payloads, want_shot), timeout)
+        if want_shot:
+            capture_ok = rc == 0
         if rc == 0:
             outputs.append(out)
-            if not pure_screenshot and action["type"] in ("click", "double_click", "triple_click", "move", "drag"):
-                tx, ty = (action.get("to_x"), action.get("to_y")) if action["type"] == "drag" else (None, None)
-                if tx is not None and ty is not None:
-                    turn_click_xy = (int(tx), int(ty))
-                elif action.get("x") is not None and action.get("y") is not None:
-                    turn_click_xy = (int(action["x"]), int(action["y"]))
+            if not pure_screenshot:
+                for action in actions:
+                    if action["type"] in ("click", "double_click", "triple_click", "move", "drag"):
+                        tx, ty = (action.get("to_x"), action.get("to_y")) if action["type"] == "drag" else (None, None)
+                        if tx is not None and ty is not None:
+                            turn_click_xy = (int(tx), int(ty))
+                        elif action.get("x") is not None and action.get("y") is not None:
+                            turn_click_xy = (int(action["x"]), int(action["y"]))
         else:
             ok = False
             outputs.append(combine_out_err(out, err))
+    else:
+        for idx, action in enumerate(actions):
+            if action["type"] == "scroll_stitch":
+                for _ in range(max(1, min(int(action.get("max_scrolls", 3)), 4))):
+                    scroll = {"type": "scroll", "x": int(action.get("x", 640)), "y": int(action.get("y", 360)),
+                              "dy": int(action.get("dy", -8) or -8)}
+                    if backend == "gui_api":
+                        rc, out, err = await exec_fn(_api_script(_api_payload(scroll), True), 45)
+                        read_path = "/tmp/gui_shot.png"
+                    else:
+                        dy = int(scroll["dy"])
+                        btn = "4" if dy > 0 else "5"
+                        cmd = f"DISPLAY={display} xdotool mousemove {scroll['x']} {scroll['y']} click --repeat {max(1, min(abs(dy), 10))} {btn} && sleep 0.15 && DISPLAY={display} import -window root /tmp/x11_shot.png"
+                        rc, out, err = await exec_fn(cmd, 45)
+                        read_path = "/tmp/x11_shot.png"
+                    if rc == 0:
+                        outputs.append(out)
+                        result = upload_or_read_fn(read_path)
+                        raw = await result if hasattr(result, "__await__") else result
+                        if raw:
+                            frames.append(raw)
+                    else:
+                        ok = False
+                        outputs.append(combine_out_err(out, err))
+                stitched, stitch_ok = stitch_scroll_frames(frames, 2160)
+                if stitch_ok:
+                    url = "data:image/png;base64," + base64.b64encode(stitched).decode("ascii")
+                    return f"scroll_stitch OK ({len(frames)} khung)", url, True, ok
+                return "scroll_stitch lỗi: không chụp được khung hình.", None, False, False
+
+            if backend == "gui_api":
+                want_shot = take_screenshot and (action["type"] == "screenshot" or not pure_screenshot)
+                rc, out, err = await exec_fn(_api_script(_api_payload(action), want_shot), 45)
+                if want_shot:
+                    capture_ok = rc == 0
+            else:
+                kind = action["type"]
+                cmd_items = []
+                pre_error = None
+                if kind in ("click", "double_click", "triple_click", "move"):
+                    x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                    cmd_items.append(f"xdotool mousemove {x} {y}")
+                    if kind in ("click", "double_click"):
+                        btn = {"left": "1", "middle": "2", "right": "3"}.get(
+                            str(action.get("button", "left")).strip().lower(), "1")
+                        repeat = "--repeat 2 " if kind == "double_click" else ""
+                        cmd_items.append(f"xdotool click {repeat}{btn}")
+                    elif kind == "triple_click":
+                        cmd_items.append("xdotool click 1 key ctrl+a")
+                elif kind == "drag":
+                    tx, ty = action.get("to_x"), action.get("to_y")
+                    if tx is None or ty is None:
+                        pre_error = "drag thiếu tọa độ đích hợp lệ (to_x, to_y)"
+                    else:
+                        x, y = int(action.get("x", 0)), int(action.get("y", 0))
+                        cmd_items.append(f"xdotool mousemove {x} {y} mousedown 1")
+                        cmd_items.append("sleep 0.08")
+                        cmd_items.append(f"xdotool mousemove {int(tx)} {int(ty)}")
+                        cmd_items.append("sleep 0.08")
+                        cmd_items.append("xdotool mouseup 1")
+                elif kind == "type":
+                    cmd_items.append(f"xdotool type --delay 20 -- {shlex.quote(str(action.get('text', '')))}")
+                elif kind == "key":
+                    keys = [_X11_KEY_ALIASES.get(str(k).strip().lower(), str(k)) for k in (action.get("keys") or []) if str(k).strip()]
+                    if keys:
+                        cmd_items.append("xdotool key -- " + shlex.quote("+".join(keys)))
+                elif kind == "scroll":
+                    dy = int(action["dy"])
+                    btn = "4" if dy > 0 else "5"
+                    cmd_items.append(f"xdotool mousemove {int(action.get('x', 0))} {int(action.get('y', 0))}")
+                    cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dy), 20))} {btn}")
+                elif kind == "wait":
+                    if action.get("seconds") is not None:
+                        xsec = action.get("seconds")
+                    else:
+                        try:
+                            xsec = float(action.get("ms", 350)) / 1000.0
+                        except (TypeError, ValueError):
+                            xsec = 0.35
+                    try:
+                        xsec = float(xsec)
+                    except (TypeError, ValueError):
+                        xsec = 0.35
+                    cmd_items.append(f"sleep {max(0.05, min(xsec, 20.0))}")
+                is_last = idx == len(actions) - 1
+                if take_screenshot and is_last:
+                    cmd_items.append("rm -f /tmp/x11_shot.png")
+                    cmd_items.append("sleep 0.3")
+                    cmd_items.append("import -window root /tmp/x11_shot.png")
+                if pre_error:
+                    rc, out, err = 1, "", pre_error
+                else:
+                    cmd = " && ".join(("DISPLAY=" + display + " " + c) if not c.startswith("sleep ") else c for c in cmd_items)
+                    rc, out, err = await exec_fn(cmd or "true", 45)
+                if take_screenshot and is_last:
+                    capture_ok = rc == 0
+            if rc == 0:
+                outputs.append(out)
+                if not pure_screenshot and action["type"] in ("click", "double_click", "triple_click", "move", "drag"):
+                    tx, ty = (action.get("to_x"), action.get("to_y")) if action["type"] == "drag" else (None, None)
+                    if tx is not None and ty is not None:
+                        turn_click_xy = (int(tx), int(ty))
+                    elif action.get("x") is not None and action.get("y") is not None:
+                        turn_click_xy = (int(action["x"]), int(action["y"]))
+            else:
+                ok = False
+                outputs.append(combine_out_err(out, err))
 
     raw = None
     if take_screenshot and capture_ok:
@@ -460,6 +533,11 @@ async def execute_gui(
         text = (text + "\n" if text else "") + status
     if state.stuck:
         text += f"\nstuck={state.stuck}"
+    if state.stuck >= 2:
+        text += (
+            f"\n[CẢNH BÁO GUI KẸT stuck={state.stuck}]: Màn hình không đổi — "
+            "đọc lại lưới 100px + tâm đỏ, đổi sang Ctrl+F / Tab / Enter / scroll thay vì lặp tọa độ cũ."
+        )
     if diff is not None:
         text += f"\ndiff={diff:.2f}%"
     nw, nh = native_size

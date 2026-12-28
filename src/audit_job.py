@@ -65,7 +65,7 @@ def audit_job(job_name: str) -> None:
             steps = len(st)
             for s in st:
                 for tc in s.get("tool_calls") or []:
-                    if tc.get("function_name") == "finish":
+                    if (tc.get("function_name") or tc.get("name")) == "finish":
                         fin = True
                 obs = s.get("observation") or {}
                 for res in obs.get("results") or []:

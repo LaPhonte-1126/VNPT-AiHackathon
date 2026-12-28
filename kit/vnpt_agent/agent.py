@@ -273,7 +273,7 @@ class VNPTBuilderAgent(BaseAgent):
         last_tool = ""
         last_summary_sig = ""
         verify_now = False
-        cooldown_until: dict[str, float] = {}
+        cooldown_until = llm.pacer.cooldown_until
         wrapup_warned = False
 
         def _record_step(msg: str) -> None:
@@ -322,8 +322,8 @@ class VNPTBuilderAgent(BaseAgent):
                             ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - (time.monotonic() - started))
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
                 view_messages = [messages[0], messages[1]] + messages[2:]
-                view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
-                                                         keep_recent_turns=6, tools=tool_schemas)
+                view_messages, cstats = compact_messages(view_messages, max_tokens=12500,
+                                                         keep_recent_turns=5, tools=tool_schemas)
                 state.step = step
                 state.remaining_sec = int(ctx.remaining_sec)
                 state.has_web_or_gui = bool(has_web or gui_backend)
@@ -356,7 +356,7 @@ class VNPTBuilderAgent(BaseAgent):
                     if saw_429:
                         ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     if summary_text:
-                        view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})
+                        state_card["content"] += "\n\n[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text
                         ctx.last_prompt_tokens += s_pt
                         ctx.last_completion_tokens += s_ct
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
@@ -496,7 +496,7 @@ class VNPTBuilderAgent(BaseAgent):
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
-                    if actual_model == models["pro"] and result.ok and not escalated and getattr(gui_state, "stuck", 0) < 2:
+                    if result.ok and not escalated and getattr(gui_state, "stuck", 0) < 2:
                         recent_errors = 0
                     if result.done:
                         finished = True

@@ -263,9 +263,14 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
     if guard:
         return ToolResult(guard, ok=False)
     code = str(args["code"])
+    try:
+        ast.parse(code, filename="/tmp/solve.py")
+    except SyntaxError as exc:
+        line_txt = (exc.text or "").strip()[:120]
+        detail = f" (`{line_txt}`)" if line_txt else ""
+        return ToolResult(f"SyntaxError dòng {exc.lineno}, cột {exc.offset}: {exc.msg}{detail}", ok=False)
     await ctx.upload_text_fn("/tmp/solve.py", "import sys\nsys.path.insert(0, '/tmp')\n" + code)
     timeout = max(5, min(int(args.get("timeout_sec", 45)), 180))
-    rc, out, err = await ctx.exec_fn("python3 /tmp/solve.py", timeout)
     sync_code = (
         "import json,glob,os,urllib.parse\n"
         "n=0; endpoints=[]; prev_total=" + str(ctx.last_writes_total) + "\n"
@@ -304,26 +309,39 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
         " except OSError: pass\n"
         "print(json.dumps({'writes':n,'total':total,'err_tail':err_tail,'endpoints':list(dict.fromkeys(endpoints)),'output':outs,'sizes':sizes,'forms':list(dict.fromkeys(forms))[-12:]}))"
     )
-    shrunk = ""
+    sentinel = "___VNPT_SYNC_META___"
+    combined_cmd = (
+        f"python3 /tmp/solve.py; __rc=$?; "
+        f"printf '\\n{sentinel}\\n'; "
+        f"python3 -c {shlex.quote(sync_code)}; "
+        "exit \"$__rc\""
+    )
+    rc, out, err = await ctx.exec_fn(combined_cmd, timeout)
+    sync_raw = ""
+    if f"\n{sentinel}\n" in out:
+        out, sync_raw = out.rsplit(f"\n{sentinel}\n", 1)
+    elif sentinel in out:
+        out, sync_raw = out.rsplit(sentinel, 1)
     sync_warn = ""
-    s_rc, sync_out, s_err = await ctx.exec_fn("python3 -c " + shlex.quote(sync_code), 15)
-    if s_rc == 0 and sync_out.strip():
-        payload = json.loads(sync_out.strip().splitlines()[-1])
-        ctx.state.writes_2xx = int(payload.get("writes", 0))
-        ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
-        ctx.state.output_files = sorted(payload.get("output", []))
-        sizes = payload.get("sizes", {})
-        if not isinstance(sizes, dict):
-            sizes = {}
-        sizes = {str(k): int(v) for k, v in sizes.items()}
-        ctx.state.output_sizes = sizes
-        ctx.last_writes_total = int(payload.get("total", 0))
-        ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[-12:]
-        err_tail = int(payload.get("err_tail", 0))
-        ctx.last_exec_issue = "http>=400" if err_tail > 0 else ""
+    if sync_raw.strip():
+        try:
+            payload = json.loads(sync_raw.strip().splitlines()[-1])
+            ctx.state.writes_2xx = int(payload.get("writes", 0))
+            ctx.state.verified_endpoints = list(dict.fromkeys(payload.get("endpoints", [])))
+            ctx.state.output_files = sorted(payload.get("output", []))
+            sizes = payload.get("sizes", {})
+            if not isinstance(sizes, dict):
+                sizes = {}
+            sizes = {str(k): int(v) for k, v in sizes.items()}
+            ctx.state.output_sizes = sizes
+            ctx.last_writes_total = int(payload.get("total", 0))
+            ctx.state.known_forms = list(dict.fromkeys(ctx.state.known_forms + [str(f)[:160] for f in payload.get("forms", [])]))[-12:]
+            err_tail = int(payload.get("err_tail", 0))
+            ctx.last_exec_issue = "http>=400" if err_tail > 0 else ""
+        except (json.JSONDecodeError, ValueError, TypeError) as exc:
+            sync_warn = f"\n[vnpt] state sync parse failed: {exc} — StateCard writes/output may be stale"
     else:
-        detail = (s_err or sync_out).strip()[:200]
-        sync_warn = f"\n[vnpt] state sync failed (rc={s_rc}): {detail or 'empty output'} — StateCard writes/output may be stale"
+        sync_warn = f"\n[vnpt] state sync missing (rc={rc}) — StateCard writes/output may be stale"
     text = (combine_out_err(out, err).strip() or f"exit_code={rc}") + sync_warn
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 
@@ -429,7 +447,8 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
     summary = str((args or {}).get("summary", "")).strip()[:600]
     # Single exec: compute PROTECTED_DIRS hashes AND /app/output inspection together
     py = (
-        "import hashlib,json,os\n"
+        "import csv,hashlib,json,os,zipfile,xml.etree.ElementTree as ET\n"
+        "ERR_TOKS=('#REF!','#DIV/0!','#VALUE!','#NAME?','#N/A','#NUM!','#SPILL!','#CALC!','#NULL!')\n"
         "roots="+repr(PROTECTED_DIRS)+"\n"
         "out={}\n"
         "for r in roots:\n"
@@ -441,6 +460,7 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         "    except OSError: pass\n"
         "# /app/output inspection (recursive, sorted)\n"
         "outputs=[]\n"
+        "issues=[]\n"
         "out_dir='/app/output'\n"
         "if os.path.isdir(out_dir):\n"
         "  for dp,_,fs in os.walk(out_dir):\n"
@@ -453,6 +473,57 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         "      data=_fh.read()\n"
         "    except OSError:\n"
         "     continue\n"
+        "    low=p.lower()\n"
+        "    if low.endswith('.json'):\n"
+        "     try:\n"
+        "      _obj=json.loads(data.decode('utf-8-sig'))\n"
+        "      if _obj in ([],{}) or (isinstance(_obj,dict) and _obj and all(isinstance(v,(list,dict)) and not v for v in _obj.values())):\n"
+        "       issues.append(f'{p}: JSON rỗng hoặc mọi danh sách/dict con đều rỗng')\n"
+        "     except Exception as _e:\n"
+        "      issues.append(f'{p}: JSON không hợp lệ ({_e})')\n"
+        "    elif low.endswith('.csv'):\n"
+        "     try:\n"
+        "      _rows=list(csv.reader(data.decode('utf-8-sig','replace').splitlines()))\n"
+        "      _bt=0\n"
+        "      for _r in reversed(_rows):\n"
+        "       if not any(c.strip() for c in _r): _bt+=1\n"
+        "       else: break\n"
+        "      if _bt: issues.append(f'{p}: có {_bt} dòng trống ở cuối CSV')\n"
+        "     except Exception as _e:\n"
+        "      issues.append(f'{p}: CSV lỗi ({_e})')\n"
+        "    elif low.endswith('.xlsx'):\n"
+        "     try:\n"
+        "      import openpyxl\n"
+        "      _wbf=openpyxl.load_workbook(p,read_only=True,data_only=False)\n"
+        "      _wbv=openpyxl.load_workbook(p,read_only=True,data_only=True)\n"
+        "      _unc=0; _ferrs=[]\n"
+        "      for _sn in _wbf.sheetnames[:8]:\n"
+        "       for _rf,_rv in zip(_wbf[_sn].iter_rows(max_row=500,values_only=True),_wbv[_sn].iter_rows(max_row=500,values_only=True)):\n"
+        "        for _cf,_cv in zip(_rf,_rv):\n"
+        "         if isinstance(_cf,str) and _cf.startswith('=') and _cv is None: _unc+=1\n"
+        "         elif isinstance(_cv,str) and any(_t in _cv for _t in ERR_TOKS):\n"
+        "          if len(_ferrs)<5: _ferrs.append(f'{_sn}:{_cv}')\n"
+        "      _wbf.close(); _wbv.close()\n"
+        "      if _unc: issues.append(f'{p}: {_unc} ô công thức chưa có giá trị cache (recalc_xlsx)')\n"
+        "      if _ferrs: issues.append(f'{p}: lỗi công thức Excel {\", \".join(_ferrs)}')\n"
+        "     except ImportError:\n"
+        "      try:\n"
+        "       _ns='{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'\n"
+        "       with zipfile.ZipFile(p,'r') as _zf:\n"
+        "        _unc=0; _ferrs=[]\n"
+        "        for _wn in sorted(n for n in _zf.namelist() if n.startswith('xl/worksheets/sheet') and n.endswith('.xml'))[:8]:\n"
+        "         _rt=ET.fromstring(_zf.read(_wn))\n"
+        "         for _ce in _rt.iter(f'{_ns}c'):\n"
+        "          _fe=_ce.find(f'{_ns}f'); _ve=_ce.find(f'{_ns}v')\n"
+        "          if _fe is not None and (_ve is None or _ve.text is None): _unc+=1\n"
+        "          if _ve is not None and _ve.text and any(_t in _ve.text for _t in ERR_TOKS):\n"
+        "           if len(_ferrs)<5: _ferrs.append(f\"{_wn}:{_ce.attrib.get('r','?')}:{_ve.text}\")\n"
+        "        if _unc: issues.append(f'{p}: {_unc} ô công thức chưa có giá trị cache (recalc_xlsx)')\n"
+        "        if _ferrs: issues.append(f'{p}: lỗi công thức Excel {\", \".join(_ferrs)}')\n"
+        "      except Exception as _e:\n"
+        "       issues.append(f'{p}: XLSX lỗi ({_e})')\n"
+        "     except Exception as _e:\n"
+        "      issues.append(f'{p}: XLSX lỗi ({_e})')\n"
         "    binary=b'\\x00' in data[:4096]\n"
         "    preview=''\n"
         "    if not binary:\n"
@@ -470,7 +541,7 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         "   keep=outputs[:12]\n"
         "   rest=outputs[12:]\n"
         "   outputs=keep+[{'path':o['path'],'size':o['size'],'sha':o['sha'],'preview':None,'capped':True,'binary':o['binary']} for o in rest]\n"
-        "print(json.dumps({'hashes':out,'outputs':outputs}))"
+        "print(json.dumps({'hashes':out,'outputs':outputs,'issues':issues}))"
     )
     rc, out, _ = await ctx.exec_fn("python3 -c " + shlex.quote(py), 30)
     result_obj = None
@@ -481,6 +552,7 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
             result_obj = None
     hashes = result_obj.get("hashes", {}) if result_obj else {}
     outputs = result_obj.get("outputs", []) if result_obj else []
+    issues = result_obj.get("issues", []) if result_obj else []
 
     # Hard-block if protected-dir hashes changed (only when the exec succeeded)
     if rc == 0 and result_obj is not None and hashes != ctx.initial_hashes:
@@ -512,6 +584,10 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
             lines.append(f"[Kế hoạch đã ghim] {plan_truncated}")
         if summary:
             lines.append(summary)
+        if issues:
+            lines.append("[CẢNH BÁO ĐỊNH DẠNG /app/output]")
+            for iss in issues[:10]:
+                lines.append(f"- {iss}")
         # /app/output exact list with sizes and verbatim previews
         if outputs:
             for o in outputs:
@@ -612,6 +688,13 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
     except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
     if name not in ("pin_fact", "finish"):
+        norm_args: Any = args
+        if name == "exec_python" and isinstance(args, dict):
+            raw_code = str(args.get("code") or "")
+            cleaned = " ".join(ln.strip() for ln in raw_code.splitlines() if ln.strip() and not ln.lstrip().startswith("#"))
+            norm_args = {**args, "code": re.sub(r"\s+", " ", cleaned)}
+        elif name == "gui_act" and isinstance(args, dict):
+            norm_args = {k: v for k, v in args.items() if k != "take_screenshot"}
         if name == "gui_act":
             h_src = re.sub(r"(?m)^stuck=.*$", "", result.text or "")
         elif name == "view_image":
@@ -619,7 +702,7 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
         else:
             h_src = result.text or ""
         exact_sig = hashlib.sha1(json.dumps(
-            {"n": name, "a": args, "ok": result.ok,
+            {"n": name, "a": norm_args, "ok": result.ok,
              "h": hashlib.sha1(h_src.encode("utf-8", "replace")).hexdigest()[:12]},
             sort_keys=True, ensure_ascii=False, default=str).encode("utf-8", "replace")).hexdigest()[:16]
         ctx.repeated_action = bool(exact_sig in ctx.recent_action_sigs)
