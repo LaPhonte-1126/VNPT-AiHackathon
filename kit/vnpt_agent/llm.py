@@ -284,7 +284,7 @@ def choose_model(
     cd_left = _effective_cooldown_left(chosen, st.cooldown_until)
     if cd_left > 0.0:
         if chosen == models.get("pro") and should_hold_pro(st):
-            if cd_left <= 45.0 and st.remaining_sec - cd_left >= 60.0:
+            if cd_left <= 6.0 and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
         if alt and _effective_cooldown_left(alt, st.cooldown_until) <= 0.0:
@@ -453,7 +453,7 @@ async def call_llm(
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
             hold_pro = (hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
-                        and wait <= 45.0 and left - wait >= 60.0)
+                        and wait <= 6.0 and left - wait >= 60.0)
             if (not hold_pro) and attempt < 3 and wait > 10.0 and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))

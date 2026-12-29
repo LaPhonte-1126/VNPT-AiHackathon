@@ -157,16 +157,38 @@ class HttpSession:
         if mutating:
             is_login = method == "POST" and status == 200 and _login_form(raw)
             confirm = _confirm_form(raw, target) if (method == "POST" and status == 200 and not is_login) else None
+            confirmed_write = True
             if confirm:
-                dedup_key = (confirm.get("action"), tuple(f.get("name") for f in confirm.get("fields", [])))
-                if dedup_key not in self._confirm_warned:
-                    self._confirm_warned.add(dedup_key)
-                    finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
-                                      for f in confirm.get("fields", []))
-                    print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
-                          f"— đọc nội dung phản hồi và kiểm tra lại danh sách/DB TRƯỚC khi gửi lại; có thể server đã lưu rồi render lại form, hoặc đang chờ bước xác nhận 2 bước.",
+                sent_keys = set()
+                if isinstance(body, dict):
+                    sent_keys = {str(k) for k in body.keys()}
+                elif payload:
+                    try:
+                        parsed_json = json.loads(payload.decode("utf-8"))
+                        if isinstance(parsed_json, dict):
+                            sent_keys = {str(k) for k in parsed_json.keys()}
+                    except (UnicodeDecodeError, ValueError):
+                        try:
+                            sent_keys = set(urllib.parse.parse_qs(payload.decode("utf-8"), keep_blank_values=True).keys())
+                        except (UnicodeDecodeError, ValueError):
+                            pass
+                new_hidden = [f for f in confirm.get("fields", []) if f.get("type") == "hidden" and f.get("name") and str(f["name"]) not in sent_keys]
+                if new_hidden:
+                    confirmed_write = False
+                    nh_info = ", ".join(f"{f['name']}={f['value']!r}" for f in new_hidden)
+                    print(f"[vnpt] POST returned HTTP 200 HTML 2-step confirmation form (action={confirm.get('action')}, new_hidden_fields=[{nh_info}]) "
+                          f"— chưa ghi DB ở bước 1; hãy gửi lại tới action trên kèm đầy đủ các hidden fields này rồi đọc lại DB/danh sách.",
                           file=sys.stderr)
-            _log_write(method, target, status, digest, raw, confirmed=True)
+                else:
+                    dedup_key = (confirm.get("action"), tuple(f.get("name") for f in confirm.get("fields", [])))
+                    if dedup_key not in self._confirm_warned:
+                        self._confirm_warned.add(dedup_key)
+                        finfo = ", ".join(f"{f['name']}={f['value']!r}" if f.get("type") == "hidden" else str(f["name"])
+                                          for f in confirm.get("fields", []))
+                        print(f"[vnpt] POST returned HTTP 200 with HTML form (action={confirm.get('action')}, fields=[{finfo}]) "
+                              f"— đọc nội dung phản hồi và kiểm tra lại danh sách/DB TRƯỚC khi gửi lại; có thể server đã lưu rồi render lại form, hoặc đang chờ bước xác nhận 2 bước.",
+                              file=sys.stderr)
+            _log_write(method, target, status, digest, raw, confirmed=confirmed_write)
         if method == "GET" and raw.startswith(_BIN_SIGS):
             print(f"[vnpt] GET returned binary data ({response_type or 'unknown content type'}): {target}", file=sys.stderr)
         if method == "POST" and status == 200 and _login_form(raw):

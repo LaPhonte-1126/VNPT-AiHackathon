@@ -308,7 +308,7 @@ class VNPTBuilderAgent(BaseAgent):
                 ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - elapsed)
                 if ctx.remaining_sec <= 0:
                     break
-                wrapup_now = bool(ctx.remaining_sec <= 105 or step >= llm.MAX_STEPS - 2)
+                wrapup_now = bool(ctx.remaining_sec <= 75 or step >= llm.MAX_STEPS - 2)
                 if wrapup_now and not wrapup_warned:
                     verify_now = True
                     wrapup_warned = True
@@ -322,18 +322,10 @@ class VNPTBuilderAgent(BaseAgent):
                 ctx.last_exec_issue = ""
                 verify_now = False
                 model, effort, reason = llm.choose_model(route, models)
-                if model == models.get("pro") and llm.should_hold_pro(route):
-                    cd_until = cooldown_until.get(models["pro"], 0.0)
-                    now = time.monotonic()
-                    if cd_until > now:
-                        cd_wait = min(cd_until - now, max(0.0, ctx.remaining_sec - 60.0))
-                        if cd_wait > 0:
-                            await asyncio.sleep(cd_wait)
-                            ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - (time.monotonic() - started))
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
                 view_messages = [messages[0], messages[1]] + messages[2:]
-                view_messages, cstats = compact_messages(view_messages, max_tokens=12500,
-                                                         keep_recent_turns=5, tools=tool_schemas)
+                view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
+                                                         keep_recent_turns=6, tools=tool_schemas)
                 state.step = step
                 state.remaining_sec = int(ctx.remaining_sec)
                 state.has_web_or_gui = bool(has_web or gui_backend)
@@ -371,7 +363,10 @@ class VNPTBuilderAgent(BaseAgent):
                     if saw_429:
                         ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     if summary_text:
-                        state_card["content"] += "\n\n[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text
+                        view_messages.insert(2, {
+                            "role": "user",
+                            "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text,
+                        })
                         ctx.last_prompt_tokens += s_pt
                         ctx.last_completion_tokens += s_ct
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:

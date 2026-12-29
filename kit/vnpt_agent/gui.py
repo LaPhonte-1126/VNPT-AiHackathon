@@ -43,11 +43,26 @@ def read_image_data_url(
             image = source.convert("RGB")
             w, h = image.size
             x = y = 0
-            if crop:
+            if crop is not None:
+                if isinstance(crop, str):
+                    try:
+                        crop = json.loads(crop)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        return None, "crop JSON không hợp lệ", (0, 0)
+                elif isinstance(crop, (list, tuple)) and len(crop) == 4:
+                    crop = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
+                if not isinstance(crop, dict):
+                    return None, "crop phải là object {x, y, w, h}", (0, 0)
                 x = int(crop.get("x", 0))
                 y = int(crop.get("y", 0))
-                cw = int(crop.get("w", w - x))
-                ch = int(crop.get("h", h - y))
+                raw_w = crop.get("w", crop.get("width"))
+                if raw_w is None and crop.get("x2") is not None:
+                    raw_w = int(crop["x2"]) - x
+                raw_h = crop.get("h", crop.get("height"))
+                if raw_h is None and crop.get("y2") is not None:
+                    raw_h = int(crop["y2"]) - y
+                cw = int(raw_w if raw_w is not None else w - x)
+                ch = int(raw_h if raw_h is not None else h - y)
                 if x < 0 or y < 0 or x >= w or y >= h:
                     return None, "crop ngoài phạm vi ảnh: start tọa độ không hợp lệ", (0, 0)
                 right, bottom = min(w, x + max(0, cw)), min(h, y + max(0, ch))
@@ -512,8 +527,6 @@ async def execute_gui(
             if mutating and not pure_screenshot:
                 state.stuck += 1
                 status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
-                if state.stuck != 2:
-                    image_url = None
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck

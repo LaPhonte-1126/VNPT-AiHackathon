@@ -458,15 +458,14 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     fact = str(args.get("fact", "")).strip()
     if not key or not fact or fact in ("(đã ghim)", "đã ghim"):
         return ToolResult("pin_fact bị từ chối: key/fact rỗng hoặc placeholder.", ok=False)
-    is_new_key = key[:120] not in ctx.state.pinned
     ctx.state.pinned[key[:120]] = fact[:2000]
     if len(fact) > 2000:
         return ToolResult(
             f"đã ghim {key} (cảnh báo: bị cắt còn 2000/{len(fact)} ký tự; chia sang key khác để không mất dữ liệu)",
             ok=True,
-            is_pin=is_new_key,
+            is_pin=True,
         )
-    return ToolResult(f"đã ghim {key}", ok=True, is_pin=is_new_key)
+    return ToolResult(f"đã ghim {key}", ok=True, is_pin=True)
 
 
 async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
@@ -723,7 +722,7 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
         result = await handler(args, ctx)
     except KeyError as exc:
         result = ToolResult(f"Thiếu tham số bắt buộc cho {name}: {exc}", ok=False)
-    except (asyncio.TimeoutError, OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+    except (asyncio.TimeoutError, OSError, ValueError, TypeError, AttributeError, json.JSONDecodeError) as exc:
         result = ToolResult(f"{type(exc).__name__}: {exc}", ok=False)
     if name not in ("pin_fact", "finish"):
         norm_args: Any = args
