@@ -35,6 +35,7 @@ from .tools import (
     build_system_prompt,
     build_tool_schemas,
     dispatch_tool,
+    extract_expected_json_keys,
     extract_expected_outputs,
     find_missing_outputs,
 )
@@ -196,9 +197,12 @@ class VNPTBuilderAgent(BaseAgent):
             "import os,glob,json\n"
             "app=sorted(glob.glob('/app/*'))[:80]\n"
             "files=[]\n"
-            "for root,dirs,names in os.walk('/app/files') if os.path.isdir('/app/files') else []:\n"
-            " dirs.sort(); names.sort()\n"
-            " for name in names:\n"
+            "for root,dirs,names in os.walk('/app'):\n"
+            " rel=os.path.relpath(root,'/app')\n"
+            " depth=0 if rel=='.' else rel.count(os.sep)+1\n"
+            " dirs[:]=[d for d in sorted(dirs) if not d.startswith('.') and d not in ('output','__pycache__','node_modules') and depth<3]\n"
+            " for name in sorted(names):\n"
+            "  if name.startswith('.'): continue\n"
             "  files.append(os.path.join(root,name))\n"
             "  if len(files)>=80: break\n"
             " if len(files)>=80: break\n"
@@ -246,7 +250,9 @@ class VNPTBuilderAgent(BaseAgent):
                      lambda path: self._read_bytes(environment, path),
                      gui_backend, x11_display, state, gui_state,
                      initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web,
-                     expected_outputs=extract_expected_outputs(instruction))
+                     expected_outputs=extract_expected_outputs(instruction),
+                     expected_json_keys=extract_expected_json_keys(instruction),
+                     instruction=instruction)
         skill_keys = select_skills(
             has_web=has_web,
             gui_backend=gui_backend,
@@ -338,13 +344,18 @@ class VNPTBuilderAgent(BaseAgent):
                         f" | chưa thấy output bắt buộc trong state: {', '.join(missing_expected)} (nếu chưa tạo thì ghi ngay)"
                         if missing_expected else ""
                     )
+                    wrapup_tail = (
+                        "Đã có output/ghi nhận — KHÔNG gọi thêm read_file/run_bash kiểm tra lặp lại, gọi finish() ngay."
+                        if (not missing_expected and (state.output_files or state.writes_2xx > 0 or state.gui_actions > 0))
+                        else "Đừng đọc lại tài liệu đã xem nếu không cần."
+                    )
                     view_messages.append({
                         "role": "user",
                         "content": (
                             f"[NHẮC KẾT THÚC] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
                             f"writes_2xx={state.writes_2xx} | gui_actions={state.gui_actions} | output_files={outputs}{missing_note}. "
                             "Nếu còn output bắt buộc thì ghi ngay; đối chiếu lại với dữ liệu thật rồi gọi finish. "
-                            "Đừng đọc lại tài liệu đã xem nếu không cần."
+                            + wrapup_tail
                         ),
                     })
                 dropped_preview = cstats.get("dropped_preview", "")
@@ -383,7 +394,8 @@ class VNPTBuilderAgent(BaseAgent):
                         route_reason=reason,
                         cooldown_until=cooldown_until, alt_models=models,
                         allow_flash_on_failover=not is_critical,
-                        hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)))
+                        hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)),
+                        hold_pro_cap=12.0 if route.verify_now else 6.0)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
@@ -421,6 +433,7 @@ class VNPTBuilderAgent(BaseAgent):
                 step_repeated = False
                 if not raw_calls:
                     ctx.last_action_sig = ""
+                    recent_errors += 1
                 for call in raw_calls:
                     fn = call.function.name if hasattr(call, "function") else call["function"]["name"]
                     raw_args = call.function.arguments if hasattr(call, "function") else call["function"]["arguments"]

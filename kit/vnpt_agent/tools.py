@@ -14,6 +14,7 @@ from typing import Any, Awaitable, Callable
 
 from .context import StateCard
 from .gui import GuiState, combine_out_err, execute_gui, read_image_data_url
+from . import llm
 from .vision import extract_vision_batch
 
 
@@ -44,6 +45,68 @@ def find_missing_outputs(expected: list[str], actual_files: list[str]) -> list[s
     return missing
 
 
+def extract_expected_json_keys(instruction: str) -> list[str]:
+    blocks = re.findall(r"```json\s*(\{.*?\})\s*```", instruction or "", re.S)
+    if not blocks:
+        return []
+    text = blocks[-1]
+    keys: list[str] = []
+    depth = 0
+    in_str = False
+    esc = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch in "{[":
+            depth += 1
+            i += 1
+            continue
+        if ch in "}]":
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+        if ch == '"' and depth == 1:
+            j = i + 1
+            buf: list[str] = []
+            e2 = False
+            while j < n:
+                cj = text[j]
+                if e2:
+                    buf.append(cj)
+                    e2 = False
+                elif cj == "\\":
+                    e2 = True
+                elif cj == '"':
+                    break
+                else:
+                    buf.append(cj)
+                j += 1
+            if j < n:
+                k = j + 1
+                while k < n and text[k] in " \t\r\n":
+                    k += 1
+                if k < n and text[k] == ":":
+                    key = "".join(buf).strip()
+                    if key and "<" not in key and "..." not in key and not re.match(r"^[A-Z]{2,5}[-_][0-9A-Z.]+", key):
+                        keys.append(key)
+                i = j + 1
+                continue
+        if ch == '"':
+            in_str = True
+        i += 1
+    return list(dict.fromkeys(keys))
+
+
 @dataclass
 class RunCtx:
     env: Any
@@ -72,6 +135,11 @@ class RunCtx:
     last_writes_total: int = 0
     last_exec_issue: str = ""
     expected_outputs: list[str] = field(default_factory=list)
+    expected_json_keys: list[str] = field(default_factory=list)
+    last_error_sig: str = ""
+    error_sig_streak: int = 0
+    instruction: str = ""
+    critic_runs: int = 0
 
 
 @dataclass
@@ -247,7 +315,7 @@ def _blocks_xvfb(text: str) -> bool:
     return ("pkill" in lowered or "killall" in lowered) and "xvfb" in lowered
 
 
-def _guard(name: str, args: dict) -> str:
+def _guard(name: str, args: dict, ctx: RunCtx | None = None) -> str:
     if name in ("run_bash", "exec_python"):
         text = str(args.get("command", "") or args.get("code", ""))
         if _targets_protected_write(name, text):
@@ -260,6 +328,18 @@ def _guard(name: str, args: dict) -> str:
         code = str(args.get("command", "") or args.get("code", ""))
         if _blocks_xvfb(code):
             return "Chặn: không được dừng hoặc kill Xvfb."
+        if ctx is not None and ctx.gui_backend == "gui_api" and not ctx.has_web:
+            active = "\n".join(line for line in code.splitlines() if not line.lstrip().startswith("#"))
+            low = active.lower()
+            net_probe = (
+                "gui.local:8000" in low
+                or "/etc/hosts" in low
+                or "ip route" in low
+                or "getent hosts" in low
+                or bool(re.search(r"\b(?:curl|urllib|requests|http\.client)\b", low) and re.search(r"(?:172\.|10\.|192\.168\.|\.local\b)", low))
+            )
+            if net_probe:
+                return "Chặn: bài GUI thuần chỉ tương tác qua gui_act(actions=[...]) — không curl/dò IP nội bộ hay gọi thẳng gui.local:8000."
     if name == "run_bash":
         command = str(args.get("command", ""))
         if "-b /app/.session" in command or "--cookie /app/.session" in command:
@@ -268,7 +348,7 @@ def _guard(name: str, args: dict) -> str:
 
 
 async def _run_bash(args: dict, ctx: RunCtx) -> ToolResult:
-    guard = _guard("run_bash", args)
+    guard = _guard("run_bash", args, ctx)
     if guard:
         return ToolResult(guard, ok=False)
     timeout = max(5, min(int(args.get("timeout_sec", 60)), 180))
@@ -284,7 +364,7 @@ async def _run_bash(args: dict, ctx: RunCtx) -> ToolResult:
 
 
 async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
-    guard = _guard("exec_python", args)
+    guard = _guard("exec_python", args, ctx)
     if guard:
         return ToolResult(guard, ok=False)
     code = str(args["code"])
@@ -468,12 +548,87 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     return ToolResult(f"đã ghim {key}", ok=True, is_pin=True)
 
 
+async def _run_independent_critic(ctx: RunCtx, outputs: list[dict], summary: str) -> str:
+    """One-shot fresh-context v-pro audit to catch silent errors before finish()."""
+    if (
+        os.environ.get("VNPT_CRITIC", "1") == "0"
+        or ctx.critic_runs >= 1
+        or ctx.remaining_sec < 65.0
+        or ctx.client is None
+        or not (ctx.models or {}).get("pro")
+        or not ctx.instruction
+    ):
+        return ""
+    ctx.critic_runs += 1
+    pro_model = ctx.models["pro"]
+    pinned_parts = [f"- {k}: {v}" for k, v in ctx.state.pinned.items() if k != "plan"]
+    pinned_text = "\n".join(pinned_parts)[:3500] or "(không có)"
+    out_parts = []
+    for o in outputs[:12]:
+        if o.get("binary"):
+            out_parts.append(f"- {o['path']} ({o['size']}B, nhị phân)")
+        else:
+            out_parts.append(f"- {o['path']} ({o['size']}B):\n{str(o.get('preview') or '')[:1200]}")
+    out_text = "\n".join(out_parts)[:3500] or "(không có tệp trong /app/output)"
+    eps = ", ".join(ctx.state.verified_endpoints[:12]) or "(chưa ghi nhận)"
+    sys_msg = (
+        "Bạn là kiểm toán viên độc lập (chỉ đọc, không suy đoán). Đối chiếu nguyên văn đề bài, quy chế đã ghim, "
+        "trạng thái ghi DB/UI và đầu ra /app/output/*. Chỉ báo lỗi CÓ BẰNG CHỨNG RÕ RÀNG thuộc 4 nhóm: "
+        "(1) sai định dạng giá trị (vd. ghi tên tệp thay mã loại, trộn 2 loại ID); "
+        "(2) tự mâu thuẫn (vd. status=DONE nhưng tiền=0, số lượng đầu ra lệch số bản ghi DB, ghi trùng nhiều lần); "
+        "(3) thiếu khóa/sai kiểu so với mẫu đề; "
+        "(4) vi phạm biên ngày (>= vs >), thứ tự ưu tiên hoặc mục loại trừ nêu rõ trong đề/quy chế. "
+        "Nếu không thấy lỗi chắc chắn, trả đúng một từ: PASS. Nếu có lỗi, liệt kê tối đa 5 gạch đầu dòng ngắn kèm bằng chứng."
+    )
+    user_msg = (
+        f"[ĐỀ BÀI]\n{ctx.instruction[:4500]}\n\n"
+        f"[QUY CHẾ / DỮ KIỆN ĐÃ GHIM]\n{pinned_text}\n\n"
+        f"[TRẠNG THÁI GHI]\nhttp_writes_2xx={ctx.state.writes_2xx} | gui_actions={ctx.state.gui_actions} | endpoints={eps}\n"
+        f"[TÓM TẮT AGENT]\n{summary[:600]}\n\n"
+        f"[ĐẦU RA /app/output/*]\n{out_text}"
+    )
+    try:
+        resp = await asyncio.wait_for(
+            ctx.client.chat.completions.create(
+                model=pro_model,
+                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": user_msg}],
+                max_tokens=1200,
+                temperature=0.0,
+                reasoning_effort="medium",
+                timeout=28.0,
+            ),
+            timeout=30.0,
+        )
+    except Exception:
+        return ""
+    usage = getattr(resp, "usage", None)
+    if usage is not None:
+        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        ct = int(getattr(usage, "completion_tokens", 0) or 0)
+        ctx.last_prompt_tokens += pt
+        ctx.last_completion_tokens += ct
+        total = int(getattr(usage, "total_tokens", 0) or (pt + ct))
+        if total:
+            llm.pacer.record_usage(pro_model, total, role="pro", match_pending=False)
+    choices = getattr(resp, "choices", None) or []
+    if not choices:
+        return ""
+    content = str(getattr(choices[0].message, "content", None) or "").strip()
+    if not content or re.match(r"^PASS\b", content, re.I):
+        return ""
+    return content[:1500]
+
+
 async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
     summary = str((args or {}).get("summary", "")).strip()[:600]
+    exp_json_targets = [p for p in ctx.expected_outputs if p.lower().endswith(".json")]
     # Single exec: compute PROTECTED_DIRS hashes AND /app/output inspection together
     py = (
         "import csv,hashlib,json,os,zipfile,xml.etree.ElementTree as ET\n"
         "ERR_TOKS=('#REF!','#DIV/0!','#VALUE!','#NAME?','#N/A','#NUM!','#SPILL!','#CALC!','#NULL!')\n"
+        "MOJI_TOKS=('Ã¡','Ã\\xa0','Ã£','Ã©','Ãª','Ã³','Ã´','Ãº','á»','Ä‘','Æ°','\\ufffd')\n"
+        "EXP_KEYS="+repr(ctx.expected_json_keys)+"\n"
+        "EXP_JSON_TARGETS="+repr(exp_json_targets)+"\n"
         "roots="+repr(PROTECTED_DIRS)+"\n"
         "out={}\n"
         "for r in roots:\n"
@@ -499,11 +654,19 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
         "    except OSError:\n"
         "     continue\n"
         "    low=p.lower()\n"
+        "    if low.endswith(('.json','.csv','.txt')):\n"
+        "     _txt_chk=data.decode('utf-8','replace')\n"
+        "     if any(_mt in _txt_chk for _mt in MOJI_TOKS):\n"
+        "      issues.append(f'{p}: nghi lỗi mã hóa/mất dấu tiếng Việt (mojibake)')\n"
         "    if low.endswith('.json'):\n"
         "     try:\n"
         "      _obj=json.loads(data.decode('utf-8-sig'))\n"
         "      if _obj in ([],{}) or (isinstance(_obj,dict) and _obj and all(isinstance(v,(list,dict)) and not v for v in _obj.values())):\n"
         "       issues.append(f'{p}: JSON rỗng hoặc mọi danh sách/dict con đều rỗng')\n"
+        "      elif EXP_KEYS and isinstance(_obj,dict) and ((p in EXP_JSON_TARGETS) or (not EXP_JSON_TARGETS and low.endswith('.json'))):\n"
+        "       _mk=[_k for _k in EXP_KEYS if _k not in _obj]\n"
+        "       if _mk:\n"
+        "        issues.append(f'{p}: thiếu khóa JSON theo mẫu đề: {\", \".join(_mk)}')\n"
         "     except Exception as _e:\n"
         "      issues.append(f'{p}: JSON không hợp lệ ({_e})')\n"
         "    elif low.endswith('.csv'):\n"
@@ -642,12 +805,17 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
                     lines.append(f"  preview: {pr}")
         else:
             lines.append("(không có file)")
+        if ctx.finish_checks == 1:
+            critic_note = await _run_independent_critic(ctx, outputs, summary)
+            if critic_note:
+                lines.append("[PHẢN BIỆN ĐỘC LẬP — kiểm chứng & sửa ngay nếu đúng]")
+                lines.append(critic_note)
         # Concise factual instruction
         lines.append(
-            "đối chiếu [Kế hoạch đã ghim] và summary với dữ liệu nguyên văn trong /app/output/* "
-            "cùng trạng thái DB/UI thật (sửa nếu mâu thuẫn, vd. duyệt vs từ chối); "
-            "nếu bài cần ghi mà http_writes_2xx=0 thì kiểm tra lại DB/UI trước; "
-            "nếu đã đúng (hoặc bài chỉ đọc/từ chối không ghi DB) thì gọi finish() lại để kết thúc"
+            "Kiểm chứng trước finish: (1) đối chiếu biên ngày (>= vs >), thứ tự ưu tiên mã lý do và mục loại trừ trong quy chế; "
+            "(2) kiểm tra chéo số học (tổng dòng == tổng tiền, làm tròn, dấu); "
+            "(3) đối chiếu từng khóa /app/output/* với trạng thái DB/UI thực (đọc lại từ nguồn thực); "
+            "(4) sửa ngay nếu lệch, nếu khớp hoàn toàn thì gọi finish() lại."
         )
         text = "\n".join(lines)
         return ToolResult(text, ok=True)  # done=False — agent.py:381 automatically sets verify_now = True
@@ -747,6 +915,24 @@ async def dispatch_tool(name: str, args: dict, ctx: RunCtx) -> ToolResult:
         ctx.repeated_action = bool(exact_sig in ctx.recent_action_sigs)
         ctx.last_action_sig = exact_sig
         ctx.recent_action_sigs = (ctx.recent_action_sigs + [exact_sig])[-6:]
+        if ctx.repeated_action:
+            result.text = (result.text or "") + "\n[CẢNH BÁO LẶP THAO TÁC]: Thao tác và kết quả trùng lặp với lượt gần đây — đổi chiến lược khác hoặc gọi finish() nếu đã xong."
+        raw_out = result.text or ""
+        has_err = (not result.ok) or ("Traceback (most recent call last)" in raw_out) or bool(re.search(r"\bHTTP (?:Error )?4\d\d\b", raw_out))
+        if has_err:
+            err_lines = [ln.strip() for ln in raw_out.splitlines() if ln.strip() and not ln.strip().startswith("[CẢNH BÁO")]
+            err_sig = re.sub(r"\d+", "#", err_lines[-1][:120]) if err_lines else "error"
+            if err_sig == ctx.last_error_sig:
+                ctx.error_sig_streak += 1
+            else:
+                ctx.last_error_sig = err_sig
+                ctx.error_sig_streak = 1
+            if ctx.error_sig_streak >= 2:
+                ctx.repeated_action = True
+                result.text = raw_out + f"\n[CẢNH BÁO LẶP LỖI x{ctx.error_sig_streak}]: Cùng loại lỗi lặp lại — dừng thử mò, đọc nguyên văn HTML/JS/form/schema gốc trước khi chạy tiếp."
+        else:
+            ctx.last_error_sig = ""
+            ctx.error_sig_streak = 0
         target = _action_target(name, args)
         result_head = result.text.splitlines()[0][:70] if result.text else ""
         sig = f"{name}({'ok' if result.ok else 'err'}) [{target}] -> {result_head}"

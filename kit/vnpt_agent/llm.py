@@ -14,6 +14,18 @@ from openai import APIError, APITimeoutError, RateLimitError
 TASK_TIMEOUT_SEC = max(120, int(os.environ.get("VNPT_TASK_TIMEOUT_SEC", "600")))
 TASK_SOFT_BUDGET_SEC = max(60, TASK_TIMEOUT_SEC - 60)
 MAX_STEPS = 75
+_VALID_PRO_EFFORTS = {"low", "medium", "xhigh"}
+
+
+def _safe_pro_effort(effort: str) -> str:
+    low = (effort or "").strip().lower()
+    if low in _VALID_PRO_EFFORTS:
+        return low
+    if low in ("high", "max"):
+        return "xhigh"
+    if low == "minimal":
+        return "low"
+    return ""
 
 
 class GatewayPacer:
@@ -284,7 +296,8 @@ def choose_model(
     cd_left = _effective_cooldown_left(chosen, st.cooldown_until)
     if cd_left > 0.0:
         if chosen == models.get("pro") and should_hold_pro(st):
-            if cd_left <= 6.0 and st.remaining_sec - cd_left >= 60.0:
+            cd_cap = 12.0 if st.verify_now else 6.0
+            if cd_left <= cd_cap and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
         if alt and _effective_cooldown_left(alt, st.cooldown_until) <= 0.0:
@@ -313,6 +326,7 @@ async def call_llm(
     alt_models: dict[str, str] | None = None,
     allow_flash_on_failover: bool = True,
     hold_pro_on_429: bool = False,
+    hold_pro_cap: float = 6.0,
 ) -> tuple[Any, str, str, float, bool]:
     """Call the chat completions API with bounded retries and timeout fallback."""
     del route_reason
@@ -344,7 +358,9 @@ async def call_llm(
             if os.environ.get(thinking_env, default_think) != "1":
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         elif effort:
-            kwargs["reasoning_effort"] = effort
+            safe_e = _safe_pro_effort(effort)
+            if safe_e:
+                kwargs["reasoning_effort"] = safe_e
         return kwargs
 
     for attempt in range(1, 4):
@@ -358,7 +374,9 @@ async def call_llm(
             call_kwargs["tools"] = tools
         call_kwargs.update(sampling_kwargs(actual_model))
         if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
-            call_kwargs["reasoning_effort"] = actual_effort
+            safe_e = _safe_pro_effort(actual_effort)
+            if safe_e:
+                call_kwargs["reasoning_effort"] = safe_e
         if _model_role(actual_model, alt_models) == "flash":
             call_kwargs["max_tokens"] = min(max_tokens, 4096)
 
@@ -414,7 +432,9 @@ async def call_llm(
                 call_kwargs["tools"] = tools
             call_kwargs.update(sampling_kwargs(actual_model))
             if _model_role(actual_model, alt_models) == "pro" and fb_effort:
-                call_kwargs["reasoning_effort"] = fb_effort
+                safe_fb = _safe_pro_effort(fb_effort)
+                if safe_fb:
+                    call_kwargs["reasoning_effort"] = safe_fb
             if _model_role(actual_model, alt_models) == "flash":
                 call_kwargs["max_tokens"] = min(max_tokens, 4096)
             try:
@@ -453,7 +473,7 @@ async def call_llm(
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
             hold_pro = (hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
-                        and wait <= 6.0 and left - wait >= 60.0)
+                        and wait <= hold_pro_cap and left - wait >= 60.0)
             if (not hold_pro) and attempt < 3 and wait > 10.0 and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))

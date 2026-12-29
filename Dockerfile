@@ -9,6 +9,9 @@ COPY wheels/py312-linux.tar /opt/vnpt_wheels/py312-linux.tar
 
 ENV VNPT_WHEELHOUSE_DIR=/opt/vnpt_wheels/py312-linux \
     VNPT_OFFLINE=1 \
+    VNPT_PACER_RPM=28 \
+    VNPT_SWIFT_THINKING=1 \
+    VNPT_CRITIC=1 \
     PYTHONDONTWRITEBYTECODE=1
 
 RUN chmod -R a+rX /harness/vnpt_agent /opt/vnpt_wheels

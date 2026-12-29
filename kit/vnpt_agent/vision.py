@@ -128,9 +128,12 @@ async def extract_vision_batch(
 
     for path in unique:
         if path.lower().endswith(".pdf"):
+            _visual_prompt = any(k in (prompt or "").lower() for k in ("dấu", "ký", "tích", "mộc", "stamp", "sign", "check", "ảnh", "hình"))
+            allow_pdftotext = (not high_precision) and (not _visual_prompt)
             probe_py = (
                 "import json, shutil, subprocess\n"
                 f"p = {path!r}\n"
+                f"allow_text = {allow_pdftotext!r}\n"
                 "pages = 20\n"
                 "if shutil.which('pdfinfo'):\n"
                 "  r = subprocess.run(['pdfinfo', p], capture_output=True, text=True, timeout=5)\n"
@@ -142,14 +145,25 @@ async def extract_vision_batch(
                 "texts = {}\n"
                 "scans = []\n"
                 "has_pdftotext = bool(shutil.which('pdftotext'))\n"
+                "has_pdfimages = bool(shutil.which('pdfimages'))\n"
                 "for pg in range(1, min(pages, 20) + 1):\n"
-                "  if has_pdftotext:\n"
+                "  if allow_text and has_pdftotext:\n"
                 "    try:\n"
                 "      t = subprocess.run(['pdftotext', '-layout', '-f', str(pg), '-l', str(pg), p, '-'], capture_output=True, text=True, timeout=8)\n"
                 "      txt = (t.stdout or '').strip()\n"
                 "      if t.returncode == 0 and len(''.join(txt.split())) >= 100 and txt.count('\\ufffd') <= 3:\n"
-                "        texts[str(pg)] = txt\n"
-                "        continue\n"
+                "        has_embedded_img = False\n"
+                "        if has_pdfimages:\n"
+                "          try:\n"
+                "            ir = subprocess.run(['pdfimages', '-list', '-f', str(pg), '-l', str(pg), p], capture_output=True, text=True, timeout=5)\n"
+                "            img_lines = [ln for ln in (ir.stdout or '').splitlines() if ln.strip()]\n"
+                "            if ir.returncode == 0 and len(img_lines) > 2:\n"
+                "              has_embedded_img = True\n"
+                "          except Exception:\n"
+                "            has_embedded_img = True\n"
+                "        if not has_embedded_img:\n"
+                "          texts[str(pg)] = txt\n"
+                "          continue\n"
                 "    except Exception:\n"
                 "      pass\n"
                 "  scans.append(pg)\n"

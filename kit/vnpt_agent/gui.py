@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import shlex
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
@@ -27,6 +28,7 @@ class GuiState:
     stuck: int = 0
     last_click_xy: tuple[int, int] | None = None
     blocked_keys: list[str] = field(default_factory=list)
+    native_size: tuple[int, int] = (1280, 720)
 
 
 def read_image_data_url(
@@ -345,15 +347,31 @@ async def execute_gui(
     take_screenshot: bool = True,
 ) -> tuple[str, str | None, bool, bool]:
     args = dict(args)
+    extra_blocked = ["f12"] if backend == "gui_api" else []
     args["blocked_keys"] = list(dict.fromkeys(
         [str(k) for k in args.get("blocked_keys", []) if str(k).strip()]
         + [str(k) for k in state.blocked_keys if str(k).strip()]
+        + extra_blocked
     ))
     actions, error = normalize_gui_actions(args)
     if error:
         return error, None, False, False
     if backend not in ("gui_api", "x11"):
         return f"backend không hỗ trợ: {backend}", None, False, False
+
+    if backend == "gui_api":
+        nw_c, nh_c = state.native_size if (state.native_size[0] > 0 and state.native_size[1] > 0) else (1280, 720)
+        for action in actions:
+            if action["type"] in ("click", "double_click", "triple_click", "move", "drag", "scroll"):
+                if action.get("x") is not None:
+                    action["x"] = max(0, min(nw_c - 1, int(action["x"])))
+                if action.get("y") is not None:
+                    action["y"] = max(0, min(nh_c - 1, int(action["y"])))
+                if action["type"] == "drag":
+                    if action.get("to_x") is not None:
+                        action["to_x"] = max(0, min(nw_c - 1, int(action["to_x"])))
+                    if action.get("to_y") is not None:
+                        action["to_y"] = max(0, min(nh_c - 1, int(action["to_y"])))
 
     mutating = any(a["type"] in ("click", "double_click", "triple_click", "drag", "type", "key") for a in actions)
     pure_screenshot = all(a["type"] == "screenshot" for a in actions)
@@ -448,7 +466,14 @@ async def execute_gui(
                         cmd_items.append("sleep 0.08")
                         cmd_items.append("xdotool mouseup 1")
                 elif kind == "type":
-                    cmd_items.append(f"xdotool type --delay 20 -- {shlex.quote(str(action.get('text', '')))}")
+                    raw_text = unicodedata.normalize("NFC", str(action.get("text", "")))
+                    qtext = shlex.quote(raw_text)
+                    if any(ord(c) > 127 for c in raw_text):
+                        cmd_items.append(
+                            f"sh -c {shlex.quote(f'if command -v xclip >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xclip -selection clipboard && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; elif command -v xsel >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xsel -b -i && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; else DISPLAY={display} xdotool type --delay 20 -- {qtext}; fi')}"
+                        )
+                    else:
+                        cmd_items.append(f"xdotool type --delay 20 -- {qtext}")
                 elif kind == "key":
                     keys = [_X11_KEY_ALIASES.get(str(k).strip().lower(), str(k)) for k in (action.get("keys") or []) if str(k).strip()]
                     if keys:
@@ -518,6 +543,8 @@ async def execute_gui(
     previous_sha, previous_thumb = state.last_sha, state.last_thumb
     changed, status = False, ""
     if sha:
+        if native_size[0] > 0 and native_size[1] > 0:
+            state.native_size = native_size
         was_seen = sha in state.seen_screens
         if not was_seen:
             state.seen_screens[sha] = len(state.seen_screens) + 1
@@ -527,6 +554,8 @@ async def execute_gui(
             if mutating and not pure_screenshot:
                 state.stuck += 1
                 status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
+            if any(a["type"] == "scroll" for a in actions):
+                status += "\n(scroll không đổi: thử đảo dấu dy, bấm PageDown/End, hoặc kéo thanh cuộn bằng drag)"
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck

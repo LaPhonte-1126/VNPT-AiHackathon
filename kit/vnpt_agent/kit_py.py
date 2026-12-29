@@ -114,6 +114,10 @@ class HttpSession:
             p = urllib.parse.urlsplit(target)
             q = urllib.parse.parse_qsl(p.query, keep_blank_values=True) + list(params.items())
             target = urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q, doseq=True), p.fragment))
+        if any(ord(c) > 127 for c in target):
+            p = urllib.parse.urlsplit(target)
+            q_path = urllib.parse.quote(p.path, safe="/:@!$&'()*+,;=-._~%")
+            target = urllib.parse.urlunsplit((p.scheme, p.netloc, q_path, p.query, p.fragment))
         if not self.base_url:
             p = urllib.parse.urlsplit(target)
             if p.scheme and p.netloc:
@@ -189,6 +193,24 @@ class HttpSession:
                               f"— đọc nội dung phản hồi và kiểm tra lại danh sách/DB TRƯỚC khi gửi lại; có thể server đã lưu rồi render lại form, hoặc đang chờ bước xác nhận 2 bước.",
                               file=sys.stderr)
             _log_write(method, target, status, digest, raw, confirmed=confirmed_write)
+            sent_json = "json" in (content_type or "").lower()
+            target_path = urllib.parse.urlsplit(target).path
+            if sent_json:
+                path_in_forms = False
+                if status in (400, 415, 422):
+                    try:
+                        with open("/tmp/work/forms.jsonl", "r", encoding="utf-8") as _ff:
+                            for _fl in _ff:
+                                if not _fl.strip(): continue
+                                _fr = json.loads(_fl)
+                                _fa = urllib.parse.urlsplit(str(_fr.get("action", ""))).path
+                                if _fa and _fa == target_path:
+                                    path_in_forms = True
+                                    break
+                    except (OSError, ValueError):
+                        pass
+                if "text/html" in response_type.lower() or confirm is not None or path_in_forms:
+                    print(f"[vnpt] CẢNH BÁO: đã gửi application/json (post_json) tới endpoint HTML form (status={status}, path={target_path}) — đổi sang s.post_form(url, data).", file=sys.stderr)
         if method == "GET" and raw.startswith(_BIN_SIGS):
             print(f"[vnpt] GET returned binary data ({response_type or 'unknown content type'}): {target}", file=sys.stderr)
         if method == "POST" and status == 200 and _login_form(raw):

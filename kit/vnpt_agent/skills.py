@@ -20,6 +20,7 @@ Quy tắc lỗi: HTTP 405 kiểm tra header Allow; HTTP 415 dùng *_json; timeou
 Phân trang: get_all_pages(url, params=..., page_param='page') hoặc pager_info(html); luôn kiểm tra len(items) == total khi API báo total.
 Luồng ghi: lọc/ràng buộc phạm vi cẩn thận từ chính sách trước khi ghi, cập nhật pin_fact(key='plan', ...) với danh sách mục [ ]/[x] cùng save_plan(key, items), thực thi apply_plan(plan_path, apply_fn), xem plan_summary(), và sau mỗi ghi 2xx luôn GET đọc lại trạng thái/số lượng thực; chỉ đảo [ ]→[x] sau khi POST/write và GET đọc lại đều thành công.
 **Ghi snapshot trước khi thay đổi:** luôn ghi lại trạng thái gốc (`before`) trước khi thực hiện POST/write — chụp body/hash để so sánh diff/classification sau khi ghi, thay vì đọc đè lên DB/temp files đã ghi đè.
+Gom tải dữ liệu: dùng 1 script với `s.get_many` để tải toàn bộ danh sách thư/đính kèm/bảng thay vì đọc rời từng mục mỗi lượt.
 """,
     "files_vn": """\
 [SKILL: files_vn]
@@ -29,6 +30,7 @@ Container không có fitz/pymupdf; đọc PDF bằng vk.read_pdf(path), pypdf, p
 Sửa Excel: update_xlsx_cells(path, sheet, updates, out_path=None) để bảo toàn layout, sau đó recalc_xlsx(path) và kiểm tra lỗi công thức (#REF!, #DIV/0!, #VALUE!, #NAME?, None). Đọc .xlsx lớn dùng openpyxl.load_workbook(..., read_only=True) và thử script nặng trên slice nhỏ / kèm timeout.
 LibreOffice headless không tính được `XLOOKUP`/`FILTER`/`UNIQUE` (hay sinh `#NAME?`), nên ưu tiên `VLOOKUP`, `INDEX/MATCH`, `SUMIFS`; khi đọc giá trị đã tính từ file có công thức thì kiểm tra `data_only=True`.
 Vệ sinh VN/thời gian: decode_vn_bytes(raw) -> (text, enc), parse_vn_number(val), parse_vn_date(val), normalize_nfc(s), strip_vn_accents(s), match_vn_entity(text, candidates); luôn kiểm tra múi giờ (UTC vs UTC+7), mã hóa, trùng lặp, khoảng ngày và phạm vi chính sách trước khi tổng hợp.
+Cột ghi chú viết tự do: in toàn bộ danh sách `unique(ghi_chu)` khác rỗng để đọc theo nghĩa trước khi lọc, không lọc mò bằng 1–2 từ khóa regex.
 """,
     "ocr": """\
 [SKILL: ocr]
@@ -36,6 +38,7 @@ PDF có văn bản nhúng: dùng vnpt_kit.read_pdf(path). PDF quét hoặc nhi�
 Giữ high_precision=False với PDF in sạch để tránh HTTP 429; chỉ bật True với văn bản tay, mờ, con dấu, xoay, chữ số nhỏ.
 Kết quả lưu /tmp/work/ocr/*.txt và được index bởi vnpt_kit.ocr_index() trả về {"by_source": {src: [{page, ocr_path, label, kind, tier, chars}]}, "by_ocr_path": {ocr_txt: {...}}}.
 Bỏ qua văn bản filler; chéo tên Việt/dấu/ID so với danh sách chủ/CSDL qua match_vn_entity; xem 1:1 chữ số mập mờ/con dấu/chữ ký/ô kiểm qua view_image(crop=...) (ít nhất 28px).
+Kiểm tra chéo số học: đối chiếu `sum(dòng) == tổng cộng` trên chứng từ; nếu lệch hoặc có con dấu/chữ ký/dấu ✓✗, chạy lại `extract_vision(..., high_precision=True)` hoặc `view_image(crop=...)`.
 """,
     "gui": """\
 [SKILL: gui]
@@ -52,6 +55,7 @@ Trên app desktop có khung ảnh/chứng từ bị tràn: giữ cửa sổ vừ
 **Ghi snapshot trước khi sửa:** ghi lại trạng thái gốc (`before`) trước khi approve/reject/edit, đọc lại UI/DB sau khi thay đổi trước khi ghi đầu ra cuối cùng.
 Điều hướng/xác thực: lưới 100px + phản hồi diff%; nếu màn hình không đổi, dùng Ctrl+F, nhảy URL, hoặc Tab/Enter thay vì lặp click cũ. Sau mỗi save/reject/approve hãy đọc lại trạng thái UI/CSDL thực. Không lặp cắt các góc trống lặp đi lặp lại; kiểm tra từng bản đã render một lần, quyết định theo chính sách, thực hiện lưu/chấp thuận/từ chối, rồi đọc lại UI/CSDL để xác thực. Bảng X11 đầy dọc: chụp screenshot và batch extract_vision(paths=[...]).
 Sau khi bấm Lưu/Gửi/Duyệt trên form hoặc dialog, bắt buộc thấy phản hồi trạng thái thật trên màn hình (thông báo đã lưu, cột trạng thái đổi, hoặc mở lại bản ghi vẫn thấy giá trị mới) — không tự kết luận đã lưu chỉ vì vừa click.
+Đọc PDF/trang dài nhanh bằng `scroll_stitch` hoặc thu nhỏ `ctrl+-` (2–3 lượt). Với bài duyệt nhiều đơn/bản ghi: xử lý cuốn chiếu từng bản ghi (đủ dữ liệu đơn 1 -> bấm Duyệt/Từ chối ngay và xác nhận trạng thái đã đổi -> mới sang đơn 2), không đọc hết toàn bộ rồi mới bấm.
 Trước khi gọi `finish()`, kiểm chứng từng mục `[ ]` trong `[Kế hoạch đã ghim]` (pin_fact với key='plan') trực tiếp với UI/DB thật và chỉ đổi `[ ] -> [x]` sau khi đã xác minh.
 """,
 }
