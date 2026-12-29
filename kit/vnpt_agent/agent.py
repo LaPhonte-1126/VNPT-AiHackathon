@@ -461,8 +461,8 @@ class VNPTBuilderAgent(BaseAgent):
                     filtered_by_flash = False
                     history.append(format_history_line(step, "tool", result.text))
                     history_dirty = True
-                    trigger = len(result.text) > 8000 or (not result.ok and len(result.text) > 4000)
-                    min_len = 4000 if not result.ok else 8000
+                    trigger = len(result.text) > 14000 or (not result.ok and len(result.text) > 4000)
+                    min_len = 4000 if not result.ok else 14000
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
                             and trigger and time.monotonic() >= ctx.flash_cooldown_until
                             and ctx.remaining_sec >= 90 and models.get("flash")):

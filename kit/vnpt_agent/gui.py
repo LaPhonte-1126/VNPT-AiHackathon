@@ -26,6 +26,7 @@ class GuiState:
     seen_screens: dict[str, int] = field(default_factory=dict)
     writes: int = 0
     stuck: int = 0
+    low_diff_clicks: int = 0
     last_click_xy: tuple[int, int] | None = None
     blocked_keys: list[str] = field(default_factory=list)
     native_size: tuple[int, int] = (1280, 720)
@@ -627,6 +628,11 @@ async def execute_gui(
         state.writes += 1
 
     diff = compute_thumb_diff(previous_thumb, valid_raw)
+    has_click = any(a["type"] in ("click", "double_click", "triple_click") for a in actions)
+    if has_click and diff is not None and diff < 0.25:
+        state.low_diff_clicks += 1
+    elif mutating:
+        state.low_diff_clicks = 0
     text = "\n".join(part for part in outputs if part).strip()
     if status:
         text = (text + "\n" if text else "") + status
@@ -636,6 +642,11 @@ async def execute_gui(
         text += (
             f"\n[CẢNH BÁO GUI KẸT stuck={state.stuck}]: Màn hình không đổi — "
             "đọc lại lưới 100px + tâm đỏ, đổi sang Ctrl+F / Tab / Enter / scroll thay vì lặp tọa độ cũ."
+        )
+    if state.low_diff_clicks >= 2 and state.stuck < 2:
+        text += (
+            "\n[LƯU Ý CLICK TRƯỢT: diff < 0.25% liên tiếp — "
+            "dùng view_image(crop=...) phóng to vùng nút/ô hoặc đổi sang Tab/Enter thay vì bấm lại gần tọa độ cũ.]"
         )
     if diff is not None:
         text += f"\ndiff={diff:.2f}%"

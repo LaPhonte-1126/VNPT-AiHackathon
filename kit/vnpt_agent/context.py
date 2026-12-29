@@ -67,7 +67,7 @@ class StateCard:
                 lines.append("- " + action)
         if self.loaded_skills:
             lines.append("loaded_skills=" + ", ".join(self.loaded_skills))
-        if self.has_web_or_gui and self.writes_2xx == 0 and self.gui_actions == 0 and 0 < self.remaining_sec <= 180:
+        if self.has_web_or_gui and self.writes_2xx == 0 and self.gui_actions == 0 and 0 < self.remaining_sec <= 240:
             lines.append(
                 f"reminder=CHƯA GHI WEB/DB (writes_2xx=0, còn {int(self.remaining_sec)}s): "
                 "ưu tiên thực hiện ghi/duyệt thực tế và lưu output rồi đọc lại xác minh."
