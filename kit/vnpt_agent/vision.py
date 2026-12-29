@@ -146,21 +146,26 @@ async def extract_vision_batch(
                 "scans = []\n"
                 "has_pdftotext = bool(shutil.which('pdftotext'))\n"
                 "has_pdfimages = bool(shutil.which('pdfimages'))\n"
+                "img_pages = set()\n"
+                "if allow_text and has_pdfimages:\n"
+                "  try:\n"
+                "    ir = subprocess.run(['pdfimages', '-list', p], capture_output=True, text=True, timeout=10)\n"
+                "    if ir.returncode == 0:\n"
+                "      for ln in (ir.stdout or '').splitlines()[2:]:\n"
+                "        toks = ln.split()\n"
+                "        if toks and toks[0].isdigit():\n"
+                "          img_pages.add(int(toks[0]))\n"
+                "    else:\n"
+                "      img_pages = None\n"
+                "  except Exception:\n"
+                "    img_pages = None\n"
                 "for pg in range(1, min(pages, 20) + 1):\n"
                 "  if allow_text and has_pdftotext:\n"
                 "    try:\n"
                 "      t = subprocess.run(['pdftotext', '-layout', '-f', str(pg), '-l', str(pg), p, '-'], capture_output=True, text=True, timeout=8)\n"
                 "      txt = (t.stdout or '').strip()\n"
                 "      if t.returncode == 0 and len(''.join(txt.split())) >= 100 and txt.count('\\ufffd') <= 3:\n"
-                "        has_embedded_img = False\n"
-                "        if has_pdfimages:\n"
-                "          try:\n"
-                "            ir = subprocess.run(['pdfimages', '-list', '-f', str(pg), '-l', str(pg), p], capture_output=True, text=True, timeout=5)\n"
-                "            img_lines = [ln for ln in (ir.stdout or '').splitlines() if ln.strip()]\n"
-                "            if ir.returncode == 0 and len(img_lines) > 2:\n"
-                "              has_embedded_img = True\n"
-                "          except Exception:\n"
-                "            has_embedded_img = True\n"
+                "        has_embedded_img = (img_pages is None) or (pg in img_pages)\n"
                 "        if not has_embedded_img:\n"
                 "          texts[str(pg)] = txt\n"
                 "          continue\n"
@@ -263,59 +268,59 @@ async def extract_vision_batch(
     sem = asyncio.Semaphore(2)
 
     async def process_chunk(chunk):
-        valid = []
-        for source, page, image_path, kind in chunk:
-            if kind != "image":
-                continue
-            result = read_bytes_fn(image_path)
-            raw = await result if hasattr(result, "__await__") else result
-            if raw:
-                valid.append((source, page, image_path, raw))
-        if not valid:
-            return None
+        async with sem:
+            valid = []
+            for source, page, image_path, kind in chunk:
+                if kind != "image":
+                    continue
+                result = read_bytes_fn(image_path)
+                raw = await result if hasattr(result, "__await__") else result
+                if raw:
+                    valid.append((source, page, image_path, raw))
+            if not valid:
+                return None
 
-        content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
-        if len(valid) > 1:
-            content[0]["text"] += (
-                "\nCó nhiều ảnh đính kèm. Trích xuất riêng từng ảnh theo thứ tự:\n"
-                + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
-                + "\nChỉ bắt đầu mỗi đoạn bằng marker tương ứng."
-            )
-        content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
+            content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
+            if len(valid) > 1:
+                content[0]["text"] += (
+                    "\nCó nhiều ảnh đính kèm. Trích xuất riêng từng ảnh theo thứ tự:\n"
+                    + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
+                    + "\nChỉ bắt đầu mỗi đoạn bằng marker tương ứng."
+                )
+            content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
 
-        sent_dual_pass1 = False
-        pass1_est = 1500 * len(valid)
-        if high_precision and len(valid) == 1:
-            pass1_enh = _enhance_image_bytes(valid[0][3], upscale_small=True)
-            if pass1_enh is not None:
-                content.append({"type": "image_url", "image_url": {"url": _url(pass1_enh)}})
-                content[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản phóng nét & tăng tương phản để soi dấu và nét chữ nhỏ."
-                pass1_est = 3000
-                sent_dual_pass1 = True
-            else:
-                pass1_est = 1500
-        else:
             sent_dual_pass1 = False
             pass1_est = 1500 * len(valid)
+            if high_precision and len(valid) == 1:
+                pass1_enh = _enhance_image_bytes(valid[0][3], upscale_small=True)
+                if pass1_enh is not None:
+                    content.append({"type": "image_url", "image_url": {"url": _url(pass1_enh)}})
+                    content[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản phóng nét & tăng tương phản để soi dấu và nét chữ nhỏ."
+                    pass1_est = 3000
+                    sent_dual_pass1 = True
+                else:
+                    pass1_est = 1500
+            else:
+                sent_dual_pass1 = False
+                pass1_est = 1500 * len(valid)
 
-        response_text = ""
-        chunk_rate_limited = False
-        chunk_had_429 = False
-        saw_429_local = False
-        pt_inc = 0
-        ct_inc = 0
-        ok_chunk = 0
-        err_429_chunk = 0
-        attempt = 0
-        chunk_model = model
-        page_models: list[str] = []
-        if pacer.cooldown_left(chunk_model) > 0:
-            if not (high_precision and pro and chunk_model == pro):
-                order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
-                alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
-                if alt0:
-                    chunk_model = alt0
-        async with sem:
+            response_text = ""
+            chunk_rate_limited = False
+            chunk_had_429 = False
+            saw_429_local = False
+            pt_inc = 0
+            ct_inc = 0
+            ok_chunk = 0
+            err_429_chunk = 0
+            attempt = 0
+            chunk_model = model
+            page_models: list[str] = []
+            if pacer.cooldown_left(chunk_model) > 0:
+                if not (high_precision and pro and chunk_model == pro):
+                    order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
+                    alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
+                    if alt0:
+                        chunk_model = alt0
             while attempt <= 1:
                 try:
                     await pacer.acquire(chunk_model, pass1_est, remaining_sec=rem(), role=_model_role(chunk_model, models))
@@ -503,20 +508,20 @@ async def extract_vision_batch(
                             pacer.record_usage(pro, 0, role=_model_role(pro, models))
                 texts.append(text)
 
-        return {
-            "valid": valid,
-            "texts": texts,
-            "chunk_rate_limited": chunk_rate_limited,
-            "chunk_had_429": chunk_had_429,
-            "single_429_indices": single_429_indices,
-            "chunk_model": chunk_model,
-            "pt_inc": pt_inc,
-            "ct_inc": ct_inc,
-            "ok_chunk": ok_chunk,
-            "err_429_chunk": err_429_chunk,
-            "saw_429": saw_429_local,
-            "page_models": page_models,
-        }
+            return {
+                "valid": valid,
+                "texts": texts,
+                "chunk_rate_limited": chunk_rate_limited,
+                "chunk_had_429": chunk_had_429,
+                "single_429_indices": single_429_indices,
+                "chunk_model": chunk_model,
+                "pt_inc": pt_inc,
+                "ct_inc": ct_inc,
+                "ok_chunk": ok_chunk,
+                "err_429_chunk": err_429_chunk,
+                "saw_429": saw_429_local,
+                "page_models": page_models,
+            }
 
     text_items = [(src, pg, val) for src, pg, val, kind in items if kind == "text"]
     image_items = [(src, pg, val, kind) for src, pg, val, kind in items if kind == "image"]

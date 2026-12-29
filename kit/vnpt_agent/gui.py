@@ -149,16 +149,33 @@ def compute_thumb_diff(raw_a: bytes | None, raw_b: bytes | None) -> float | None
 _GUI_API_KEY_ALIASES: dict[str, str] = {
     "return": "enter",
     "kp_enter": "enter",
+    "enter": "enter",
     "escape": "esc",
+    "esc": "esc",
     "page_down": "pagedown",
+    "pagedown": "pagedown",
     "pgdn": "pagedown",
     "next": "pagedown",
     "page_up": "pageup",
+    "pageup": "pageup",
     "pgup": "pageup",
     "prior": "pageup",
+    "home": "home",
+    "end": "end",
+    "up": "up",
+    "down": "down",
+    "left": "left",
+    "right": "right",
+    "tab": "tab",
+    "backspace": "backspace",
+    "delete": "delete",
+    "del": "delete",
+    "space": "space",
     "control": "ctrl",
     "control_l": "ctrl",
     "control_r": "ctrl",
+    "ctrl_l": "ctrl",
+    "ctrl_r": "ctrl",
     "alt_l": "alt",
     "alt_r": "alt",
     "shift_l": "shift",
@@ -168,6 +185,34 @@ _GUI_API_KEY_ALIASES: dict[str, str] = {
     "equal": "=",
     "equals": "=",
 }
+
+
+def _x11_unicode_fallback_cmd(raw_text: str, display: str) -> str:
+    """Type mixed ASCII/Vietnamese Unicode reliably with xdotool alone (preserves uppercase diacritics like 'À')."""
+    cmds: list[str] = []
+    ascii_buf: list[str] = []
+
+    def flush_ascii() -> None:
+        if ascii_buf:
+            chunk = "".join(ascii_buf)
+            ascii_buf.clear()
+            cmds.append(f"DISPLAY={display} xdotool type --clearmodifiers --delay 15 -- {shlex.quote(chunk)}")
+
+    for ch in raw_text:
+        code = ord(ch)
+        if 32 <= code <= 126:
+            ascii_buf.append(ch)
+        elif ch == "\n":
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Return")
+        elif ch == "\t":
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Tab")
+        else:
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers --delay 15 U{code:04X}")
+    flush_ascii()
+    return " && ".join(cmds) if cmds else "true"
 
 _X11_KEY_ALIASES: dict[str, str] = {
     "enter": "Return",
@@ -469,8 +514,9 @@ async def execute_gui(
                     raw_text = unicodedata.normalize("NFC", str(action.get("text", "")))
                     qtext = shlex.quote(raw_text)
                     if any(ord(c) > 127 for c in raw_text):
+                        fb_cmd = _x11_unicode_fallback_cmd(raw_text, display)
                         cmd_items.append(
-                            f"sh -c {shlex.quote(f'if command -v xclip >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xclip -selection clipboard && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; elif command -v xsel >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xsel -b -i && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; else DISPLAY={display} xdotool type --delay 20 -- {qtext}; fi')}"
+                            f"sh -c {shlex.quote(f'if command -v xclip >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xclip -selection clipboard && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; elif command -v xsel >/dev/null 2>&1; then printf %s {qtext} | DISPLAY={display} xsel -b -i && DISPLAY={display} xdotool key --clearmodifiers ctrl+v; else {fb_cmd}; fi')}"
                         )
                     else:
                         cmd_items.append(f"xdotool type --delay 20 -- {qtext}")

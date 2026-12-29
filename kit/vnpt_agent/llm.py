@@ -335,7 +335,7 @@ async def call_llm(
     actual_effort = effort
 
     def timeout_cap() -> float:
-        base = 48.0 if "pro" in actual_model.lower() else 35.0
+        base = (75.0 if actual_effort == "xhigh" else 48.0) if "pro" in actual_model.lower() else 35.0
         left = max(0.0, remaining_sec - (time.monotonic() - started))
         return min(base, max(12.0, left - 20.0))
 
@@ -459,12 +459,33 @@ async def call_llm(
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
         except (RateLimitError, APIError) as exc:
-            is_429 = isinstance(exc, RateLimitError) or _status_code(exc) == 429
-            if not is_429:
+            status_code = _status_code(exc)
+            is_429 = isinstance(exc, RateLimitError) or status_code == 429
+            is_5xx = status_code in (500, 502, 503, 504)
+            if not is_429 and not is_5xx:
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
             elapsed = time.monotonic() - started
             left = max(0.0, remaining_sec - elapsed)
+            if is_5xx:
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
+                pacer.mark_429(actual_model, 15.0, match_pending=False)
+                if cooldown_until is not None:
+                    cooldown_until[actual_model] = time.monotonic() + 15.0
+                if attempt >= 3:
+                    raise
+                backoff = min(2.0 * attempt, max(0.0, left - 25.0))
+                if backoff > 0:
+                    await asyncio.sleep(backoff)
+                if alt_models:
+                    alt, alt_effort = _alt_pool(
+                        actual_model, alt_models, cooldown_until=cooldown_until,
+                        allow_flash=(allow_flash_on_failover and _allow_flash(
+                            alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
+                    if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
+                        actual_model = alt
+                        actual_effort = alt_effort
+                continue
             wait = rate_limit_wait(exc, attempt, left)
             pacer.mark_429(actual_model, max(wait, 5.0), match_pending=False)
             if cooldown_until is not None:

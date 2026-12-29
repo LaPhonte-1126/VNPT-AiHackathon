@@ -37,6 +37,7 @@ from .tools import (
     dispatch_tool,
     extract_expected_json_keys,
     extract_expected_outputs,
+    extract_protected_dirs,
     find_missing_outputs,
 )
 from .trajectory import TrajectoryWriter
@@ -169,11 +170,12 @@ class VNPTBuilderAgent(BaseAgent):
         finally:
             local_path.unlink(missing_ok=True)
 
-    async def _snapshot_hashes(self, env: BaseEnvironment) -> dict[str, str]:
+    async def _snapshot_hashes(self, env: BaseEnvironment, protected_dirs: tuple[str, ...] | None = None) -> dict[str, str]:
         from .tools import PROTECTED_DIRS
+        roots = protected_dirs if protected_dirs is not None else PROTECTED_DIRS
         code = (
             "import hashlib,json,os\n"
-            "roots=" + repr(PROTECTED_DIRS) + "\n"
+            "roots=" + repr(roots) + "\n"
             "out={}\n"
             "for r in roots:\n"
             " if os.path.isdir(r):\n"
@@ -237,7 +239,8 @@ class VNPTBuilderAgent(BaseAgent):
             trace_full.parent.mkdir(parents=True, exist_ok=True)
 
         probe_text, has_web, gui_backend, x11_display, app_files = await self._probe_env(environment)
-        initial_hashes = await self._snapshot_hashes(environment)
+        protected_dirs = extract_protected_dirs(instruction)
+        initial_hashes = await self._snapshot_hashes(environment, protected_dirs)
         state = StateCard()
         gui_state = GuiState()
 
@@ -252,7 +255,8 @@ class VNPTBuilderAgent(BaseAgent):
                      initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web,
                      expected_outputs=extract_expected_outputs(instruction),
                      expected_json_keys=extract_expected_json_keys(instruction),
-                     instruction=instruction)
+                     instruction=instruction,
+                     protected_dirs=protected_dirs)
         skill_keys = select_skills(
             has_web=has_web,
             gui_backend=gui_backend,
@@ -288,6 +292,7 @@ class VNPTBuilderAgent(BaseAgent):
         pro_turns = 0
         last_tool = ""
         last_summary_sig = ""
+        last_summary_text = ""
         verify_now = False
         cooldown_until = llm.pacer.cooldown_until
         wrapup_warned = False
@@ -374,12 +379,14 @@ class VNPTBuilderAgent(BaseAgent):
                     if saw_429:
                         ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     if summary_text:
-                        view_messages.insert(2, {
-                            "role": "user",
-                            "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text,
-                        })
+                        last_summary_text = summary_text
                         ctx.last_prompt_tokens += s_pt
                         ctx.last_completion_tokens += s_ct
+                if cstats.get("dropped_turns", 0) >= 2 and last_summary_text:
+                    view_messages.insert(2, {
+                        "role": "user",
+                        "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + last_summary_text,
+                    })
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
                     await sync_history()
                 llm_started = time.monotonic()
@@ -519,13 +526,13 @@ class VNPTBuilderAgent(BaseAgent):
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
-                    if result.ok and not escalated and getattr(gui_state, "stuck", 0) < 2:
-                        recent_errors = 0
                     if result.done:
                         finished = True
                         _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
+                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2:
+                    recent_errors = 0
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
                 after_pin = step_after_pin

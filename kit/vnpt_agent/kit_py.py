@@ -103,6 +103,7 @@ class HttpSession:
         self.cookie = cookie.strip()
         self.base_url = base_url.rstrip("/")
         self._confirm_warned: set = set()
+        self._endpoint_writes: dict[tuple[str, str], int] = {}
 
     @classmethod
     def from_session_file(cls, path: str = "/app/.session", base_url: str = ""):
@@ -193,8 +194,14 @@ class HttpSession:
                               f"— đọc nội dung phản hồi và kiểm tra lại danh sách/DB TRƯỚC khi gửi lại; có thể server đã lưu rồi render lại form, hoặc đang chờ bước xác nhận 2 bước.",
                               file=sys.stderr)
             _log_write(method, target, status, digest, raw, confirmed=confirmed_write)
-            sent_json = "json" in (content_type or "").lower()
             target_path = urllib.parse.urlsplit(target).path
+            if confirmed_write and 200 <= status < 300 and not is_login:
+                _ek = (method, target_path)
+                _cnt = self._endpoint_writes.get(_ek, 0) + 1
+                self._endpoint_writes[_ek] = _cnt
+                if _cnt in (6, 10, 15, 20):
+                    print(f"[vnpt] LƯU Ý: {method} {target_path} đã ghi 2xx {_cnt} lần trong phiên — kiểm tra DB tránh ghi trùng lặp.", file=sys.stderr)
+            sent_json = "json" in (content_type or "").lower()
             if sent_json:
                 path_in_forms = False
                 if status in (400, 415, 422):
@@ -493,10 +500,26 @@ def read_table(path, sheet=None) -> list[dict]:
         return [data] if isinstance(data, dict) else []
     if ext in (".csv", ".tsv", ".txt"): return _read_csv(path)
     if ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        try:
+            use_merged = os.path.getsize(path) <= 2_000_000
+        except OSError:
+            use_merged = False
+        wb = openpyxl.load_workbook(path, read_only=not use_merged, data_only=True)
         try:
             ws = wb[sheet] if sheet else wb.active
-            rows = list(ws.iter_rows(values_only=True))
+            merged_map = {}
+            if use_merged and getattr(ws, "merged_cells", None) and ws.merged_cells.ranges:
+                for rng in ws.merged_cells.ranges:
+                    top_val = ws.cell(rng.min_row, rng.min_col).value
+                    for mr in range(rng.min_row, rng.max_row + 1):
+                        for mc in range(rng.min_col, rng.max_col + 1):
+                            merged_map[(mr, mc)] = top_val
+            if merged_map:
+                rows = []
+                for r_idx, row in enumerate(ws.iter_rows(values_only=True), 1):
+                    rows.append(tuple(merged_map.get((r_idx, c_idx), val) for c_idx, val in enumerate(row, 1)))
+            else:
+                rows = list(ws.iter_rows(values_only=True))
             first = next((i for i, row in enumerate(rows) if any(v is not None and str(v).strip() for v in row)), None)
             if first is None: return []
             headers = _headers(rows[first])
@@ -613,14 +636,8 @@ def write_xlsx(path, sheets, recalc=False) -> str:
 
 
 def read_pdf(path, page_start=1, page_end=None, timeout=20) -> str:
-    from pypdf import PdfReader
-    try:
-        reader = PdfReader(path)
-        pages = reader.pages[max(page_start - 1, 0):page_end]
-        text = "\n".join(page.extract_text() or "" for page in pages)
-    except (OSError, ValueError, zipfile.BadZipFile): text = ""
-    if text.strip(): return text
     pdf_err = ""
+    text = ""
     if shutil.which("pdftotext"):
         args = ["pdftotext", "-f", str(max(1, page_start))]
         if page_end is not None: args += ["-l", str(page_end)]
@@ -636,6 +653,39 @@ def read_pdf(path, page_start=1, page_end=None, timeout=20) -> str:
                 pdf_err = f"pdftotext rc={proc.returncode}: {proc.stderr.decode('utf-8', 'replace').strip()[:200]}"
         except (OSError, subprocess.SubprocessError) as exc:
             pdf_err = f"pdftotext error: {exc}"
+    try:
+        from pypdf import PdfReader
+        reader = PdfReader(path)
+        pages = reader.pages[max(page_start - 1, 0):page_end]
+        pypdf_text = "\n".join(page.extract_text() or "" for page in pages)
+        if pypdf_text.strip():
+            return pypdf_text
+    except (OSError, ValueError, zipfile.BadZipFile, ImportError):
+        pass
+    try:
+        by_src = ocr_index().get("by_source") or {}
+        norm_p = os.path.abspath(os.fspath(path))
+        matched_recs = by_src.get(os.fspath(path)) or by_src.get(norm_p)
+        if not matched_recs:
+            for k, recs in by_src.items():
+                if os.path.abspath(str(k)) == norm_p:
+                    matched_recs = recs
+                    break
+        if matched_recs:
+            ocr_parts = []
+            for rec in sorted(matched_recs, key=lambda r: int(r.get("page", 1))):
+                pg = int(rec.get("page", 1))
+                if pg < max(1, page_start):
+                    continue
+                if page_end is not None and pg > page_end:
+                    continue
+                op = rec.get("ocr_path", "")
+                if op and os.path.isfile(op):
+                    ocr_parts.append(Path(op).read_text(encoding="utf-8", errors="replace"))
+            if any(p.strip() for p in ocr_parts):
+                return "\n".join(ocr_parts)
+    except (OSError, ValueError, TypeError):
+        pass
     if not text.strip():
         if pdf_err:
             print(f"[vnpt] read_pdf: failed for {path} ({pdf_err})", file=sys.stderr)
@@ -647,22 +697,56 @@ def read_pdf(path, page_start=1, page_end=None, timeout=20) -> str:
 def read_docx(path) -> list[str]:
     from docx import Document
     doc = Document(path)
-    result = [p.text for p in doc.paragraphs if p.text.strip()]
+    result = []
+    seen_hf = set()
+
+    def _collect_part(part):
+        for p in part.paragraphs:
+            t = p.text.strip()
+            if t and t not in seen_hf:
+                seen_hf.add(t)
+                result.append(t)
+        for table in part.tables:
+            for row in table.rows:
+                line = " | ".join(cell.text.strip() for cell in row.cells)
+                if line.strip(" |") and line not in seen_hf:
+                    seen_hf.add(line)
+                    result.append(line)
+
+    for sec in doc.sections:
+        _collect_part(sec.header)
+    for p in doc.paragraphs:
+        if p.text.strip():
+            result.append(p.text)
     for table in doc.tables:
-        for row in table.rows: result.append(" | ".join(cell.text.strip() for cell in row.cells))
+        for row in table.rows:
+            result.append(" | ".join(cell.text.strip() for cell in row.cells))
+    for sec in doc.sections:
+        _collect_part(sec.footer)
     return result
 
 
-def read_xml(path, max_items=200) -> list[dict]:
+_XML_SKIP_TAGS = {"Signature", "DSig", "X509Certificate", "X509Data", "SignedInfo", "SignatureValue"}
+
+
+def read_xml(path, max_items=400) -> list[dict]:
     root = ET.parse(path).getroot()
     result = []
     total = 0
-    for node in root.iter():
-        if node is root: continue
-        total += 1
-        if len(result) >= max_items: continue
-        result.append({"tag": node.tag.rsplit("}", 1)[-1], "text": (node.text or "").strip(),
-                       "attrs": dict(node.attrib)})
+
+    def _walk(node):
+        nonlocal total
+        for child in node:
+            tag = child.tag.rsplit("}", 1)[-1]
+            if tag in _XML_SKIP_TAGS:
+                continue
+            total += 1
+            if len(result) < max_items:
+                result.append({"tag": tag, "text": (child.text or "").strip(),
+                               "attrs": dict(child.attrib)})
+            _walk(child)
+
+    _walk(root)
     if total > max_items:
         print(f"[vnpt] read_xml: truncated at max_items={max_items}", file=sys.stderr)
     return result
