@@ -241,9 +241,10 @@ async def extract_vision_batch(
     if not model:
         return "Không tìm thấy model vision.", 0, 0, False, []
     batch_started = time.monotonic()
+    batch_budget = min(180.0, max(35.0, remaining_sec - 150.0))
 
     def rem() -> float:
-        return max(0.0, remaining_sec - (time.monotonic() - batch_started))
+        return max(0.0, min(remaining_sec, batch_budget) - (time.monotonic() - batch_started))
 
     base_prompt = (
         "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
@@ -265,10 +266,32 @@ async def extract_vision_batch(
     err_429_count = 0
     pack_size = 1 if high_precision else 4
 
+    text_items = [(src, pg, val) for src, pg, val, kind in items if kind == "text"]
+    image_items = [(src, pg, val, kind) for src, pg, val, kind in items if kind == "image"]
+    reocr_cap = 8 if len(image_items) > 12 else len(image_items)
+    reocr_used = [0]
     sem = asyncio.Semaphore(2)
 
     async def process_chunk(chunk):
         async with sem:
+            if rem() <= 5.0:
+                skipped = [(s, p, ip, b"") for s, p, ip, k in chunk if k == "image"]
+                if not skipped:
+                    return None
+                return {
+                    "valid": skipped,
+                    "texts": ["[OCR ERROR timeout_budget] (Hết ngân sách thời gian lô OCR — chia nhỏ số tệp nếu cần)"] * len(skipped),
+                    "chunk_rate_limited": False,
+                    "chunk_had_429": False,
+                    "single_429_indices": set(),
+                    "chunk_model": model,
+                    "pt_inc": 0,
+                    "ct_inc": 0,
+                    "ok_chunk": 0,
+                    "err_429_chunk": 0,
+                    "saw_429": False,
+                    "page_models": [model] * len(skipped),
+                }
             valid = []
             for source, page, image_path, kind in chunk:
                 if kind != "image":
@@ -450,7 +473,9 @@ async def extract_vision_batch(
                 if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
                         and pro and rem() >= 25
                         and not already_pro_dual
+                        and reocr_used[0] < reocr_cap
                         and any(tag in text.lower() for tag in tags)):
+                    reocr_used[0] += 1
                     pt_before = pt_inc
                     ct_before = ct_inc
                     try:
@@ -523,8 +548,6 @@ async def extract_vision_batch(
                 "page_models": page_models,
             }
 
-    text_items = [(src, pg, val) for src, pg, val, kind in items if kind == "text"]
-    image_items = [(src, pg, val, kind) for src, pg, val, kind in items if kind == "image"]
     chunks = [image_items[start:start + pack_size] for start in range(0, len(image_items), pack_size)]
     chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks]) if chunks else []
 

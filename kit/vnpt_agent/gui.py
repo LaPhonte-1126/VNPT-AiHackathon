@@ -327,7 +327,17 @@ def _api_payload(action: dict) -> list[dict]:
                  "to_x": int(action.get("to_x", action.get("end_x", action.get("x", 0)))),
                  "to_y": int(action.get("to_y", action.get("end_y", action.get("y", 0))))}]
     if kind == "type":
-        return [{"type": "type", "text": str(action.get("text", ""))}]
+        text = str(action.get("text", "")).replace("\r\n", "\n").replace("\r", "\n")
+        if "\n" not in text:
+            return [{"type": "type", "text": text}]
+        out_payloads: list[dict] = []
+        parts = text.split("\n")
+        for idx, part in enumerate(parts):
+            if part:
+                out_payloads.append({"type": "type", "text": part})
+            if idx < len(parts) - 1:
+                out_payloads.append({"type": "key", "keys": ["enter"]})
+        return out_payloads or [{"type": "key", "keys": ["enter"]}]
     if kind == "key":
         raw_keys = action.get("keys") or []
         norm_keys = [_GUI_API_KEY_ALIASES.get(str(k).strip().lower(), str(k)) for k in raw_keys if str(k).strip()]

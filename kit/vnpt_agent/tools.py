@@ -582,17 +582,28 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
 
 async def _run_independent_critic(ctx: RunCtx, outputs: list[dict], summary: str, writes_summary: str = "") -> tuple[str, str]:
     """One-shot fresh-context v-pro audit to catch silent errors before finish()."""
+    pro_model = (ctx.models or {}).get("pro", "")
+    swift_model = (ctx.models or {}).get("swift", "")
     if (
         os.environ.get("VNPT_CRITIC", "1") == "0"
         or ctx.critic_runs >= 1
         or ctx.remaining_sec < 40.0
         or ctx.client is None
-        or not (ctx.models or {}).get("pro")
+        or not (pro_model or swift_model)
         or not ctx.instruction
     ):
         return "", "SKIPPED"
     ctx.critic_runs += 1
-    pro_model = ctx.models["pro"]
+    candidates: list[tuple[str, str]] = []
+    if pro_model and llm.pacer.cooldown_left(pro_model) <= 2.0:
+        candidates.append((pro_model, "pro"))
+        if swift_model and swift_model != pro_model:
+            candidates.append((swift_model, "swift"))
+    else:
+        if swift_model:
+            candidates.append((swift_model, "swift"))
+        if pro_model and pro_model != swift_model:
+            candidates.append((pro_model, "pro"))
     pinned_parts = [f"- {k}: {v}" for k, v in ctx.state.pinned.items() if k != "plan"]
     pinned_text = "\n".join(pinned_parts)[:3500] or "(không có)"
     out_parts = []
@@ -638,38 +649,49 @@ async def _run_independent_critic(ctx: RunCtx, outputs: list[dict], summary: str
                     ]
         except Exception:
             user_content = user_text
-    try:
-        resp = await asyncio.wait_for(
-            ctx.client.chat.completions.create(
-                model=pro_model,
-                messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": user_content}],
-                max_tokens=3072,
-                temperature=0.0,
-                reasoning_effort="low",
-                timeout=35.0,
-            ),
-            timeout=38.0,
-        )
-    except Exception:
-        return "", "ERR"
-    usage = getattr(resp, "usage", None)
-    if usage is not None:
-        pt = int(getattr(usage, "prompt_tokens", 0) or 0)
-        ct = int(getattr(usage, "completion_tokens", 0) or 0)
-        ctx.last_prompt_tokens += pt
-        ctx.last_completion_tokens += ct
-        total = int(getattr(usage, "total_tokens", 0) or (pt + ct))
-        if total:
-            llm.pacer.record_usage(pro_model, total, role="pro", match_pending=False)
-    choices = getattr(resp, "choices", None) or []
-    if not choices:
-        return "", "EMPTY"
-    content = str(getattr(choices[0].message, "content", None) or "").strip()
-    if not content:
-        return "", "EMPTY"
-    if re.match(r"^PASS\b", content, re.I):
-        return "", "PASS"
-    return content[:1500], "FLAGGED"
+    last_status = "ERR"
+    for cand_model, cand_role in candidates:
+        kwargs: dict[str, Any] = {
+            "model": cand_model,
+            "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_content}],
+            "max_tokens": 3072,
+            "temperature": 0.0,
+            "timeout": 35.0,
+        }
+        if cand_role == "pro":
+            kwargs["reasoning_effort"] = "low"
+        try:
+            resp = await asyncio.wait_for(
+                ctx.client.chat.completions.create(**kwargs),
+                timeout=38.0,
+            )
+        except Exception as exc:
+            sc = getattr(exc, "status_code", None)
+            last_status = f"ERR:{sc}" if sc else f"ERR:{type(exc).__name__[:12]}"
+            if sc == 429 or "429" in str(exc) or type(exc).__name__ == "RateLimitError":
+                llm.pacer.mark_429(cand_model, 15.0, match_pending=False)
+            continue
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+            ct = int(getattr(usage, "completion_tokens", 0) or 0)
+            ctx.last_prompt_tokens += pt
+            ctx.last_completion_tokens += ct
+            total = int(getattr(usage, "total_tokens", 0) or (pt + ct))
+            if total:
+                llm.pacer.record_usage(cand_model, total, role=cand_role, match_pending=False)
+        choices = getattr(resp, "choices", None) or []
+        if not choices:
+            last_status = f"EMPTY:{cand_role}"
+            continue
+        content = str(getattr(choices[0].message, "content", None) or "").strip()
+        if not content:
+            last_status = f"EMPTY:{cand_role}"
+            continue
+        if re.match(r"^PASS\b", content, re.I):
+            return "", f"PASS:{cand_role}"
+        return content[:1500], f"FLAGGED:{cand_role}"
+    return "", last_status
 
 
 async def _finish(args: dict, ctx: RunCtx) -> ToolResult:

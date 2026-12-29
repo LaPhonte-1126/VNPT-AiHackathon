@@ -12,6 +12,7 @@ ENV VNPT_WHEELHOUSE_DIR=/opt/vnpt_wheels/py312-linux \
     VNPT_PACER_RPM=28 \
     VNPT_SWIFT_THINKING=1 \
     VNPT_CRITIC=1 \
+    LITELLM_LOCAL_MODEL_COST_MAP=True \
     PYTHONDONTWRITEBYTECODE=1
 
 RUN chmod -R a+rX /harness/vnpt_agent /opt/vnpt_wheels
