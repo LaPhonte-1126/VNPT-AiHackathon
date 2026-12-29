@@ -367,6 +367,16 @@ def _guard(name: str, args: dict, ctx: RunCtx | None = None) -> str:
         command = str(args.get("command", ""))
         if "-b /app/.session" in command or "--cookie /app/.session" in command:
             return 'Cookie hint: dùng curl -H "Cookie: $(cat /app/.session)" hoặc vnpt_kit.HttpSession.from_session_file("/app/.session").'
+        if ctx is not None and ctx.gui_backend == "x11":
+            active = "\n".join(line for line in command.splitlines() if not line.lstrip().startswith("#"))
+            if re.search(r"\bxdotool\b", active) and re.search(
+                r"\b(?:click|mousedown|mouseup|mousemove|mousemove_relative|type|key|keydown|keyup)\b", active
+            ):
+                return (
+                    "Chặn: không dùng xdotool click/type/key/mousemove mù trong run_bash — "
+                    "hãy dùng gui_act(actions=[...]) để nhận ảnh lưới 100px, tâm đỏ, diff% và cập nhật gui_actions "
+                    "(run_bash chỉ dùng cho lệnh đọc/quản lý cửa sổ như search/getwindowgeometry)."
+                )
     return ""
 
 
@@ -451,6 +461,7 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
     elif sentinel in out:
         out, sync_raw = out.rsplit(sentinel, 1)
     sync_warn = ""
+    err_tail = 0
     if sync_raw.strip():
         try:
             payload = json.loads(sync_raw.strip().splitlines()[-1])
@@ -471,6 +482,11 @@ async def _exec_python(args: dict, ctx: RunCtx) -> ToolResult:
     else:
         sync_warn = f"\n[vnpt] state sync missing (rc={rc}) — StateCard writes/output may be stale"
     text = (combine_out_err(out, err).strip() or f"exit_code={rc}") + sync_warn
+    if ctx.has_web and err_tail > 0:
+        text += (
+            "\n[Gợi ý HTTP >=400]: Dừng đoán URL/payload — in nguyên văn <form>/<input>/<select>/<a href> "
+            "và file .js của trang menu & trang chi tiết để xem đúng action/field server mong đợi."
+        )
     return ToolResult(text, ok=rc == 0, mut_2xx=ctx.state.writes_2xx)
 
 
@@ -691,6 +707,42 @@ async def _run_independent_critic(ctx: RunCtx, outputs: list[dict], summary: str
         if re.match(r"^PASS\b", content, re.I):
             return "", f"PASS:{cand_role}"
         return content[:1500], f"FLAGGED:{cand_role}"
+    if last_status == "ERR:429" and ctx.remaining_sec >= 55 and swift_model:
+        await asyncio.sleep(2.5)
+        retry_kwargs: dict[str, Any] = {
+            "model": swift_model,
+            "messages": [{"role": "system", "content": sys_msg}, {"role": "user", "content": user_content}],
+            "max_tokens": 3072,
+            "temperature": 0.0,
+            "timeout": 30.0,
+        }
+        try:
+            resp = await asyncio.wait_for(
+                ctx.client.chat.completions.create(**retry_kwargs),
+                timeout=33.0,
+            )
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                ctx.last_prompt_tokens += pt
+                ctx.last_completion_tokens += ct
+                total = int(getattr(usage, "total_tokens", 0) or (pt + ct))
+                if total:
+                    llm.pacer.record_usage(swift_model, total, role="swift", match_pending=False)
+            choices = getattr(resp, "choices", None) or []
+            content = str(getattr(choices[0].message, "content", None) or "").strip() if choices else ""
+            if not content:
+                last_status = "EMPTY:swift"
+            elif re.match(r"^PASS\b", content, re.I):
+                return "", "PASS:swift"
+            else:
+                return content[:1500], "FLAGGED:swift"
+        except Exception as exc:
+            sc = getattr(exc, "status_code", None)
+            last_status = f"ERR:{sc}" if sc else f"ERR:{type(exc).__name__[:12]}"
+            if sc == 429 or "429" in str(exc) or type(exc).__name__ == "RateLimitError":
+                llm.pacer.mark_429(swift_model, 15.0, match_pending=False)
     return "", last_status
 
 
@@ -896,19 +948,26 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
                     lines.append(f"  preview: {pr}")
         else:
             lines.append("(không có file)")
+        critic_status = ""
         if ctx.finish_checks == 1:
             critic_note, critic_status = await _run_independent_critic(ctx, outputs, summary, writes_summary=writes_summary)
             lines[0] = lines[0] + f" | critic={critic_status}"
             if critic_note:
                 lines.append("[PHẢN BIỆN ĐỘC LẬP — kiểm chứng & sửa ngay nếu đúng]")
                 lines.append(critic_note)
-        # Concise factual instruction
-        lines.append(
-            "Kiểm chứng trước finish: (1) đối chiếu biên ngày (>= vs >), thứ tự ưu tiên mã lý do và mục loại trừ trong quy chế; "
-            "(2) kiểm tra chéo số học (tổng dòng == tổng tiền, làm tròn, dấu); "
-            "(3) đối chiếu từng khóa /app/output/* với trạng thái DB/UI thực (đọc lại từ nguồn thực); "
-            "(4) sửa ngay nếu lệch, nếu khớp hoàn toàn thì gọi finish() lại."
-        )
+        # Concise factual instruction (avoid redundant deep checks after a clean Critic PASS)
+        if critic_status.startswith("PASS:") and not issues and unchecked == 0:
+            lines.append(
+                "Critic độc lập đã PASS và không có cảnh báo định dạng/kế hoạch chưa xong — "
+                "nếu số liệu đã khớp với lần đọc lại gần nhất thì gọi finish() ngay, chỉ chạy thêm tool khi bạn tự phát hiện lệch."
+            )
+        else:
+            lines.append(
+                "Kiểm chứng trước finish: (1) đối chiếu biên ngày (>= vs >), thứ tự ưu tiên mã lý do và mục loại trừ trong quy chế; "
+                "(2) kiểm tra chéo số học (tổng dòng == tổng tiền, làm tròn, dấu); "
+                "(3) đối chiếu từng khóa /app/output/* với trạng thái DB/UI thực (đọc lại từ nguồn thực); "
+                "(4) sửa ngay nếu lệch, nếu khớp hoàn toàn thì gọi finish() lại."
+            )
         text = "\n".join(lines)
         return ToolResult(text, ok=True)  # done=False — agent.py:381 automatically sets verify_now = True
     return ToolResult("đã hoàn thành", ok=True, done=True)

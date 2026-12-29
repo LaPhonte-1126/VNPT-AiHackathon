@@ -26,6 +26,7 @@ class GuiState:
     seen_screens: dict[str, int] = field(default_factory=dict)
     writes: int = 0
     stuck: int = 0
+    wait_stuck: int = 0
     low_diff_clicks: int = 0
     last_click_xy: tuple[int, int] | None = None
     blocked_keys: list[str] = field(default_factory=list)
@@ -431,6 +432,16 @@ async def execute_gui(
 
     mutating = any(a["type"] in ("click", "double_click", "triple_click", "drag", "type", "key") for a in actions)
     pure_screenshot = all(a["type"] == "screenshot" for a in actions)
+
+    def _wait_sec(a: dict) -> float:
+        if a.get("type") != "wait":
+            return 0.0
+        try:
+            return float(a["seconds"]) if a.get("seconds") is not None else float(a.get("ms", 0)) / 1000.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    long_wait_only = (not mutating) and (not pure_screenshot) and any(_wait_sec(a) >= 3.0 for a in actions)
     outputs, frames = [], []
     ok = True
     capture_ok = False
@@ -610,15 +621,23 @@ async def execute_gui(
             status = "KHÔNG đổi"
             if mutating and not pure_screenshot:
                 state.stuck += 1
+                state.wait_stuck = 0
                 status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
+            elif long_wait_only:
+                state.wait_stuck += 1
+                if state.wait_stuck >= 2:
+                    state.stuck += 1
+                    status += " (màn hình đứng yên dù đã chờ lâu — thử bấm F5/Ctrl+R tải lại hoặc thao tác khác thay vì tăng wait)"
             if any(a["type"] == "scroll" for a in actions):
                 status += "\n(scroll không đổi: thử đảo dấu dy, bấm PageDown/End, hoặc kéo thanh cuộn bằng drag)"
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
             changed, state.stuck = True, 0 if mutating else state.stuck
+            state.wait_stuck = 0
         else:
             status = f"MÀN HÌNH: S{sid}"
             changed = True
+            state.wait_stuck = 0
             if mutating:
                 state.stuck = 0
         state.last_sha, state.last_thumb = sha, valid_raw

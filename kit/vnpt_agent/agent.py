@@ -119,7 +119,7 @@ class VNPTBuilderAgent(BaseAgent):
                 still_pkgs = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing]
                 still = "python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-cache-dir " + " ".join(shlex.quote(p) for p in still_pkgs)
                 orc, _, _ = await self._exec(environment, still, 120)
-                if orc != 0:
+                if orc != 0 and orc != 124:
                     await self._exec(environment, still.replace("pip install ", "pip install --break-system-packages ", 1), 120)
         except (OSError, RuntimeError, asyncio.TimeoutError, tarfile.TarError):
             pass
@@ -498,7 +498,13 @@ class VNPTBuilderAgent(BaseAgent):
                     })
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if fn == "finish" and not result.done:
-                        verify_now = True
+                        clean_pass = (
+                            "| critic=PASS:" in result.text
+                            and "[CẢNH BÁO ĐỊNH DẠNG" not in result.text
+                            and "unchecked_plan=" not in result.text
+                        )
+                        if not clean_pass:
+                            verify_now = True
                     elif fn != "gui_act" and prev_writes == 0 and state.writes_2xx > 0:
                         verify_now = True
                     new_skills = detect_runtime_skills(result.text, injected_skills)
@@ -513,7 +519,7 @@ class VNPTBuilderAgent(BaseAgent):
                     step_after_pin = step_after_pin or result.is_pin
                     step_has_image = step_has_image or result.is_image or bool(result.image_url) or (fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 1)
                     escalated = False
-                    if fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 2:
+                    if fn == "gui_act" and (getattr(gui_state, "stuck", 0) >= 2 or getattr(gui_state, "low_diff_clicks", 0) >= 3):
                         recent_errors += 1
                         clean_step = False
                         escalated = True
@@ -531,7 +537,7 @@ class VNPTBuilderAgent(BaseAgent):
                         _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
-                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2:
+                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2 and getattr(gui_state, "low_diff_clicks", 0) < 3:
                     recent_errors = 0
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
