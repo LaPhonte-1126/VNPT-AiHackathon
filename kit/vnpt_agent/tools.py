@@ -725,22 +725,21 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     if norm_key.lower() == "plan":
         if role and role != "pro":
             if ctx.plan_author_role == "pro" and ctx.state.pinned.get(norm_key):
+                # Do not throw ok=False (avoids false error-recovery loops); record progress cleanly.
+                ctx.state.pinned["progress"] = fact[:3500]
                 return ToolResult(
-                    "pin_fact(plan) bị từ chối: không cho phép v-swift ghi đè kế hoạch đã được v-pro chốt "
-                    "(không cần tick [x] vào plan; dùng key 'progress' hoặc gọi finish()).",
-                    ok=False,
+                    "đã lưu cập nhật tiến độ vào key 'progress' (giữ nguyên 'plan' do v-pro chốt).",
+                    ok=True,
+                    is_pin=False,
                 )
-            rem_now = float(ctx.remaining_sec) if _is_finite_num(ctx.remaining_sec) else 300.0
-            if rem_now >= 60.0:
-                return ToolResult(
-                    "pin_fact(plan) bị từ chối: chỉ v-pro được chốt key 'plan' để tránh sai quy tắc/ngoại lệ; "
-                    "lượt tiếp theo v-pro sẽ rà soát dữ liệu gốc và chốt 'plan'. v-swift hãy dùng key phụ (vd. 'notes') hoặc chạy exec_python tổng hợp dữ liệu.",
-                    ok=False,
-                )
-            draft_tag = "[NHÁP v-swift — v-pro PHẢI đối chiếu lại từng mục với dữ liệu gốc trước khi ghi output]"
-            if not fact.startswith(draft_tag):
-                fact = f"{draft_tag}\n{fact}"
-            ctx.plan_author_role = role
+            draft_tag = "[NHÁP v-swift — v-pro đối chiếu dữ liệu gốc trước khi ghi output]"
+            draft_val = fact if fact.startswith(draft_tag) else f"{draft_tag}\n{fact}"
+            ctx.state.pinned["draft_plan"] = draft_val[:3500]
+            return ToolResult(
+                "đã lưu bản nháp vào 'draft_plan' (lượt tiếp theo v-pro sẽ rà soát và chốt 'plan').",
+                ok=True,
+                is_pin=True,
+            )
         else:
             ctx.plan_author_role = "pro" if role == "pro" else ctx.plan_author_role
     ctx.state.pinned[norm_key] = fact[:3500]
@@ -1244,7 +1243,9 @@ async def _finish(args: dict, ctx: RunCtx) -> ToolResult:
     ).hexdigest()[:16]
 
     plan = ctx.state.pinned.get("plan", "")
-    unchecked = sum(1 for ln in plan.splitlines() if re.match(r"^\s*(?:[-*+]|\d+[.)])?\s*\[ \]", ln))
+    progress = ctx.state.pinned.get("progress", "")
+    plan_src = progress if (progress and ("[ ]" in progress or "[x]" in progress or "[X]" in progress)) else plan
+    unchecked = sum(1 for ln in plan_src.splitlines() if re.match(r"^\s*(?:[-*+]|\d+[.)])?\s*\[ \]", ln))
     is_interactive = bool(ctx.has_web or ctx.gui_backend)
 
     # Hard-bounce if previous finish was FLAGGED / had format issues / unchecked_plan and agent took ZERO corrective actions

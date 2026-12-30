@@ -249,9 +249,9 @@ class VNPTBuilderAgent(BaseAgent):
             task_timeout_sec = llm.TASK_TIMEOUT_SEC
         task_soft_budget_sec = max(60, task_timeout_sec - 60)
         try:
-            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "24")))
+            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "16")))
         except ValueError:
-            pro_turn_cap = 24
+            pro_turn_cap = 16
         logs_dir = self.logs_dir
         trajectory = TrajectoryWriter(logs_dir, self.name(), self.version(), models["swift"])
         trace_full = logs_dir / "trace_full.jsonl" if self._agent_env("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes") else None
@@ -502,7 +502,7 @@ class VNPTBuilderAgent(BaseAgent):
                 try:
                     swift_think = self._agent_env("VNPT_SWIFT_THINKING", "1") == "1"
                     if model == models.get("pro"):
-                        max_out = 12288
+                        max_out = 8192
                     elif last_tool == "exec_python" or (model == models.get("swift") and swift_think):
                         max_out = 8192
                     else:
@@ -515,7 +515,7 @@ class VNPTBuilderAgent(BaseAgent):
                         cooldown_until=cooldown_until, alt_models=models,
                         allow_flash_on_failover=False,
                         hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)),
-                        hold_pro_cap=10.0 if route.verify_now else 8.0,
+                        hold_pro_cap=6.0 if route.verify_now else 4.0,
                         env_get=self._agent_env)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
@@ -547,7 +547,7 @@ class VNPTBuilderAgent(BaseAgent):
                         cands = [cooldown_until.get(m, 0.0) - now_w for m in (models.get("pro"), models.get("swift")) if m]
                         pos = [c for c in cands if c > 0.0]
                         cd_wait = min(pos) if pos else 5.0
-                        sleep_s = min(max(cd_wait, 2.0), 65.0, max(0.0, ctx.remaining_sec - 20.0))
+                        sleep_s = min(max(cd_wait, 2.0), 15.0, max(0.0, ctx.remaining_sec - 20.0))
                     elif is_vk_expired:
                         sleep_s = min(5.0, max(0.0, ctx.remaining_sec - 20.0))
                     else:
@@ -691,7 +691,7 @@ class VNPTBuilderAgent(BaseAgent):
                         and fn in ("exec_python", "write_file", "edit_file", "run_bash")
                     ):
                         verify_now = True
-                        output_audit_turns = 2
+                        output_audit_turns = 1
                         shown_text += (
                             "\n[Kiểm chứng đầu ra: tệp /app/output/* vừa được ghi bởi v-swift — "
                             "lượt tiếp theo hãy đối chiếu kỹ từng mục, ánh xạ quy tắc, thứ tự sắp xếp, thao tác ghi DB/UI và số liệu với dữ liệu gốc trước khi finish()]"

@@ -306,9 +306,14 @@ def choose_model(
         effort = "low" if (st.after_length_trunc or st.remaining_sec < 200.0) else "medium"
         reason = "row2 verify/finish"
     elif row3:
-        chosen = models["pro"]
-        effort = "low"
-        reason = "row3 image/gui turn"
+        if st.pro_turns < st.pro_turn_cap:
+            chosen = models["pro"]
+            effort = "low"
+            reason = "row3 image/gui turn"
+        else:
+            chosen = models["swift"]
+            effort = ""
+            reason = "row3 gui pro-turn cap reached"
     elif row4:
         chosen = models["pro"]
         effort = "low" if (st.after_length_trunc or st.step > 4 or st.remaining_sec < 240.0) else "medium"
@@ -319,9 +324,14 @@ def choose_model(
         else:
             reason = "error recovery"
     elif row5:
-        chosen = models["pro"]
-        effort = "medium" if (st.step <= 4 and st.remaining_sec >= 240.0 and not st.after_length_trunc) else "low"
-        reason = "row5 after extract_vision"
+        if st.pro_turns < st.pro_turn_cap:
+            chosen = models["pro"]
+            effort = "medium" if (st.step <= 4 and st.remaining_sec >= 240.0 and not st.after_length_trunc) else "low"
+            reason = "row5 after extract_vision"
+        else:
+            chosen = models["swift"]
+            effort = ""
+            reason = "row5 ocr pro-turn cap reached"
     else:
         chosen = models["swift"]
         effort = ""
@@ -335,7 +345,7 @@ def choose_model(
             row1_fallback_swift = row1 and st.remaining_sec < 100.0
             # Row 5: wait short or fall to swift if pro busy.
             row5_fallback_swift = row5
-            hold_cap = 10.0 if row2 else 8.0
+            hold_cap = 6.0 if row2 else 4.0
             if (not row1_fallback_swift) and (not row5_fallback_swift) and should_hold_pro(st) and cd_left <= hold_cap and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
             alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
@@ -557,15 +567,15 @@ async def call_llm(
             tripped = actual_cd > time.monotonic() + 180.0
             hold_pro = (not tripped and hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
                         and wait <= hold_pro_cap and left - wait >= 60.0)
-            if (not hold_pro) and attempt < 3 and (wait > 10.0 or tripped) and alt_models:
+            if (not hold_pro) and attempt < 3 and (wait > 4.0 or tripped) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                     actual_model = alt
                     actual_effort = alt_effort
                     continue
             if wait > 0 and not tripped:
-                await asyncio.sleep(wait if hold_pro else (min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait))
+                await asyncio.sleep(wait if hold_pro else (min(wait, 6.0) if (attempt < 3 and alt_models) else min(wait, 12.0)))
             elif tripped:
                 # daily/quota trip: fail over immediately if possible, else stop retrying this model
                 if alt_models:

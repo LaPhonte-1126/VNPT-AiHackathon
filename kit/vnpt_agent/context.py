@@ -54,7 +54,8 @@ class StateCard:
                 size = self.output_sizes.get(p) if self.output_sizes else None
                 return f"{p} ({int(size)}B)" if size is not None else p
             lines.append("output_files=" + ", ".join(_label(p) for p in self.output_files))
-        if (self.writes_2xx > 0 or self.gui_actions > 0) and self.output_files and 0 < self.remaining_sec <= 120 and "[ ]" not in self.pinned.get("plan", ""):
+        _p_src = self.pinned.get("progress", "") if ("[ ]" in self.pinned.get("progress", "") or "[x]" in self.pinned.get("progress", "").lower()) else self.pinned.get("plan", "")
+        if (self.writes_2xx > 0 or self.gui_actions > 0) and self.output_files and 0 < self.remaining_sec <= 120 and "[ ]" not in _p_src:
             lines.append(
                 f"reminder=SẮP HẾT GIỜ (còn {int(self.remaining_sec)}s, writes_2xx={int(self.writes_2xx)}, đã có output): "
                 "kiểm tra DB/output khớp nhau rồi gọi finish() ngay, tránh ghi đè bằng script mới."
