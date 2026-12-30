@@ -26,7 +26,7 @@ class StateCard:
     gui_actions: int = 0
 
     def __post_init__(self) -> None:
-        self.pinned = {str(k): str(v)[:2000] for k, v in list(self.pinned.items())[:120]}
+        self.pinned = {str(k): str(v)[:3500] for k, v in list(self.pinned.items())[:120]}
         self.verified_endpoints = list(dict.fromkeys(str(p) for p in self.verified_endpoints))[:24]
         self.output_files = sorted(set(str(p) for p in self.output_files))
         self.recent_actions = [str(v)[:300] for v in self.recent_actions[-12:]]
@@ -428,7 +428,7 @@ async def filter_long_output_with_flash(
     *,
     goal: str = "",
     min_len: int = 8000,
-    timeout_sec: float = 10.0,
+    timeout_sec: float = 15.0,
 ) -> tuple[str, int, int, bool]:
     if not text or len(text) <= min_len:
         return "", 0, 0, False
@@ -451,7 +451,7 @@ async def filter_long_output_with_flash(
             "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
         )
     user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text_for_flash}"
-    return await _call_flash_extract(client, model, prompt, user_text, max_tokens=700, timeout_sec=timeout_sec)
+    return await _call_flash_extract(client, model, prompt, user_text, max_tokens=1400, timeout_sec=timeout_sec)
 
 
 def format_history_line(step: int, role: str, content: str) -> str:

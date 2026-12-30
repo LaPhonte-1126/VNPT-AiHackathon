@@ -208,7 +208,7 @@ def build_tool_schemas(*, has_gui: bool) -> list[dict]:
             "paths": {"type": "array", "items": {"type": "string"}},
             "prompt": {"type": "string"}, "high_precision": {"type": "boolean", "default": False}},
             ["paths"]),
-        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; cùng một key (ví dụ 'plan') có thể bị ghi đè để theo dõi tiến độ [ ]/[x] (<= 2000 ký tự mỗi key, chia sang key khác nếu dài hơn); nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
+        _fn("pin_fact", "Lưu cố định quy tắc, ngoại lệ, schema, mã ID hoặc kế hoạch quan trọng để không mất khi nén ngữ cảnh; cùng một key (ví dụ 'plan') có thể bị ghi đè để theo dõi tiến độ [ ]/[x] (<= 3500 ký tự mỗi key, chia sang key khác nếu dài hơn); nên gọi ngay sau khi đọc quy chế/schema hoặc trước khi ghi hàng loạt.", {
             "key": {"type": "string"}, "fact": {"type": "string"}},
             ["key", "fact"]),
         _fn("finish", "Kết thúc khi đã kiểm chứng.", {"summary": {"type": "string"}}, ["summary"]),
@@ -586,10 +586,10 @@ async def _pin_fact(args: dict, ctx: RunCtx) -> ToolResult:
     fact = str(args.get("fact", "")).strip()
     if not key or not fact or fact in ("(đã ghim)", "đã ghim"):
         return ToolResult("pin_fact bị từ chối: key/fact rỗng hoặc placeholder.", ok=False)
-    ctx.state.pinned[key[:120]] = fact[:2000]
-    if len(fact) > 2000:
+    ctx.state.pinned[key[:120]] = fact[:3500]
+    if len(fact) > 3500:
         return ToolResult(
-            f"đã ghim {key} (cảnh báo: bị cắt còn 2000/{len(fact)} ký tự; chia sang key khác để không mất dữ liệu)",
+            f"đã ghim {key} (cảnh báo: bị cắt còn 3500/{len(fact)} ký tự; chia sang key khác để không mất dữ liệu)",
             ok=True,
             is_pin=True,
         )

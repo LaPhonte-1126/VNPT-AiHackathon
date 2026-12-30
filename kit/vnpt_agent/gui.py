@@ -648,7 +648,8 @@ async def execute_gui(
 
     diff = compute_thumb_diff(previous_thumb, valid_raw)
     has_click = any(a["type"] in ("click", "double_click", "triple_click") for a in actions)
-    if has_click and diff is not None and diff < 0.25:
+    click_only = has_click and not any(a["type"] in ("type", "key", "drag") for a in actions)
+    if click_only and diff is not None and diff < 0.25:
         state.low_diff_clicks += 1
     elif mutating:
         state.low_diff_clicks = 0

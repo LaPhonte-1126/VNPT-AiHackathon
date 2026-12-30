@@ -221,11 +221,9 @@ def is_critical_route(st: RouteState) -> bool:
 
 
 def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float = 300.0, *, critical: bool = False) -> bool:
-    if critical:
-        return False
-    pro_cd = _effective_cooldown_left(models.get("pro", ""), cooldown_until)
-    swift_cd = _effective_cooldown_left(models.get("swift", ""), cooldown_until)
-    return pro_cd > 10.0 and swift_cd > 10.0
+    # Main loop must never fail over to v-flash; v-flash stays auxiliary-only (OCR draft / context summary).
+    del models, cooldown_until, remaining_sec, critical
+    return False
 
 
 def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
@@ -267,15 +265,15 @@ def choose_model(
         reason = "forced pro route"
     elif st.step == 1 or st.after_pin:
         chosen = models["pro"]
-        effort = "xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium"
+        effort = "low" if st.remaining_sec < 180.0 else ("xhigh" if st.step == 1 else "medium")
         reason = "step 1 or after pin"
     elif st.verify_now:
         chosen = models["pro"]
-        effort = "medium"
+        effort = "low" if st.remaining_sec < 200.0 else "medium"
         reason = "verification turn"
     elif st.has_image or st.recent_errors >= 1 or st.repeated_action or st.exec_issue or st.has_gui:
         chosen = models["pro"]
-        effort = "medium" if st.recent_errors >= 1 or st.repeated_action or st.exec_issue else "low"
+        effort = "medium" if (st.recent_errors >= 1 or st.repeated_action or st.exec_issue) and st.remaining_sec >= 240.0 and st.step <= 6 else "low"
         reason = (
             "repeated identical action" if st.repeated_action
             else ("image or error recovery" if st.has_image
@@ -296,7 +294,7 @@ def choose_model(
     cd_left = _effective_cooldown_left(chosen, st.cooldown_until)
     if cd_left > 0.0:
         if chosen == models.get("pro") and should_hold_pro(st):
-            cd_cap = 12.0 if st.verify_now else 6.0
+            cd_cap = 6.0
             if cd_left <= cd_cap and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
         alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
@@ -335,7 +333,7 @@ async def call_llm(
     actual_effort = effort
 
     def timeout_cap() -> float:
-        base = (75.0 if actual_effort == "xhigh" else 48.0) if "pro" in actual_model.lower() else 35.0
+        base = (75.0 if actual_effort == "xhigh" else 48.0) if "pro" in actual_model.lower() else 50.0
         left = max(0.0, remaining_sec - (time.monotonic() - started))
         return min(base, max(12.0, left - 20.0))
 
@@ -357,8 +355,8 @@ async def call_llm(
             default_think = "0" if role == "flash" else "1"
             if os.environ.get(thinking_env, default_think) != "1":
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
-        elif effort:
-            safe_e = _safe_pro_effort(effort)
+        elif actual_effort:
+            safe_e = _safe_pro_effort(actual_effort)
             if safe_e:
                 kwargs["reasoning_effort"] = safe_e
         return kwargs
@@ -417,11 +415,11 @@ async def call_llm(
                         critical=not allow_flash_on_failover)))
             elif fallback_model and fallback_model != actual_model:
                 fb_model, fb_effort = fallback_model, ""
-            if not fb_model or remaining_sec - elapsed < 60.0:
+            if not fb_model or remaining_sec - elapsed < 35.0:
                 raise
             actual_model = fb_model
             actual_effort = fb_effort
-            fallback_timeout = min(35.0, max(12.0, remaining_sec - elapsed - 20.0))
+            fallback_timeout = min(30.0, max(12.0, remaining_sec - elapsed - 15.0))
             call_kwargs = {
                 "model": actual_model,
                 "messages": messages,
@@ -431,11 +429,13 @@ async def call_llm(
             if tools is not None:
                 call_kwargs["tools"] = tools
             call_kwargs.update(sampling_kwargs(actual_model))
-            if _model_role(actual_model, alt_models) == "pro" and fb_effort:
-                safe_fb = _safe_pro_effort(fb_effort)
-                if safe_fb:
-                    call_kwargs["reasoning_effort"] = safe_fb
-            if _model_role(actual_model, alt_models) == "flash":
+            fb_role = _model_role(actual_model, alt_models)
+            if fb_role == "pro":
+                call_kwargs["reasoning_effort"] = "low"
+            elif fb_role == "swift":
+                call_kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                call_kwargs["max_tokens"] = min(max_tokens, 4096)
+            elif fb_role == "flash":
                 call_kwargs["max_tokens"] = min(max_tokens, 4096)
             try:
                 response = await client.chat.completions.create(**call_kwargs)

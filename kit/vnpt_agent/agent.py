@@ -400,9 +400,9 @@ class VNPTBuilderAgent(BaseAgent):
                         remaining_sec=ctx.remaining_sec, fallback_model=models["swift"],
                         route_reason=reason,
                         cooldown_until=cooldown_until, alt_models=models,
-                        allow_flash_on_failover=not is_critical,
+                        allow_flash_on_failover=False,
                         hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)),
-                        hold_pro_cap=12.0 if route.verify_now else 6.0)
+                        hold_pro_cap=6.0)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
@@ -461,30 +461,40 @@ class VNPTBuilderAgent(BaseAgent):
                     filtered_by_flash = False
                     history.append(format_history_line(step, "tool", result.text))
                     history_dirty = True
-                    trigger = len(result.text) > 14000 or (not result.ok and len(result.text) > 4000)
-                    min_len = 4000 if not result.ok else 14000
+                    trigger = len(result.text) > 20000 or (not result.ok and len(result.text) > 4000)
+                    min_len = 4000 if not result.ok else 20000
+                    reading_history = "history.jsonl" in str(args.get("path", "") or args.get("code", "") or args.get("command", ""))
+                    filter_model = models.get("swift") or models.get("flash") or ""
+                    filter_ready = (
+                        bool(filter_model)
+                        and (llm.pacer.cooldown_left(filter_model) <= 0.0 if filter_model == models.get("swift") else time.monotonic() >= ctx.flash_cooldown_until)
+                    )
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
-                            and trigger and time.monotonic() >= ctx.flash_cooldown_until
-                            and ctx.remaining_sec >= 90 and models.get("flash")):
+                            and not reading_history and trigger and filter_ready
+                            and ctx.remaining_sec >= 90):
                         await sync_history()
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
-                            client, models["flash"], fn, result.text, goal=instruction[:400], timeout_sec=10.0, min_len=min_len)
+                            client, filter_model, fn, result.text, goal=instruction[:400], timeout_sec=15.0, min_len=min_len)
                         if saw_429:
-                            ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                            if filter_model == models.get("flash"):
+                                ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                            else:
+                                llm.pacer.mark_429(filter_model, 10.0, match_pending=False)
+                        filter_label = filter_model.split("/")[-1]
                         if filtered:
                             if not result.ok:
                                 shown_text = (
-                                    f"[v-flash chẩn đoán lỗi từ {len(result.text)} ký tự]\n{filtered}\n\n"
+                                    f"[{filter_label} chẩn đoán lỗi từ {len(result.text)} ký tự]\n{filtered}\n\n"
                                     f"[Nguyên văn đầu/cuối — đầy đủ tại /tmp/work/history.jsonl]\n"
                                     f"{result.text[:2000]}\n...\n{result.text[-1500:]}"
                                 )
                             else:
-                                shown_text = f"{filtered}\n[v-flash lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
+                                shown_text = f"{filtered}\n[{filter_label} lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
                             ctx.last_prompt_tokens += f_pt
                             ctx.last_completion_tokens += f_ct
                             filtered_by_flash = True
                         else:
-                            shown_text += "\n[v-flash không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
+                            shown_text += f"\n[{filter_label} không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
                     if not result.is_ocr and len(shown_text) > 24000:
                         await sync_history()
                         shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; bản đầy đủ tại /tmp/work/history.jsonl (JSONL từng dòng)]\n\n" + shown_text[-6000:]
@@ -519,7 +529,7 @@ class VNPTBuilderAgent(BaseAgent):
                     step_after_pin = step_after_pin or result.is_pin
                     step_has_image = step_has_image or result.is_image or bool(result.image_url) or (fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 1)
                     escalated = False
-                    if fn == "gui_act" and (getattr(gui_state, "stuck", 0) >= 2 or getattr(gui_state, "low_diff_clicks", 0) >= 3):
+                    if fn == "gui_act" and getattr(gui_state, "stuck", 0) >= 2:
                         recent_errors += 1
                         clean_step = False
                         escalated = True
@@ -537,7 +547,7 @@ class VNPTBuilderAgent(BaseAgent):
                         _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
-                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2 and getattr(gui_state, "low_diff_clicks", 0) < 3:
+                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2:
                     recent_errors = 0
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
