@@ -71,7 +71,7 @@ class VNPTBuilderAgent(BaseAgent):
 
     @staticmethod
     def version() -> str:
-        return "5.1.0"
+        return "5.1.1"
 
     def _agent_env(self, key: str, default: str = "") -> str:
         """Read config env var honoring Harbor `--ae` (`extra_env`) before host `os.environ`."""
@@ -249,9 +249,9 @@ class VNPTBuilderAgent(BaseAgent):
             task_timeout_sec = llm.TASK_TIMEOUT_SEC
         task_soft_budget_sec = max(60, task_timeout_sec - 60)
         try:
-            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "24")))
+            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "42")))
         except ValueError:
-            pro_turn_cap = 24
+            pro_turn_cap = 42
         logs_dir = self.logs_dir
         trajectory = TrajectoryWriter(logs_dir, self.name(), self.version(), models["swift"])
         trace_full = logs_dir / "trace_full.jsonl" if self._agent_env("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes") else None
@@ -392,9 +392,10 @@ class VNPTBuilderAgent(BaseAgent):
                     verify_now = True
                     wrapup_warned = True
                 route_mode = "pro" if self._agent_env("VNPT_ROUTE_MODE", "balanced").strip() == "pro" else "balanced"
+                effective_pro_cap = max(pro_turn_cap, pro_turns + 6) if ctx.flagged_finish_sig else pro_turn_cap
                 route = llm.RouteState(step, route_mode,
                                        last_tool, has_image, recent_errors, pro_turns,
-                                       pro_turn_cap, ctx.remaining_sec, after_ocr, after_pin, verify_now,
+                                       effective_pro_cap, ctx.remaining_sec, after_ocr, after_pin, verify_now,
                                         cooldown_until=cooldown_until,
                                         repeated_action=ctx.repeated_action,
                                         exec_issue=ctx.last_exec_issue,

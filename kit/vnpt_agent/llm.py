@@ -188,7 +188,7 @@ class RouteState:
     has_image: bool = False
     recent_errors: int = 0
     pro_turns: int = 0
-    pro_turn_cap: int = 24
+    pro_turn_cap: int = 42
     remaining_sec: float = 540.0
     after_ocr: bool = False
     after_pin: bool = False
@@ -408,7 +408,7 @@ async def call_llm(
     def timeout_cap() -> float:
         base = (75.0 if actual_effort == "xhigh" else 52.0) if "pro" in actual_model.lower() else 50.0
         left = max(0.0, remaining_sec - (time.monotonic() - started))
-        return min(base, max(12.0, left - 15.0))
+        return min(base, max(12.0, left - 10.0))
 
     def sampling_kwargs(selected_model: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
@@ -489,11 +489,11 @@ async def call_llm(
                         critical=not allow_flash_on_failover)))
             elif fallback_model and fallback_model != actual_model:
                 fb_model, fb_effort = fallback_model, ""
-            if not fb_model or remaining_sec - elapsed < 35.0:
+            if not fb_model or remaining_sec - elapsed < 20.0:
                 raise
             actual_model = fb_model
             actual_effort = fb_effort
-            fallback_timeout = min(30.0, max(12.0, remaining_sec - elapsed - 15.0))
+            fallback_timeout = min(30.0, max(10.0, remaining_sec - elapsed - 6.0))
             call_kwargs = {
                 "model": actual_model,
                 "messages": messages,
