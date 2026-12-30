@@ -121,118 +121,115 @@ async def extract_vision_batch(
     prompt: str = "",
     high_precision: bool = False,
     remaining_sec: float = 300.0,
+    usage_by_model: dict[str, list[int]] | None = None,
 ) -> tuple[str, int, int, bool, list[str]]:
     unique = list(dict.fromkeys(paths))
     items: list[tuple[str, int | None, str, str]] = []
     pdf_notices: list[str] = []
+    input_errors: list[str] = []
 
+    index: dict[str, Any] = {"by_source": {}, "by_ocr_path": {}}
+    try:
+        prev_idx_res = read_bytes_fn("/tmp/work/ocr/index.json")
+        prev_idx_raw = await prev_idx_res if hasattr(prev_idx_res, "__await__") else prev_idx_res
+        if prev_idx_raw:
+            parsed_idx = json.loads(prev_idx_raw.decode("utf-8", "replace"))
+            if isinstance(parsed_idx, dict):
+                if isinstance(parsed_idx.get("by_source"), dict):
+                    index["by_source"] = parsed_idx["by_source"]
+                if isinstance(parsed_idx.get("by_ocr_path"), dict):
+                    index["by_ocr_path"] = parsed_idx["by_ocr_path"]
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+
+    blocks, segments = [], {}
+    pt = ct = 0
+    saw_rate_limit = False
+    ocr_paths: list[str] = []
+    ok_count = 0
+    err_429_count = 0
+    cached_count = 0
+    skipped_budget_count = 0
+    uncertain_count = 0
+
+    uncached_pdfs: list[str] = []
     for path in unique:
+        src_entries = index["by_source"].get(path)
+        if isinstance(src_entries, list) and src_entries:
+            cached_pages: list[tuple[int | None, str, str, str]] = []
+            all_valid = True
+            for ent in src_entries:
+                if not isinstance(ent, dict):
+                    all_valid = False
+                    break
+                ep = ent.get("ocr_path")
+                if not ep or ent.get("tier") == "error":
+                    all_valid = False
+                    break
+                if high_precision and ent.get("tier") != "v-pro":
+                    all_valid = False
+                    break
+                try:
+                    c_res = read_bytes_fn(ep)
+                    c_raw = await c_res if hasattr(c_res, "__await__") else c_res
+                    c_txt = c_raw.decode("utf-8", "replace").strip() if c_raw else ""
+                except (OSError, ValueError, TypeError):
+                    c_txt = ""
+                if not c_txt or c_txt.startswith(("[OCR ERROR ", "[OCR DỪNG SỚM")):
+                    all_valid = False
+                    break
+                pg = ent.get("page")
+                lbl = ent.get("label") or (f"{path} p{pg}" if pg is not None else path)
+                cached_pages.append((pg, ep, lbl, c_txt))
+            if all_valid and cached_pages:
+                for pg, ep, lbl, c_txt in cached_pages:
+                    segments[(path, pg)] = c_txt
+                    ocr_paths.append(ep)
+                    ok_count += 1
+                    cached_count += 1
+                    if any(tag in c_txt.lower() for tag in ("[mờ]", "[nghi ngờ", "[không đọc được]")):
+                        uncertain_count += 1
+                    blocks.append(f"=== {lbl} (cache) ===\n{c_txt}")
+                continue
         if path.lower().endswith(".pdf"):
-            _visual_prompt = any(k in (prompt or "").lower() for k in ("dấu", "ký", "tích", "mộc", "stamp", "sign", "check", "ảnh", "hình"))
-            allow_pdftotext = (not high_precision) and (not _visual_prompt)
-            probe_py = (
-                "import json, shutil, subprocess\n"
-                f"p = {path!r}\n"
-                f"allow_text = {allow_pdftotext!r}\n"
-                "pages = 20\n"
-                "if shutil.which('pdfinfo'):\n"
-                "  r = subprocess.run(['pdfinfo', p], capture_output=True, text=True, timeout=5)\n"
-                "  for ln in (r.stdout or '').splitlines():\n"
-                "    if ln.startswith('Pages:'):\n"
-                "      v = ln.split(':', 1)[1].strip()\n"
-                "      if v.isdigit(): pages = int(v)\n"
-                "      break\n"
-                "texts = {}\n"
-                "scans = []\n"
-                "has_pdftotext = bool(shutil.which('pdftotext'))\n"
-                "has_pdfimages = bool(shutil.which('pdfimages'))\n"
-                "img_pages = set()\n"
-                "if allow_text and has_pdfimages:\n"
-                "  try:\n"
-                "    ir = subprocess.run(['pdfimages', '-list', p], capture_output=True, text=True, timeout=10)\n"
-                "    if ir.returncode == 0:\n"
-                "      for ln in (ir.stdout or '').splitlines()[2:]:\n"
-                "        toks = ln.split()\n"
-                "        if toks and toks[0].isdigit():\n"
-                "          img_pages.add(int(toks[0]))\n"
-                "    else:\n"
-                "      img_pages = None\n"
-                "  except Exception:\n"
-                "    img_pages = None\n"
-                "for pg in range(1, min(pages, 20) + 1):\n"
-                "  if allow_text and has_pdftotext:\n"
-                "    try:\n"
-                "      t = subprocess.run(['pdftotext', '-layout', '-f', str(pg), '-l', str(pg), p, '-'], capture_output=True, text=True, timeout=8)\n"
-                "      txt = (t.stdout or '').strip()\n"
-                "      if t.returncode == 0 and len(''.join(txt.split())) >= 100 and txt.count('\\ufffd') <= 3:\n"
-                "        has_embedded_img = (img_pages is None) or (pg in img_pages)\n"
-                "        if not has_embedded_img:\n"
-                "          texts[str(pg)] = txt\n"
-                "          continue\n"
-                "    except Exception:\n"
-                "      pass\n"
-                "  scans.append(pg)\n"
-                "print(json.dumps({'total_pages': pages, 'texts': texts, 'scans': scans}, ensure_ascii=False))\n"
-            )
-            text_pages: dict[str, str] = {}
-            scan_pages: list[int] | None = None
-            total_pages = 0
-            try:
-                prc, pout, _ = await exec_fn("python3 -c " + shlex.quote(probe_py), 35)
-                if prc == 0 and pout.strip():
-                    pinfo = json.loads(pout.strip().splitlines()[-1])
-                    total_pages = int(pinfo.get("total_pages") or 0)
-                    text_pages = dict(pinfo.get("texts") or {})
-                    scan_pages = [int(x) for x in (pinfo.get("scans") or [])]
-            except (OSError, ValueError, json.JSONDecodeError, asyncio.TimeoutError):
-                scan_pages = None
-            if total_pages > 20:
-                pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(path)} có {total_pages} trang (>20); đã xử lý trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
-            if scan_pages is not None and not scan_pages:
-                for pg_k in sorted(text_pages, key=lambda x: int(x)):
-                    items.append((path, int(pg_k), text_pages[pg_k], "text"))
-                continue
-            page_map: dict[int, tuple[str, str]] = {int(pg_k): (txt, "text") for pg_k, txt in text_pages.items()}
-            dpi = 220 if high_precision else 150
-            work = "/tmp/vnpt_ocr_pdf_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(path))[:40]
+            uncached_pdfs.append(path)
+        else:
+            items.append((path, None, path, "image"))
+
+    if uncached_pdfs:
+        render_sem = asyncio.Semaphore(4)
+        dpi = 220 if high_precision else 150
+
+        async def render_pdf(pdf_path: str):
+            work = "/tmp/vnpt_ocr_pdf_" + re.sub(r"[^A-Za-z0-9]", "_", os.path.basename(pdf_path))[:40]
             prefix = work + "/p"
-            f_start = min(scan_pages) if scan_pages else 1
-            f_end = max(scan_pages) if scan_pages else 21
             cmd = (
-                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f {f_start} -l {f_end} "
-                f"{shlex.quote(path)} {shlex.quote(prefix)} && ls -1 {shlex.quote(prefix)}* 2>/dev/null"
+                f"mkdir -p {shlex.quote(work)} && pdftoppm -png -r {dpi} -f 1 -l 21 "
+                f"{shlex.quote(pdf_path)} {shlex.quote(prefix)} && ls -1 {shlex.quote(prefix)}* 2>/dev/null"
             )
-            try:
-                rc, out, err = await exec_fn(cmd, 35)
-            except (OSError, ValueError, asyncio.TimeoutError) as exc:
-                for pg in sorted(page_map):
-                    items.append((path, pg, page_map[pg][0], "text"))
-                items.append((path, f_start, "", f"Lỗi render PDF: {exc}"))
-                continue
+            async with render_sem:
+                try:
+                    rc, out, err = await exec_fn(cmd, 35)
+                except (OSError, ValueError, asyncio.TimeoutError) as exc:
+                    return pdf_path, None, f"=== {pdf_path} ===\nLỗi render PDF: {exc}"
             if rc != 0:
-                for pg in sorted(page_map):
-                    items.append((path, pg, page_map[pg][0], "text"))
-                items.append((path, f_start, "", f"Lỗi render PDF rc={rc}: {(err or out)[:300]}"))
-                continue
+                return pdf_path, None, f"=== {pdf_path} ===\nLỗi render PDF rc={rc}: {(err or out)[:300]}"
             rendered = [line.strip() for line in out.splitlines()
                         if line.strip().lower().endswith((".png", ".jpg", ".jpeg"))]
             rendered.sort(key=lambda value: int(m.group(1)) if (m := re.search(r"-(\d+)\.(?:png|jpe?g)$", value)) else 0)
-            if scan_pages is None and len(rendered) > 20:
-                pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(path)} có >20 trang; đã render trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
-            scan_set = set(scan_pages) if scan_pages is not None else None
-            for idx_r, image_path in enumerate(rendered):
-                m_pg = re.search(r"-(\d+)\.(?:png|jpe?g)$", image_path)
-                pg_num = int(m_pg.group(1)) if m_pg else (f_start + idx_r)
-                if pg_num > 20:
-                    continue
-                if scan_set is not None and pg_num not in scan_set:
-                    continue
-                page_map[pg_num] = (image_path, "image")
-            for pg_num in sorted(page_map):
-                val, kind = page_map[pg_num]
-                items.append((path, pg_num, val, kind))
-        else:
-            items.append((path, None, path, "image"))
+            if not rendered:
+                return pdf_path, None, f"=== {pdf_path} ===\nLỗi render PDF: pdftoppm hoàn thành rc=0 nhưng không tạo ảnh nào cho {pdf_path}"
+            return pdf_path, rendered, None
+
+        rendered_list = await asyncio.gather(*[render_pdf(p) for p in uncached_pdfs])
+        for pdf_path, rendered, err_msg in rendered_list:
+            if err_msg is not None or rendered is None:
+                input_errors.append(err_msg or f"=== {pdf_path} ===\nLỗi render PDF")
+                continue
+            if len(rendered) > 20:
+                pdf_notices.append(f"[Lưu ý: PDF {os.path.basename(pdf_path)} có >20 trang; đã render trang 1–20, dùng pdftoppm -f 21 nếu cần phần còn lại]")
+            for page, image_path in enumerate(rendered[:20], 1):
+                items.append((pdf_path, page, image_path, "image"))
 
     flash = models.get("v-flash") or models.get("flash")
     swift = models.get("v-swift") or models.get("swift")
@@ -241,10 +238,10 @@ async def extract_vision_batch(
     if not model:
         return "Không tìm thấy model vision.", 0, 0, False, []
     batch_started = time.monotonic()
-    batch_budget = min(180.0, max(35.0, remaining_sec - 150.0))
+    batch_budget = min(75.0, max(15.0, float(remaining_sec) - 45.0))
 
     def rem() -> float:
-        return max(0.0, min(remaining_sec, batch_budget) - (time.monotonic() - batch_started))
+        return max(0.0, batch_budget - (time.monotonic() - batch_started))
 
     base_prompt = (
         "KHÔNG chào hỏi, mở đầu, kết luận hay giải thích; bắt đầu ngay bằng nội dung tài liệu. "
@@ -257,99 +254,154 @@ async def extract_vision_batch(
         "Nếu nét/dấu dính hoặc mờ nhập nhau (vd. dấu thanh dính vào nét chữ), ghi cách đọc chính và thêm `[nghi ngờ dấu]` ngay cạnh trường đó (không chỉ ghi chú chung ở cuối). "
         + (prompt.strip() + "\n" if prompt.strip() else "")
     )
-    index: dict[str, Any] = {"by_source": {}, "by_ocr_path": {}}
-    blocks, segments = [], {}
-    pt = ct = 0
-    saw_rate_limit = False
-    ocr_paths: list[str] = []
-    ok_count = 0
-    err_429_count = 0
+    auto_reocr_left = [4]
+    batch_saw_429 = [False]
     pack_size = 1 if high_precision else 4
 
-    text_items = [(src, pg, val) for src, pg, val, kind in items if kind == "text"]
-    image_items = [(src, pg, val, kind) for src, pg, val, kind in items if kind == "image"]
-    reocr_cap = 8 if len(image_items) > 12 else len(image_items)
-    reocr_used = [0]
-    sem = asyncio.Semaphore(2)
+    pending_items: list[tuple[str, int | None, str, str]] = []
+    for source, page, image_path, kind in items:
+        ocr_path = f"/tmp/work/ocr/{_slug(source)}_p{page or 1}.txt"
+        existing_rec = index["by_ocr_path"].get(ocr_path)
+        tier_ok = isinstance(existing_rec, dict) and existing_rec.get("tier") != "error" and (
+            (not high_precision) or existing_rec.get("tier") == "v-pro"
+        )
+        used_cache = False
+        if tier_ok:
+            try:
+                cached_res = read_bytes_fn(ocr_path)
+                cached_raw = await cached_res if hasattr(cached_res, "__await__") else cached_res
+                if cached_raw:
+                    cached_text = cached_raw.decode("utf-8", "replace").strip()
+                    if cached_text and not cached_text.startswith(("[OCR ERROR ", "[OCR DỪNG SỚM")):
+                        segments[(source, page)] = cached_text
+                        ocr_paths.append(ocr_path)
+                        ok_count += 1
+                        cached_count += 1
+                        if any(tag in cached_text.lower() for tag in ("[mờ]", "[nghi ngờ", "[không đọc được]")):
+                            uncertain_count += 1
+                        label = existing_rec.get("label") or (f"{source} p{page}" if page is not None else source)
+                        blocks.append(f"=== {label} (cache) ===\n{cached_text}")
+                        used_cache = True
+            except (OSError, ValueError, TypeError):
+                used_cache = False
+        if not used_cache:
+            pending_items.append((source, page, image_path, kind))
+
+    sem = asyncio.Semaphore(2 if high_precision else 3)
 
     async def process_chunk(chunk):
+        if rem() < 8.0:
+            return {
+                "valid": [(s, p, ip, b"") for s, p, ip, k in chunk if k == "image"],
+                "texts": [
+                    "[OCR DỪNG SỚM vì giới hạn thời gian — ưu tiên xử lý các trang đã đọc và ghi /app/output/*]"
+                    for _, _, _, k in chunk if k == "image"
+                ],
+                "chunk_rate_limited": False,
+                "chunk_had_429": False,
+                "single_429_indices": set(),
+                "chunk_model": model,
+                "pt_inc": 0,
+                "ct_inc": 0,
+                "ok_chunk": 0,
+                "err_429_chunk": 0,
+                "skipped_budget_chunk": sum(1 for _, _, _, k in chunk if k == "image"),
+                "saw_429": False,
+                "page_models": [],
+                "usage_by_model": {},
+                "read_errors": [],
+            }
+        valid = []
+        read_errors: list[tuple[str, str]] = []
+        for source, page, image_path, kind in chunk:
+            if kind != "image":
+                continue
+            result = read_bytes_fn(image_path)
+            raw = await result if hasattr(result, "__await__") else result
+            if raw:
+                valid.append((source, page, image_path, raw))
+            else:
+                read_errors.append((image_path, f"[OCR ERROR read] (Không đọc được file ảnh: {image_path})"))
+        if not valid:
+            return {
+                "valid": [], "texts": [], "chunk_rate_limited": False,
+                "chunk_had_429": False, "single_429_indices": [],
+                "chunk_model": model, "pt_inc": 0, "ct_inc": 0,
+                "ok_chunk": 0, "err_429_chunk": 0, "skipped_budget_chunk": 0,
+                "saw_429": False, "page_models": [], "usage_by_model": {},
+                "read_errors": read_errors,
+            }
+
+        content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
+        if len(valid) > 1:
+            content[0]["text"] += (
+                "\nCó nhiều ảnh đính kèm. Trích xuất riêng từng ảnh theo thứ tự:\n"
+                + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
+                + "\nChỉ bắt đầu mỗi đoạn bằng marker tương ứng."
+            )
+        content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
+
+        sent_dual_pass1 = False
+        pass1_est = 1500 * len(valid)
+        if high_precision and len(valid) == 1:
+            pass1_enh = _enhance_image_bytes(valid[0][3], upscale_small=True)
+            if pass1_enh is not None:
+                content.append({"type": "image_url", "image_url": {"url": _url(pass1_enh)}})
+                content[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản phóng nét & tăng tương phản để soi dấu và nét chữ nhỏ."
+                pass1_est = 3000
+                sent_dual_pass1 = True
+            else:
+                pass1_est = 1500
+        else:
+            sent_dual_pass1 = False
+            pass1_est = 1500 * len(valid)
+
+        response_text = ""
+        chunk_rate_limited = False
+        chunk_had_429 = False
+        saw_429_local = False
+        pt_inc = 0
+        ct_inc = 0
+        chunk_usage: dict[str, list[int]] = {}
+        ok_chunk = 0
+        err_429_chunk = 0
+        attempt = 0
+        chunk_model = model
+        page_models: list[str] = []
+        if pacer.cooldown_left(chunk_model) > 0:
+            if not (high_precision and pro and chunk_model == pro):
+                order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
+                alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
+                if alt0:
+                    chunk_model = alt0
         async with sem:
-            if rem() <= 5.0:
-                skipped = [(s, p, ip, b"") for s, p, ip, k in chunk if k == "image"]
-                if not skipped:
-                    return None
+            if rem() < 8.0:
                 return {
-                    "valid": skipped,
-                    "texts": ["[OCR ERROR timeout_budget] (Hết ngân sách thời gian lô OCR — chia nhỏ số tệp nếu cần)"] * len(skipped),
+                    "valid": valid,
+                    "texts": [
+                        "[OCR DỪNG SỚM vì giới hạn thời gian — ưu tiên xử lý các trang đã đọc và ghi /app/output/*]"
+                        for _ in valid
+                    ],
                     "chunk_rate_limited": False,
                     "chunk_had_429": False,
                     "single_429_indices": set(),
-                    "chunk_model": model,
+                    "chunk_model": chunk_model,
                     "pt_inc": 0,
                     "ct_inc": 0,
                     "ok_chunk": 0,
                     "err_429_chunk": 0,
+                    "skipped_budget_chunk": len(valid),
                     "saw_429": False,
-                    "page_models": [model] * len(skipped),
+                    "page_models": [],
+                    "usage_by_model": {},
+                    "read_errors": read_errors,
                 }
-            valid = []
-            for source, page, image_path, kind in chunk:
-                if kind != "image":
-                    continue
-                result = read_bytes_fn(image_path)
-                raw = await result if hasattr(result, "__await__") else result
-                if raw:
-                    valid.append((source, page, image_path, raw))
-            if not valid:
-                return None
-
-            content: list[dict[str, Any]] = [{"type": "text", "text": base_prompt}]
-            if len(valid) > 1:
-                content[0]["text"] += (
-                    "\nCó nhiều ảnh đính kèm. Trích xuất riêng từng ảnh theo thứ tự:\n"
-                    + "\n".join(f"Ảnh {i + 1}: <<<VNPT_DOC_{i}>>>" for i in range(len(valid)))
-                    + "\nChỉ bắt đầu mỗi đoạn bằng marker tương ứng."
-                )
-            content.extend({"type": "image_url", "image_url": {"url": _url(raw)}} for *_, raw in valid)
-
-            sent_dual_pass1 = False
-            pass1_est = 1500 * len(valid)
-            if high_precision and len(valid) == 1:
-                pass1_enh = _enhance_image_bytes(valid[0][3], upscale_small=True)
-                if pass1_enh is not None:
-                    content.append({"type": "image_url", "image_url": {"url": _url(pass1_enh)}})
-                    content[0]["text"] += "\nẢnh 1: bản gốc (giữ màu mực/con dấu); Ảnh 2: bản phóng nét & tăng tương phản để soi dấu và nét chữ nhỏ."
-                    pass1_est = 3000
-                    sent_dual_pass1 = True
-                else:
-                    pass1_est = 1500
-            else:
-                sent_dual_pass1 = False
-                pass1_est = 1500 * len(valid)
-
-            response_text = ""
-            chunk_rate_limited = False
-            chunk_had_429 = False
-            saw_429_local = False
-            pt_inc = 0
-            ct_inc = 0
-            ok_chunk = 0
-            err_429_chunk = 0
-            attempt = 0
-            chunk_model = model
-            page_models: list[str] = []
-            if pacer.cooldown_left(chunk_model) > 0:
-                if not (high_precision and pro and chunk_model == pro):
-                    order = (swift, flash) if "pro" in chunk_model.lower() else ((flash, pro) if "swift" in chunk_model.lower() else (swift, pro))
-                    alt0 = next((m for m in order if m and m != chunk_model and pacer.cooldown_left(m) <= 0), None)
-                    if alt0:
-                        chunk_model = alt0
             while attempt <= 1:
                 try:
                     await pacer.acquire(chunk_model, pass1_est, remaining_sec=rem(), role=_model_role(chunk_model, models))
                     extra_kw = {"reasoning_effort": "low"} if (pro and chunk_model == pro) else {}
                     response = await asyncio.wait_for(
-                        client.chat.completions.create(model=chunk_model, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": content}], **extra_kw),
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": content}], **extra_kw),
                         timeout=min(45.0, max(5.0, rem())),
                     )
                     response_text = (response.choices[0].message.content or "") if response.choices else ""
@@ -358,9 +410,15 @@ async def extract_vision_batch(
                     ct_inc = int(getattr(usage, "completion_tokens", 0) or 0)
                     chunk_rate_limited = False
                     pacer.record_usage(chunk_model, pt_inc + ct_inc, role=_model_role(chunk_model, models))
+                    if pt_inc or ct_inc:
+                        cu = chunk_usage.setdefault(chunk_model, [0, 0])
+                        cu[0] += pt_inc
+                        cu[1] += ct_inc
                     break
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                     if isinstance(exc, RateLimitError) or _is_429(exc):
+                        prev_batch_429 = batch_saw_429[0]
+                        batch_saw_429[0] = True
                         saw_429_local = True
                         chunk_rate_limited = True
                         chunk_had_429 = True
@@ -376,12 +434,13 @@ async def extract_vision_batch(
                                 alt = flash or pro
                             elif "flash" in chunk_model.lower():
                                 alt = swift
-                            if alt and alt != chunk_model and rem() >= 25:
+                            if alt and alt != chunk_model and rem() >= 20 and pacer.cooldown_left(alt) <= 0:
                                 chunk_model = alt
                                 attempt += 1
                                 continue
-                            if delay > 0 and rem() - delay >= 25:
-                                await asyncio.sleep(delay)
+                            sleep_d = min(delay, 18.0)
+                            if (not prev_batch_429) and sleep_d > 0 and rem() - sleep_d >= 20:
+                                await asyncio.sleep(sleep_d)
                                 attempt += 1
                                 continue
                     else:
@@ -402,19 +461,23 @@ async def extract_vision_batch(
                     # pass 1 dual-image pro trả rỗng -> retry 1 lần trên pro, tái dùng dual content, không reasoning_effort
                     if rem() < 25:
                         continue
-                    pt_before = pt_inc
-                    ct_before = ct_inc
                     try:
                         await pacer.acquire(pro, pass1_est, remaining_sec=rem(), role=_model_role(pro, models))
                         response = await asyncio.wait_for(
-                            client.chat.completions.create(model=pro, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": content}]),
+                            client.chat.completions.create(model=pro, messages=[{"role": "user", "content": content}]),
                             timeout=min(45.0, max(5.0, rem())),
                         )
                         parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
                         usage = getattr(response, "usage", None)
-                        pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
-                        ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
-                        pacer.record_usage(pro, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(pro, models))
+                        d_pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        d_ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                        pt_inc += d_pt
+                        ct_inc += d_ct
+                        pacer.record_usage(pro, d_pt + d_ct, role=_model_role(pro, models))
+                        if d_pt or d_ct:
+                            cu = chunk_usage.setdefault(pro, [0, 0])
+                            cu[0] += d_pt
+                            cu[1] += d_ct
                     except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                         if isinstance(exc, RateLimitError) or _is_429(exc):
                             saw_429_local = True
@@ -435,19 +498,23 @@ async def extract_vision_batch(
                     {"type": "text", "text": base_prompt},
                     {"type": "image_url", "image_url": {"url": _url(raw)}},
                 ]
-                pt_before = pt_inc
-                ct_before = ct_inc
                 try:
                     await pacer.acquire(chunk_model, 1500, remaining_sec=rem(), role=_model_role(chunk_model, models))
                     response = await asyncio.wait_for(
-                        client.chat.completions.create(model=chunk_model, temperature=0.0, max_tokens=3072, messages=[{"role": "user", "content": single}]),
+                        client.chat.completions.create(model=chunk_model, messages=[{"role": "user", "content": single}]),
                         timeout=min(45.0, max(5.0, rem())),
                     )
                     parsed[i] = strip_ocr_chatter((response.choices[0].message.content or "") if response.choices else "") or None
                     usage = getattr(response, "usage", None)
-                    pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
-                    ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
-                    pacer.record_usage(chunk_model, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(chunk_model, models))
+                    d_pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                    d_ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                    pt_inc += d_pt
+                    ct_inc += d_ct
+                    pacer.record_usage(chunk_model, d_pt + d_ct, role=_model_role(chunk_model, models))
+                    if d_pt or d_ct:
+                        cu = chunk_usage.setdefault(chunk_model, [0, 0])
+                        cu[0] += d_pt
+                        cu[1] += d_ct
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                     if isinstance(exc, RateLimitError) or _is_429(exc):
                         saw_429_local = True
@@ -471,13 +538,10 @@ async def extract_vision_batch(
                         ok_chunk += 1
                 tags = ("[mờ]", "[nghi ngờ dấu]", "[không đọc được]")
                 if (not chunk_rate_limited and not chunk_had_429 and i not in single_429_indices
-                        and pro and rem() >= 25
+                        and pro and rem() >= 30 and auto_reocr_left[0] > 0
                         and not already_pro_dual
-                        and reocr_used[0] < reocr_cap
                         and any(tag in text.lower() for tag in tags)):
-                    reocr_used[0] += 1
-                    pt_before = pt_inc
-                    ct_before = ct_inc
+                    auto_reocr_left[0] -= 1
                     try:
                         reocr_raw = raw
                         # re-render at higher dpi for pdf pages (only if not already high_precision)
@@ -511,8 +575,6 @@ async def extract_vision_batch(
                             client.chat.completions.create(
                                 model=pro,
                                 reasoning_effort="low",
-                                temperature=0.0,
-                                max_tokens=3072,
                                 messages=[{"role": "user", "content": content_msgs}],
                             ),
                             timeout=min(45.0, max(5.0, rem())),
@@ -522,9 +584,15 @@ async def extract_vision_batch(
                             text = reocr
                             page_models[i] = pro
                         usage = getattr(response, "usage", None)
-                        pt_inc += int(getattr(usage, "prompt_tokens", 0) or 0)
-                        ct_inc += int(getattr(usage, "completion_tokens", 0) or 0)
-                        pacer.record_usage(pro, (pt_inc - pt_before) + (ct_inc - ct_before), role=_model_role(pro, models))
+                        d_pt = int(getattr(usage, "prompt_tokens", 0) or 0)
+                        d_ct = int(getattr(usage, "completion_tokens", 0) or 0)
+                        pt_inc += d_pt
+                        ct_inc += d_ct
+                        pacer.record_usage(pro, d_pt + d_ct, role=_model_role(pro, models))
+                        if d_pt or d_ct:
+                            cu = chunk_usage.setdefault(pro, [0, 0])
+                            cu[0] += d_pt
+                            cu[1] += d_ct
                     except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                         if isinstance(exc, RateLimitError) or _is_429(exc):
                             saw_429_local = True
@@ -533,28 +601,28 @@ async def extract_vision_batch(
                             pacer.record_usage(pro, 0, role=_model_role(pro, models))
                 texts.append(text)
 
-            return {
-                "valid": valid,
-                "texts": texts,
-                "chunk_rate_limited": chunk_rate_limited,
-                "chunk_had_429": chunk_had_429,
-                "single_429_indices": single_429_indices,
-                "chunk_model": chunk_model,
-                "pt_inc": pt_inc,
-                "ct_inc": ct_inc,
-                "ok_chunk": ok_chunk,
-                "err_429_chunk": err_429_chunk,
-                "saw_429": saw_429_local,
-                "page_models": page_models,
-            }
+        return {
+            "valid": valid,
+            "texts": texts,
+            "chunk_rate_limited": chunk_rate_limited,
+            "chunk_had_429": chunk_had_429,
+            "single_429_indices": single_429_indices,
+            "chunk_model": chunk_model,
+            "pt_inc": pt_inc,
+            "ct_inc": ct_inc,
+            "ok_chunk": ok_chunk,
+            "err_429_chunk": err_429_chunk,
+            "skipped_budget_chunk": 0,
+            "saw_429": saw_429_local,
+            "page_models": page_models,
+            "usage_by_model": chunk_usage,
+            "read_errors": read_errors,
+        }
 
-    chunks = [image_items[start:start + pack_size] for start in range(0, len(image_items), pack_size)]
+    chunks = [pending_items[start:start + pack_size] for start in range(0, len(pending_items), pack_size)]
     chunk_results = await asyncio.gather(*[process_chunk(chunk) for chunk in chunks]) if chunks else []
 
-    out_records: list[tuple[str, int, str, str, str]] = []
-    for src, pg, txt in text_items:
-        out_records.append((src, pg or 1, txt, "pdftotext", "pdftotext"))
-
+    err_input_count = 0
     for result in chunk_results:
         if result is None:
             continue
@@ -562,52 +630,107 @@ async def extract_vision_batch(
         ct += result["ct_inc"]
         ok_count += result["ok_chunk"]
         err_429_count += result["err_429_chunk"]
+        skipped_budget_count += int(result.get("skipped_budget_chunk", 0) or 0)
         if result["saw_429"]:
             saw_rate_limit = True
+        if usage_by_model is not None:
+            for mk, mv in (result.get("usage_by_model") or {}).items():
+                slot = usage_by_model.setdefault(mk, [0, 0])
+                slot[0] += int(mv[0] or 0)
+                slot[1] += int(mv[1] or 0)
 
         valid = result["valid"]
         texts = result["texts"]
         chunk_model = result["chunk_model"]
         page_models = result.get("page_models", [])
 
+        for image_path, err in result.get("read_errors", []):
+            blocks.append(f"=== {image_path} ===\n{err}")
+            err_input_count += 1
+
+        to_upload: list[tuple[str, str]] = []
         for i, (source, page, image_path, raw) in enumerate(valid):
             text = texts[i]
+            segments[(source, page)] = text
+            slug = _slug(source)
             page_number = page or 1
+            ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
+            if text.startswith("[OCR DỪNG SỚM"):
+                label = f"{source} p{page}" if page is not None else source
+                blocks.append(f"=== {label} ===\n{text}")
+                continue
+            is_err = text.startswith("[OCR ERROR ")
+            if not is_err and any(
+                tag in text.lower() for tag in ("[mờ]", "[nghi ngờ", "[không đọc được]")
+            ):
+                uncertain_count += 1
+            to_upload.append((ocr_path, text))
+            ocr_paths.append(ocr_path)
             pm = page_models[i] if i < len(page_models) else chunk_model
             pm = pm or chunk_model
-            if pm == pro and pro:
+            if is_err:
+                tier = "error"
+            elif pm == pro and pro:
                 tier = "v-pro"
             elif pm == flash and flash:
                 tier = "v-flash"
             else:
                 tier = "v-swift"
-            out_records.append((source, page_number, text, "ocr", tier))
+            record = {"source_path": source, "page": page, "label": f"{source} p{page}" if page is not None else source,
+                      "kind": "ocr", "tier": tier, "chars": len(text)}
+            index["by_ocr_path"][ocr_path] = record
+            src_list = index["by_source"].setdefault(source, [])
+            entry = {
+                "page": page, "ocr_path": ocr_path, "label": record["label"],
+                "kind": "ocr", "tier": tier, "chars": len(text),
+            }
+            replaced = False
+            for j, prev_entry in enumerate(src_list):
+                if isinstance(prev_entry, dict) and prev_entry.get("page") == page:
+                    src_list[j] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                src_list.append(entry)
+            blocks.append(f"=== {record['label']} ===\n{text}")
 
-    order_map = {src: idx for idx, src in enumerate(unique)}
-    out_records.sort(key=lambda rec: (order_map.get(rec[0], 999), rec[1]))
-    for source, page_number, text, rec_kind, tier in out_records:
-        segments[(source, page_number)] = text
-        slug = _slug(source)
-        ocr_path = f"/tmp/work/ocr/{slug}_p{page_number}.txt"
-        await upload_text_fn(ocr_path, text)
-        ocr_paths.append(ocr_path)
-        label = f"{source} p{page_number}" if (source.lower().endswith(".pdf") or page_number > 1) else source
-        record = {"source_path": source, "page": page_number, "label": label,
-                  "kind": rec_kind, "tier": tier, "chars": len(text)}
-        index["by_ocr_path"][ocr_path] = record
-        index["by_source"].setdefault(source, []).append({
-            "page": page_number, "ocr_path": ocr_path, "label": record["label"],
-            "kind": rec_kind, "tier": tier, "chars": len(text),
-        })
-        blocks.append(f"=== {record['label']} ({tier}) ===\n{text}")
-    ok_count += len(text_items)
+        if to_upload:
+            up_sem = asyncio.Semaphore(6)
+
+            async def _up(up_path: str, up_text: str):
+                async with up_sem:
+                    await upload_text_fn(up_path, up_text)
+
+            await asyncio.gather(*[_up(p, t) for p, t in to_upload])
+
+    for block in input_errors:
+        blocks.append(block)
+        err_input_count += 1
 
     try:
         await upload_text_fn("/tmp/work/ocr/index.json", json.dumps(index, ensure_ascii=False, indent=2))
     except (OSError, ValueError):
         pass
-    text_note = f", pdftotext={len(text_items)}" if text_items else ""
-    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}{text_note}, err_429={err_429_count}]"
+    extra_parts = []
+    if cached_count:
+        extra_parts.append(f"cached={cached_count}")
+    if skipped_budget_count:
+        extra_parts.append(f"skipped_budget={skipped_budget_count}")
+    extra_suffix = (", " + ", ".join(extra_parts)) if extra_parts else ""
+    _summary = f"[OCR: {len(ocr_paths)} trang -> /tmp/work/ocr/index.json | ok={ok_count}, err_429={err_429_count}, err_input={err_input_count}{extra_suffix}]"
+    if not high_precision and ok_count > 0:
+        if uncertain_count > 0:
+            _summary += (
+                f" (Có {uncertain_count} trang có [mờ]/[nghi ngờ dấu] — KHÔNG chốt số phiếu, ngày, tiền hay chữ viết tay "
+                "từ các trang đó trước khi xác minh bằng high_precision=True)"
+            )
+        else:
+            _summary += (
+                " (OCR high_precision=False sạch, không có [mờ]/[nghi ngờ]; chỉ cần high_precision=True "
+                "nếu trang có chữ viết tay, ảnh chụp mờ hoặc số/dấu quan trọng nghi ngờ)"
+            )
+    if skipped_budget_count > 0:
+        _summary += " [DỪNG SỚM để giữ thời gian ghi /app/output/*]"
     if pdf_notices:
         _summary = " ".join(pdf_notices) + " " + _summary
     return (_summary + "\n\n" + "\n\n".join(blocks)), pt, ct, saw_rate_limit, ocr_paths

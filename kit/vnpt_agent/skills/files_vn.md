@@ -1,0 +1,10 @@
+[SKILL: files_vn]
+### 1. Đầu ra & Công cụ đọc
+- Container không có `fitz`/`pymupdf`; đọc PDF trong `exec_python` bằng `vk.read_pdf(path)`, `pypdf`, `pdfplumber` hoặc `pdftoppm` (không `import fitz`).
+- Đầu ra: đúng tên file và schema mục tiêu (KHÔNG thêm prefix/file thừa trong `/app/output`); quét tất cả định dạng trong `/app/files`.
+- Đọc/cấu trúc: `read_xlsx_sheets(path) -> {sheet: {max_row, max_col, cells, formulas, merged_cells}}`; `read_table(path, sheet=None) -> list[dict]`; `read_docx(path) -> list[str]`; `read_xml(path, max_items=200) -> list[dict]`; `read_pdf(path, page_start=1, page_end=None) -> str`; `read_json/write_json/write_csv/search_files`; kiểm tra nhanh mã nguồn/text lớn bằng `quick_outline`, `batch_search`, `read_slices`, `apply_edits` (hoặc `read_file(path=..., outline=True)`).
+### 2. Xử lý PDF & Excel
+- Sửa Excel dùng `update_xlsx_cells(path, sheet, updates, out_path=None)` để bảo toàn layout, rồi `recalc_xlsx(path)` và kiểm tra công thức/lỗi (`#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `None`). Đọc `.xlsx` lớn dùng `openpyxl.load_workbook(..., read_only=True)`; chạy script nặng trên slice nhỏ/có timeout. LibreOffice headless không tính được `XLOOKUP`/`FILTER`/`UNIQUE` (có thể sinh `#NAME?`), ưu tiên `VLOOKUP`, `INDEX/MATCH`, `SUMIFS`; khi cần giá trị đã tính từ file có công thức, kiểm tra `data_only=True`.
+### 3. Chuẩn hóa dữ liệu VN & Thời gian
+- PDF lớn/hỗn hợp: gọi `read_pdf` trước; nếu rỗng/chỉ `\f` hoặc có trang scan, dùng `extract_vision` theo batch (không lặp `pdftotext` từng trang vô ích). Với PDF nhiều trang (>=6), dùng `high_precision=False` trước, chỉ bật `True` cho trang mờ/đánh dấu `[mờ]`/`[nghi ngờ dấu]`/chữ số nhỏ cần soi kỹ.
+- VN/thời gian/dữ liệu: `decode_vn_bytes(raw) -> (text, enc)`, `parse_vn_number(val)`, `parse_vn_date(val)`, `normalize_nfc(s)`, `strip_vn_accents(s)`, `match_vn_entity(text, candidates)`; luôn kiểm tra múi giờ (UTC vs UTC+7), mã hóa, trùng lặp, khoảng ngày và phạm vi chính sách trước khi tổng hợp. Với mọi cột ghi chú/mô tả/lý do viết tự do, in toàn bộ tập giá trị khác rỗng duy nhất (`unique`) để đọc theo nghĩa trước khi lọc, không lọc mò bằng 1-2 từ khóa regex.

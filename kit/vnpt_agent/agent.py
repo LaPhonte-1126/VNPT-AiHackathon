@@ -23,15 +23,18 @@ from . import llm
 from .context import (
     StateCard,
     compact_messages,
+    estimate_tokens,
     filter_long_output_with_flash,
     format_history_line,
     summarize_dropped_with_flash,
 )
+from .guards import extract_cached_tokens, extract_required_vn_labels
 from .gui import GuiState
 from .kit_py import VNPT_KIT_PY
 from .skills import SKILL_KEYS, detect_runtime_skills, render_skill_block, select_skills
 from .tools import (
     RunCtx,
+    _action_target,
     build_system_prompt,
     build_tool_schemas,
     dispatch_tool,
@@ -70,8 +73,15 @@ class VNPTBuilderAgent(BaseAgent):
     def version() -> str:
         return "5.0.0"
 
+    def _agent_env(self, key: str, default: str = "") -> str:
+        """Read config env var honoring Harbor `--ae` (`extra_env`) before host `os.environ`."""
+        val = self._get_env(key) if (hasattr(self, "_extra_env") and hasattr(self, "_get_env")) else None
+        if val is None:
+            val = os.environ.get(key)
+        return default if val is None else str(val)
+
     async def setup(self, environment: BaseEnvironment) -> None:
-        if os.environ.get("VNPT_SKIP_PREINSTALL", "").lower() in ("1", "true", "yes"):
+        if self._agent_env("VNPT_SKIP_PREINSTALL", "").strip().lower() in ("1", "true", "yes"):
             return
         modules = [module for _, module in CONTAINER_PREINSTALL_SPECS]
         probe = "import importlib.util,json;print(json.dumps([m for m in " + repr(modules) + " if importlib.util.find_spec(m) is None]))"
@@ -85,7 +95,7 @@ class VNPTBuilderAgent(BaseAgent):
         if not missing:
             return
         packages = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing]
-        configured = os.environ.get("VNPT_WHEELHOUSE_DIR", "").strip()
+        configured = self._agent_env("VNPT_WHEELHOUSE_DIR", "").strip()
         wheelhouse = pathlib.Path(configured) if configured else pathlib.Path(__file__).resolve().parents[1] / ".wheelcache" / "py312-linux"
         if not configured and not pathlib.Path(str(wheelhouse) + ".tar").is_file() and not wheelhouse.is_dir():
             wheelhouse = pathlib.Path("/opt/vnpt_wheels/py312-linux")
@@ -115,7 +125,7 @@ class VNPTBuilderAgent(BaseAgent):
                         missing = set(json.loads(vout.strip().splitlines()[-1]))
                     except (json.JSONDecodeError, ValueError, TypeError):
                         pass
-            if missing and os.environ.get("VNPT_OFFLINE", "").lower() not in ("1", "true", "yes"):
+            if missing and self._agent_env("VNPT_OFFLINE", "").strip().lower() not in ("1", "true", "yes"):
                 still_pkgs = [pkg for pkg, module in CONTAINER_PREINSTALL_SPECS if module in missing]
                 still = "python3 -m pip install --root-user-action=ignore --quiet --disable-pip-version-check --no-cache-dir " + " ".join(shlex.quote(p) for p in still_pkgs)
                 orc, _, _ = await self._exec(environment, still, 120)
@@ -129,13 +139,14 @@ class VNPTBuilderAgent(BaseAgent):
                 temporary_tar.unlink(missing_ok=True)
 
     async def _exec(self, env: BaseEnvironment, cmd: str, timeout_sec: int = 60) -> tuple[int, str, str]:
+        t = max(5, min(int(timeout_sec), 180))
         try:
-            result = await env.exec(cmd, cwd="/app", timeout_sec=max(5, min(int(timeout_sec), 180)))
+            result = await asyncio.wait_for(env.exec(cmd, cwd="/app", timeout_sec=t), timeout=t + 10)
             return result.return_code, result.stdout or "", result.stderr or ""
         except (asyncio.TimeoutError, TimeoutError, RuntimeError) as exc:
             return 124, "", f"Command timed out: {exc}" if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) else str(exc)
 
-    async def _upload_text(self, env: BaseEnvironment, remote_path: str, content: str, *, timeout_sec=None, best_effort=False) -> bool:
+    async def _upload_text(self, env: BaseEnvironment, remote_path: str, content: str, *, timeout_sec: float | int | None = 30.0, best_effort=False) -> bool:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".tmp", delete=False) as local:
             local.write(content)
             local_path = pathlib.Path(local.name)
@@ -159,13 +170,13 @@ class VNPTBuilderAgent(BaseAgent):
         finally:
             local_path.unlink(missing_ok=True)
 
-    async def _read_bytes(self, env: BaseEnvironment, remote_path: str) -> bytes | None:
+    async def _read_bytes(self, env: BaseEnvironment, remote_path: str, *, timeout_sec: float | int = 30.0) -> bytes | None:
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as local:
             local_path = pathlib.Path(local.name)
         try:
-            await env.download_file(remote_path, local_path)
+            await asyncio.wait_for(env.download_file(remote_path, local_path), timeout=timeout_sec)
             return local_path.read_bytes()
-        except (OSError, RuntimeError, asyncio.TimeoutError):
+        except (OSError, RuntimeError, asyncio.TimeoutError, TimeoutError):
             return None
         finally:
             local_path.unlink(missing_ok=True)
@@ -231,10 +242,19 @@ class VNPTBuilderAgent(BaseAgent):
         base_url = self.model_connection.resolved_base_url
         api_key = self.model_connection.api_key
         client = AsyncOpenAI(base_url=base_url, api_key=api_key, timeout=120.0, max_retries=0)
-        models = llm.pick_models(os.environ.get("VNPTAI_MODELS"), self.model_connection.model_id)
+        models = llm.pick_models(self._agent_env("VNPTAI_MODELS", "") or None, self.model_connection.model_id)
+        try:
+            task_timeout_sec = max(120, int(self._agent_env("VNPT_TASK_TIMEOUT_SEC", str(llm.TASK_TIMEOUT_SEC))))
+        except ValueError:
+            task_timeout_sec = llm.TASK_TIMEOUT_SEC
+        task_soft_budget_sec = max(60, task_timeout_sec - 60)
+        try:
+            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "24")))
+        except ValueError:
+            pro_turn_cap = 24
         logs_dir = self.logs_dir
         trajectory = TrajectoryWriter(logs_dir, self.name(), self.version(), models["swift"])
-        trace_full = logs_dir / "trace_full.jsonl" if os.environ.get("VNPT_FULL_TRACE", "").lower() in ("1", "true", "yes") else None
+        trace_full = logs_dir / "trace_full.jsonl" if self._agent_env("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes") else None
         if trace_full:
             trace_full.parent.mkdir(parents=True, exist_ok=True)
 
@@ -246,13 +266,14 @@ class VNPTBuilderAgent(BaseAgent):
 
         async def exec_fn(cmd: str, timeout: int) -> tuple[int, str, str]:
             return await self._exec(environment, cmd, timeout)
-        async def upload_text(path: str, text: str, *, timeout_sec=None, best_effort=False) -> bool:
+        async def upload_text(path: str, text: str, *, timeout_sec=30.0, best_effort=False) -> bool:
             return await self._upload_text(environment, path, text, timeout_sec=timeout_sec, best_effort=best_effort)
 
         ctx = RunCtx(environment, client, models, exec_fn, upload_text,
                      lambda path: self._read_bytes(environment, path),
                      gui_backend, x11_display, state, gui_state,
-                     initial_hashes, float(llm.TASK_SOFT_BUDGET_SEC), has_web=has_web,
+                     initial_hashes, float(task_soft_budget_sec), has_web=has_web,
+                     required_vn_labels=extract_required_vn_labels(instruction),
                      expected_outputs=extract_expected_outputs(instruction),
                      expected_json_keys=extract_expected_json_keys(instruction),
                      instruction=instruction,
@@ -290,77 +311,145 @@ class VNPTBuilderAgent(BaseAgent):
         after_pin = False
         has_image = False
         pro_turns = 0
+        swift_no_plan_streak = 0
         last_tool = ""
         last_summary_sig = ""
-        last_summary_text = ""
         verify_now = False
-        cooldown_until = llm.pacer.cooldown_until
+        after_length_trunc = False
+        output_audit_turns = 0
+        cooldown_until = llm.pacer.cooldown_until if self._agent_env("VNPT_SHARED_COOLDOWN", "0") == "1" else {}
         wrapup_warned = False
+        mid_gui_warned = False
+        response_id = None
+        message = None
+        prev_side: dict[str, list[int]] = {}
+        consec_llm_fails = 0
+        tool_progress = 0
+
+        def _circuit_broken() -> bool:
+            # Only break when BOTH pro and swift are daily-quota exhausted (>180s lock).
+            now_m = time.monotonic()
+            pro_cd = cooldown_until.get(models.get("pro", ""), 0.0)
+            swift_cd = cooldown_until.get(models.get("swift", ""), 0.0)
+            return bool(pro_cd > now_m + 180.0 and swift_cd > now_m + 180.0)
 
         def _record_step(msg: str) -> None:
+            extra: dict[str, Any] = {
+                "llm_sec": llm_sec,
+                "tool_sec": time.monotonic() - tool_started,
+                "effort": actual_effort,
+                "reason": reason,
+                "timed_out": timed_out,
+                "cached_tokens": cached_tokens,
+                "shift_cause_level": step_shift_cause_level,
+            }
+            if ctx.side_tokens:
+                delta: dict[str, list[int]] = {}
+                for k, v in ctx.side_tokens.items():
+                    p = prev_side.get(k, [0, 0])
+                    dp, dc = int(v[0]) - int(p[0]), int(v[1]) - int(p[1])
+                    if dp or dc:
+                        delta[k] = [dp, dc]
+                if delta:
+                    extra["side_tokens"] = delta
+                prev_side.clear()
+                for k, v in ctx.side_tokens.items():
+                    prev_side[k] = [int(v[0]), int(v[1])]
             trajectory.add_step(source="agent", message=msg,
-                                model_name=actual_model, prompt_tokens=prompt_tokens,
+                                model_name=actual_model, response_id=response_id,
+                                prompt_tokens=prompt_tokens,
                                 completion_tokens=completion_tokens, tool_calls=tool_calls,
                                 observations=observations,
-                                extra={"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                       "effort": actual_effort, "reason": reason, "timed_out": timed_out})
+                                extra=extra)
             if trace_full:
-                trace_rows.append({"step_id": len(trace_rows) + 1, "model_name": actual_model,
-                                   "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                                   "tool_calls": tool_calls, "observations_full": observations,
-                                   "extra": {"llm_sec": llm_sec, "tool_sec": time.monotonic() - tool_started,
-                                             "effort": actual_effort, "reason": reason, "timed_out": timed_out}})
+                row = {"step_id": len(trace_rows) + 1, "model_name": actual_model,
+                       "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                       "tool_calls": tool_calls, "observations_full": observations,
+                       "extra": extra}
+                if message is not None:
+                    reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+                    if not reasoning:
+                        model_extra = getattr(message, "model_extra", None)
+                        if isinstance(model_extra, dict):
+                            reasoning = model_extra.get("reasoning_content") or model_extra.get("reasoning")
+                    if reasoning:
+                        row["reasoning"] = reasoning
+                    assistant_text = str(getattr(message, "content", "") or "").strip()
+                    if assistant_text:
+                        row["assistant_text"] = assistant_text
+                trace_rows.append(row)
                 trace_full.write_text("\n".join(json.dumps(item, ensure_ascii=False) for item in trace_rows) + "\n", encoding="utf-8")
 
         try:
             for step in range(1, llm.MAX_STEPS + 1):
                 ctx.step = step
                 elapsed = time.monotonic() - started
-                ctx.remaining_sec = max(0.0, llm.TASK_SOFT_BUDGET_SEC - elapsed)
+                ctx.remaining_sec = max(0.0, task_soft_budget_sec - elapsed)
                 if ctx.remaining_sec <= 0:
                     break
-                wrapup_now = bool(ctx.remaining_sec <= 75 or step >= llm.MAX_STEPS - 2)
+                wrapup_now = bool(ctx.remaining_sec <= 90 or step >= llm.MAX_STEPS - 2)
                 if wrapup_now and not wrapup_warned:
                     verify_now = True
                     wrapup_warned = True
-                route = llm.RouteState(step, "pro" if os.environ.get("VNPT_ROUTE_MODE") == "pro" else "balanced",
+                route_mode = "pro" if self._agent_env("VNPT_ROUTE_MODE", "balanced").strip() == "pro" else "balanced"
+                route = llm.RouteState(step, route_mode,
                                        last_tool, has_image, recent_errors, pro_turns,
-                                       24, ctx.remaining_sec, after_ocr, after_pin, verify_now,
+                                       pro_turn_cap, ctx.remaining_sec, after_ocr, after_pin, verify_now,
                                         cooldown_until=cooldown_until,
                                         repeated_action=ctx.repeated_action,
                                         exec_issue=ctx.last_exec_issue,
-                                        has_gui=bool(gui_backend))
+                                        has_gui=bool(gui_backend),
+                                        after_length_trunc=after_length_trunc)
                 ctx.last_exec_issue = ""
                 verify_now = False
+                after_length_trunc = False
                 model, effort, reason = llm.choose_model(route, models)
                 tool_schemas = build_tool_schemas(has_gui=bool(gui_backend))
-                view_messages = [messages[0], messages[1]] + messages[2:]
-                view_messages, cstats = compact_messages(view_messages, max_tokens=18000,
-                                                         keep_recent_turns=6, tools=tool_schemas)
                 state.step = step
                 state.remaining_sec = int(ctx.remaining_sec)
                 state.has_web_or_gui = bool(has_web or gui_backend)
-                state_card = {"role": "user", "content": state.render()}
+                state_card_text = state.render()
+                budget = max(8000, 18000 - estimate_tokens([{"role": "user", "content": state_card_text}]))
+                view_messages = [messages[0], messages[1]] + messages[2:]
+                view_messages, cstats = compact_messages(view_messages, max_tokens=budget,
+                                                         keep_recent_turns=6, tools=tool_schemas)
+                state_card = {"role": "user", "content": state_card_text}
                 view_messages.append(state_card)
+                if gui_backend and not wrapup_now and not mid_gui_warned and ctx.remaining_sec <= 240 and state.writes_2xx == 0:
+                    mid_gui_warned = True
+                    view_messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[NHẮC TIẾN ĐỘ] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
+                            f"writes_2xx=0 | gui_actions={state.gui_actions}. "
+                            "Nếu đề bài có thao tác cập nhật/duyệt/từ chối trên web/UI, hãy chốt kế hoạch "
+                            "và thực hiện ngay từng mục đã đủ dữ kiện thay vì chỉ tra cứu."
+                        ),
+                    })
                 if wrapup_now:
                     outputs = ", ".join(state.output_files) if state.output_files else "(chưa có tệp nào)"
                     missing_expected = find_missing_outputs(ctx.expected_outputs, state.output_files)
                     missing_note = (
-                        f" | chưa thấy output bắt buộc trong state: {', '.join(missing_expected)} (nếu chưa tạo thì ghi ngay)"
+                        f" | THIẾU output bắt buộc: {', '.join(missing_expected)}"
                         if missing_expected else ""
                     )
-                    wrapup_tail = (
-                        "Đã có output/ghi nhận — KHÔNG gọi thêm read_file/run_bash kiểm tra lặp lại, gọi finish() ngay."
-                        if (not missing_expected and (state.output_files or state.writes_2xx > 0 or state.gui_actions > 0))
-                        else "Đừng đọc lại tài liệu đã xem nếu không cần."
+                    plan_txt = state.pinned.get("plan", "")
+                    has_unchecked = "[ ]" in plan_txt
+                    needs_write = has_unchecked or bool(missing_expected) or (has_web and not gui_backend and state.writes_2xx == 0)
+                    extra_urgent = (
+                        "KHÔNG duyệt lặp màn hình cũ hay gọi thêm extract_vision lô lớn; chốt ngay quyết định từ dữ kiện đã có, "
+                        "THỰC HIỆN NỐT các thao tác ghi/duyệt/từ chối còn `[ ]` và ghi /app/output/* NGAY LẬP TỨC rồi gọi finish."
+                        if (not state.output_files or needs_write)
+                        else "Đừng đọc lại tài liệu đã xem hay ghi đè output nếu không có lỗi rõ ràng; đối chiếu nhanh rồi gọi finish()."
                     )
                     view_messages.append({
                         "role": "user",
                         "content": (
                             f"[NHẮC KẾT THÚC] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
                             f"writes_2xx={state.writes_2xx} | gui_actions={state.gui_actions} | output_files={outputs}{missing_note}. "
-                            "Nếu còn output bắt buộc thì ghi ngay; đối chiếu lại với dữ liệu thật rồi gọi finish. "
-                            + wrapup_tail
+                            "Nếu đề bài còn thao tác cập nhật/duyệt/từ chối trên UI/DB chưa thực hiện thì làm ngay "
+                            "trước khi ghi output cuối; đối chiếu lại dữ liệu thật rồi gọi finish. "
+                            + extra_urgent
                         ),
                     })
                 dropped_preview = cstats.get("dropped_preview", "")
@@ -379,21 +468,45 @@ class VNPTBuilderAgent(BaseAgent):
                     if saw_429:
                         ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     if summary_text:
-                        last_summary_text = summary_text
-                        ctx.last_prompt_tokens += s_pt
-                        ctx.last_completion_tokens += s_ct
-                if cstats.get("dropped_turns", 0) >= 2 and last_summary_text:
-                    view_messages.insert(2, {
-                        "role": "user",
-                        "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + last_summary_text,
-                    })
+                        view_messages.insert(2, {"role": "user", "content": "[TÓM TẮT NGỮ CẢNH CŨ — đối chiếu lịch sử/DB nếu nghi ngờ]\n" + summary_text})
+                    if s_pt or s_ct:
+                        flash_model = models.get("flash", "")
+                        if flash_model:
+                            slot = ctx.side_tokens.setdefault(flash_model, [0, 0])
+                            slot[0] += int(s_pt)
+                            slot[1] += int(s_ct)
                 if (cstats["truncated_tool_outputs"] or cstats["dropped_messages"]) and history:
                     await sync_history()
                 llm_started = time.monotonic()
+                tool_started = llm_started
+                actual_model = model
+                actual_effort = effort
+                llm_sec = 0.0
+                timed_out = False
+                prompt_tokens = 0
+                completion_tokens = 0
+                cached_tokens = 0
+                step_shift_cause_level = 0
+                tool_calls = []
+                observations = []
+                response_id = None
+                message = None
+                # Circuit-break: both pro and swift daily-quota exhausted (>180s).
+                if _circuit_broken():
+                    reason = "circuit-break: pro+swift daily quota exhausted"
+                    _record_step(f"[ERROR] {reason}")
+                    history.append(format_history_line(step, "tool", reason))
+                    history_dirty = True
+                    await sync_history()
+                    break
                 try:
-                    swift_think = os.environ.get("VNPT_SWIFT_THINKING", "1") == "1"
-                    max_out = 8192 if (model == models.get("pro") or last_tool == "exec_python" or (model == models.get("swift") and swift_think)) else 4096
-                    is_critical = llm.is_critical_route(route)
+                    swift_think = self._agent_env("VNPT_SWIFT_THINKING", "1") == "1"
+                    if model == models.get("pro"):
+                        max_out = 12288
+                    elif last_tool == "exec_python" or (model == models.get("swift") and swift_think):
+                        max_out = 8192
+                    else:
+                        max_out = 4096
                     response, actual_model, actual_effort, llm_sec, timed_out = await llm.call_llm(
                         client, model, view_messages, tool_schemas,
                         effort=effort, max_tokens=max_out,
@@ -402,32 +515,89 @@ class VNPTBuilderAgent(BaseAgent):
                         cooldown_until=cooldown_until, alt_models=models,
                         allow_flash_on_failover=False,
                         hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)),
-                        hold_pro_cap=6.0)
+                        hold_pro_cap=10.0 if route.verify_now else 8.0,
+                        env_get=self._agent_env)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
                     recent_errors += 1
-                    history.append(format_history_line(step, "tool", f"{type(exc).__name__}: {exc}"))
+                    consec_llm_fails += 1
+                    llm_sec = time.monotonic() - llm_started
+                    err_name = f"{type(exc).__name__}: {exc}"
+                    history.append(format_history_line(step, "tool", err_name))
                     history_dirty = True
                     if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
                         if model == models.get("flash"):
                             ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                    # Record lightweight step so agent/ is never silently blank.
+                    _record_step(f"[ERROR] {err_name}")
+                    is_vk_expired = "virtual key expired" in err_name.lower()
+                    if _circuit_broken() or (not is_vk_expired and consec_llm_fails >= 6 and tool_progress == 0):
+                        await sync_history()
+                        break
+                    if is_vk_expired and consec_llm_fails >= 24 and tool_progress == 0:
+                        await sync_history()
+                        break
+                    # Avoid spin-loop on 429 or transient gateway errors (5xx/virtual key rotation/connection blips).
+                    if ctx.remaining_sec <= 25.0:
+                        await sync_history()
+                        break
+                    if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
+                        now_w = time.monotonic()
+                        cands = [cooldown_until.get(m, 0.0) - now_w for m in (models.get("pro"), models.get("swift")) if m]
+                        pos = [c for c in cands if c > 0.0]
+                        cd_wait = min(pos) if pos else 5.0
+                        sleep_s = min(max(cd_wait, 2.0), 65.0, max(0.0, ctx.remaining_sec - 20.0))
+                    elif is_vk_expired:
+                        sleep_s = min(5.0, max(0.0, ctx.remaining_sec - 20.0))
+                    else:
+                        sleep_s = min(3.0 * consec_llm_fails, 12.0, max(0.0, ctx.remaining_sec - 20.0))
+                    if sleep_s > 0:
+                        await asyncio.sleep(sleep_s)
+                        ctx.remaining_sec = max(0.0, task_soft_budget_sec - (time.monotonic() - started))
                     continue
+                consec_llm_fails = 0
                 choices = getattr(response, "choices", None) or []
                 if not choices:
                     recent_errors += 1
+                    consec_llm_fails += 1
                     history.append(format_history_line(step, "tool", "LLM returned empty response/timeout"))
                     history_dirty = True
+                    _record_step("[ERROR] LLM returned empty response/timeout")
+                    if _circuit_broken() or (consec_llm_fails >= 5 and tool_progress == 0) or ctx.remaining_sec <= 25.0:
+                        await sync_history()
+                        break
                     continue
                 message = choices[0].message
+                response_id = getattr(response, "id", None)
+                finish_reason = getattr(choices[0], "finish_reason", None)
+                raw_calls_preview = getattr(message, "tool_calls", None) or []
+                length_truncated_no_tool = finish_reason == "length" and not raw_calls_preview
+                if length_truncated_no_tool:
+                    after_length_trunc = True
+                    verify_now = True
+                    note = (
+                        "[Cảnh báo] Phản hồi trước bị cắt do chạm max_tokens trước khi gọi tool (finish_reason=length). "
+                        "KHÔNG liệt kê từng tệp/dòng trong suy luận; hãy gọi trực tiếp 1 lệnh exec_python gọn để kiểm tra, tính toán hoặc ghi /app/output/* ngay."
+                    )
+                    messages.append({"role": "user", "content": note})
+                    history.append(format_history_line(step, "tool", note))
+                    history_dirty = True
                 usage = getattr(response, "usage", None)
                 prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or ctx.last_prompt_tokens)
                 completion_tokens = int(getattr(usage, "completion_tokens", 0) or ctx.last_completion_tokens)
-                assistant = {"role": "assistant", "content": getattr(message, "content", None) or ""}
+                cached_tokens = extract_cached_tokens(usage)
+                ctx_pressure_notice = ctx.token_guard.record_prompt_usage(
+                    prompt_tokens, cached_tokens=cached_tokens, model=actual_model,
+                )
+                step_shift_cause_level = 0
                 raw_calls = getattr(message, "tool_calls", None) or []
-                if raw_calls:
-                    assistant["tool_calls"] = [call.model_dump() if hasattr(call, "model_dump") else dict(call) for call in raw_calls]
-                messages.append(assistant)
+                if not length_truncated_no_tool:
+                    assistant = {"role": "assistant", "content": getattr(message, "content", None) or ""}
+                    if raw_calls:
+                        tool_progress += 1
+                        assistant["tool_calls"] = [call.model_dump() if hasattr(call, "model_dump") else dict(call) for call in raw_calls]
+                    messages.append(assistant)
                 tool_calls = []
                 observations = []
                 pending_images: list[str] = []
@@ -438,10 +608,14 @@ class VNPTBuilderAgent(BaseAgent):
                 step_after_ocr = False
                 step_has_image = False
                 step_repeated = False
+                step_output_changed = False
                 if not raw_calls:
                     ctx.last_action_sig = ""
-                    recent_errors += 1
+                ctx.current_model_role = llm._model_role(actual_model, models)
+                ctx.step_ocr_paths_used = 0
+                step_ocr_reads = 0
                 for call in raw_calls:
+                    ctx.remaining_sec = max(0.0, task_soft_budget_sec - (time.monotonic() - started))
                     fn = call.function.name if hasattr(call, "function") else call["function"]["name"]
                     raw_args = call.function.arguments if hasattr(call, "function") else call["function"]["arguments"]
                     try:
@@ -452,7 +626,12 @@ class VNPTBuilderAgent(BaseAgent):
                         messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": f"JSON arguments không hợp lệ: {exc}"})
                         recent_errors += 1
                         continue
+                    if fn == "read_file" and "/tmp/work/ocr" in str(args.get("path", "")):
+                        step_ocr_reads += 1
                     prev_writes = state.writes_2xx
+                    prev_gui_actions = state.gui_actions
+                    prev_outputs_count = len(state.output_files)
+                    prev_output_seq = ctx.output_write_seq
                     result = await dispatch_tool(fn, args, ctx)
                     if fn != "pin_fact":
                         step_repeated = step_repeated or ctx.repeated_action
@@ -461,43 +640,91 @@ class VNPTBuilderAgent(BaseAgent):
                     filtered_by_flash = False
                     history.append(format_history_line(step, "tool", result.text))
                     history_dirty = True
-                    trigger = len(result.text) > 20000 or (not result.ok and len(result.text) > 4000)
-                    min_len = 4000 if not result.ok else 20000
-                    reading_history = "history.jsonl" in str(args.get("path", "") or args.get("code", "") or args.get("command", ""))
-                    filter_model = models.get("swift") or models.get("flash") or ""
-                    filter_ready = (
-                        bool(filter_model)
-                        and (llm.pacer.cooldown_left(filter_model) <= 0.0 if filter_model == models.get("swift") else time.monotonic() >= ctx.flash_cooldown_until)
-                    )
+                    cmd_str = str(args.get("command") or args.get("code") or args.get("path") or "")
+                    is_history_read = "history.jsonl" in cmd_str
+                    trigger = len(result.text) > 20000 or (not result.ok and len(result.text) > 6000)
+                    min_len = 6000 if not result.ok else 20000
+                    filter_model = models.get("swift") or models.get("flash", "")
+                    filter_cd = cooldown_until.get(filter_model, 0.0) if (models.get("swift") and filter_model == models.get("swift")) else ctx.flash_cooldown_until
                     if (fn in ("read_file", "run_bash", "exec_python") and not result.is_ocr
-                            and not reading_history and trigger and filter_ready
-                            and ctx.remaining_sec >= 90):
+                            and not is_history_read
+                            and trigger and time.monotonic() >= filter_cd
+                            and ctx.remaining_sec >= 90 and filter_model):
                         await sync_history()
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
-                            client, filter_model, fn, result.text, goal=instruction[:400], timeout_sec=15.0, min_len=min_len)
+                            client, models.get("flash", ""), fn, result.text,
+                            goal=instruction[:400], timeout_sec=10.0, min_len=min_len,
+                            swift_model=models.get("swift", ""))
                         if saw_429:
-                            if filter_model == models.get("flash"):
-                                ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                            if models.get("swift") and filter_model == models.get("swift"):
+                                cooldown_until[filter_model] = max(cooldown_until.get(filter_model, 0.0), time.monotonic() + 60.0)
                             else:
-                                llm.pacer.mark_429(filter_model, 10.0, match_pending=False)
-                        filter_label = filter_model.split("/")[-1]
+                                ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
+                        if f_pt or f_ct:
+                            slot = ctx.side_tokens.setdefault(filter_model, [0, 0])
+                            slot[0] += int(f_pt)
+                            slot[1] += int(f_ct)
                         if filtered:
                             if not result.ok:
                                 shown_text = (
-                                    f"[{filter_label} chẩn đoán lỗi từ {len(result.text)} ký tự]\n{filtered}\n\n"
-                                    f"[Nguyên văn đầu/cuối — đầy đủ tại /tmp/work/history.jsonl]\n"
+                                    f"[{filter_model} chẩn đoán lỗi từ {len(result.text)} ký tự]\n{filtered}\n\n"
+                                    f"[Nguyên văn đầu/cuối — lưu response HTML/API lớn ra /tmp/*.html|json rồi parse bằng Python; khi xem /tmp/work/history.jsonl chỉ in đúng step và snippet ngắn, KHÔNG in raw line]\n"
                                     f"{result.text[:2000]}\n...\n{result.text[-1500:]}"
                                 )
                             else:
-                                shown_text = f"{filtered}\n[{filter_label} lọc từ {len(result.text)} ký tự gốc; bản đầy đủ là JSONL từng dòng tại /tmp/work/history.jsonl (đọc từng dòng, KHÔNG json.load(open(...)))]"
-                            ctx.last_prompt_tokens += f_pt
-                            ctx.last_completion_tokens += f_ct
+                                shown_text = f"{filtered}\n[{filter_model} lọc từ {len(result.text)} ký tự gốc; lưu response HTML/API lớn ra /tmp/*.html|json rồi parse bằng Python. Khi xem /tmp/work/history.jsonl chỉ in đúng step và snippet ngắn (KHÔNG in raw line)]"
                             filtered_by_flash = True
                         else:
-                            shown_text += f"\n[{filter_label} không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
-                    if not result.is_ocr and len(shown_text) > 24000:
+                            shown_text += f"\n[{filter_model} không lọc được đầu ra; đang dùng nguyên văn kết quả tool.]"
+                    if not result.is_ocr and (len(shown_text) > 24000 or (is_history_read and len(shown_text) > 20000)):
                         await sync_history()
-                        shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; bản đầy đủ tại /tmp/work/history.jsonl (JSONL từng dòng)]\n\n" + shown_text[-6000:]
+                        shown_text = shown_text[:10000] + f"\n\n[đã rút gọn giữa từ {len(shown_text)} ký tự để tránh tràn ngữ cảnh; lưu response HTML/API lớn ra /tmp/*.html|json và parse bằng Python; khi xem /tmp/work/history.jsonl chỉ in đúng step và snippet ngắn, KHÔNG in raw line]\n\n" + shown_text[-6000:]
+                    output_changed = (
+                        ctx.output_write_seq > prev_output_seq
+                        or len(state.output_files) > prev_outputs_count
+                    )
+                    step_output_changed = step_output_changed or output_changed
+                    if (
+                        actual_model != models.get("pro")
+                        and result.ok
+                        and output_changed
+                        and fn in ("exec_python", "write_file", "edit_file", "run_bash")
+                    ):
+                        verify_now = True
+                        output_audit_turns = 2
+                        shown_text += (
+                            "\n[Kiểm chứng đầu ra: tệp /app/output/* vừa được ghi bởi v-swift — "
+                            "lượt tiếp theo hãy đối chiếu kỹ từng mục, ánh xạ quy tắc, thứ tự sắp xếp, thao tác ghi DB/UI và số liệu với dữ liệu gốc trước khi finish()]"
+                        )
+                    made_progress = (
+                        state.writes_2xx > prev_writes
+                        or output_changed
+                        or (
+                            fn == "gui_act"
+                            and result.ok
+                            and getattr(gui_state, "stuck", 0) == 0
+                            and getattr(gui_state, "revisit_streak", 0) < 3
+                            and state.gui_actions > prev_gui_actions
+                        )
+                    )
+                    if made_progress:
+                        ctx.fix_loop.reset_epoch()
+                    elif (not result.ok) or (
+                        fn == "gui_act"
+                        and (getattr(gui_state, "stuck", 0) >= 2 or getattr(gui_state, "revisit_streak", 0) >= 4)
+                    ):
+                        sig = ctx.fix_loop.record_failure(
+                            fn,
+                            result.text,
+                            target=_action_target(fn, args),
+                            is_read_only=(fn in ("read_file", "view_image", "pin_fact")),
+                        )
+                        if sig is not None:
+                            step_shift_cause_level = max(step_shift_cause_level, sig.level)
+                            ctx.shift_cause_level = max(ctx.shift_cause_level, sig.level)
+                            shown_text += "\n" + sig.directive
+                            if sig.level >= 3 and not ctx.last_exec_issue:
+                                ctx.last_exec_issue = f"shift_cause_l{sig.level}"
                     observations.append({
                         "tool": fn,
                         "ok": result.ok,
@@ -509,9 +736,10 @@ class VNPTBuilderAgent(BaseAgent):
                     messages.append({"role": "tool", "tool_call_id": getattr(call, "id", fn), "content": shown_text})
                     if fn == "finish" and not result.done:
                         clean_pass = (
-                            "| critic=PASS:" in result.text
+                            "| critic=PASS:pro" in result.text
                             and "[CẢNH BÁO ĐỊNH DẠNG" not in result.text
                             and "unchecked_plan=" not in result.text
+                            and "[CHẶN FINISH" not in result.text
                         )
                         if not clean_pass:
                             verify_now = True
@@ -542,19 +770,21 @@ class VNPTBuilderAgent(BaseAgent):
                     if not result.ok:
                         recent_errors += 1
                         clean_step = False
+                    if actual_model == models["pro"] and result.ok and not escalated and getattr(gui_state, "stuck", 0) < 2:
+                        recent_errors = 0
                     if result.done:
                         finished = True
                         _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
-                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2:
-                    recent_errors = 0
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
                 after_pin = step_after_pin
                 has_image = step_has_image
                 if pending_skills:
                     messages.append({"role": "user", "content": render_skill_block(pending_skills, gui_backend=gui_backend)})
+                if ctx_pressure_notice:
+                    messages.append({"role": "user", "content": ctx_pressure_notice})
                 for img_url in pending_images:
                     messages.append({"role": "user", "content": [
                         {"type": "text", "text": "Ảnh màn hình / hình ảnh vừa chụp từ tool:"},
@@ -562,12 +792,36 @@ class VNPTBuilderAgent(BaseAgent):
                     ]})
                 if actual_model == models.get("pro"):
                     pro_turns += 1
+                    swift_no_plan_streak = 0
+                    if step_output_changed or last_tool == "finish":
+                        output_audit_turns = 0
+                    elif output_audit_turns > 0 and not length_truncated_no_tool:
+                        output_audit_turns -= 1
+                        if output_audit_turns > 0:
+                            verify_now = True
                 else:
                     clean_step = bool(clean_step)
+                    if ctx.plan_author_role == "pro" or state.output_files:
+                        swift_no_plan_streak = 0
+                    elif len(state.ocr_files) >= 12:
+                        swift_no_plan_streak += 1
+                        if swift_no_plan_streak >= 2:
+                            verify_now = True
+                            swift_no_plan_streak = 0
+                if step_ocr_reads >= 4:
+                    if not ctx.last_exec_issue:
+                        ctx.last_exec_issue = "ocr_read_spam"
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "[Hiệu năng] Không gọi read_file lẻ nhiều tệp /tmp/work/ocr/*.txt — "
+                            "hãy dùng 1 lệnh exec_python duyệt /tmp/work/ocr/index.json để đọc/lọc toàn bộ kết quả OCR trong 1 lượt."
+                        ),
+                    })
                 _record_step(str(getattr(message, "content", "") or ""))
                 ctx.last_prompt_tokens = prompt_tokens
                 ctx.last_completion_tokens = completion_tokens
-                if not raw_calls:
+                if not raw_calls and not length_truncated_no_tool:
                     messages.append({"role": "user", "content": "Hãy tiếp tục bằng một tool cụ thể hoặc finish khi đã xác minh."})
         finally:
             if not finished:

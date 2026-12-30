@@ -54,7 +54,7 @@ class StateCard:
                 size = self.output_sizes.get(p) if self.output_sizes else None
                 return f"{p} ({int(size)}B)" if size is not None else p
             lines.append("output_files=" + ", ".join(_label(p) for p in self.output_files))
-        if (self.writes_2xx > 0 or self.gui_actions > 0) and self.output_files and 0 < self.remaining_sec <= 120:
+        if (self.writes_2xx > 0 or self.gui_actions > 0) and self.output_files and 0 < self.remaining_sec <= 120 and "[ ]" not in self.pinned.get("plan", ""):
             lines.append(
                 f"reminder=SẮP HẾT GIỜ (còn {int(self.remaining_sec)}s, writes_2xx={int(self.writes_2xx)}, đã có output): "
                 "kiểm tra DB/output khớp nhau rồi gọi finish() ngay, tránh ghi đè bằng script mới."
@@ -209,7 +209,7 @@ def _summarize_tool_output(content: str, limit: int = 1200) -> tuple[str, bool]:
         summary = "\n".join(p for p in (content[:480].rstrip(), content[-360:].lstrip()) if p)
 
     removed = len(content) - len(summary)
-    suffix = f"\n[đã tóm tắt gọn {removed} ký tự; bản đầy đủ ở /tmp/work/history.jsonl]"
+    suffix = f"\n[đã tóm tắt gọn {removed} ký tự; lưu response HTML/API lớn ra /tmp/*.html|json để parse bằng Python; khi xem /tmp/work/history.jsonl chỉ in đúng step và snippet ngắn]"
     if len(summary) + len(suffix) > limit:
         summary = summary[:max(0, limit - len(suffix))].rstrip()
     return summary + suffix, True
@@ -353,7 +353,7 @@ def compact_messages(
             preview = preview[:10000]
         insert_at = len(result) if first_removed_index is None else min(first_removed_index, len(result))
         marker = {"role": "user", "content":
-                  f"[ngữ cảnh cũ đã gọn {total_dropped_turns} lượt; lịch sử đầy đủ tại /tmp/work/history.jsonl]"}
+                  f"[ngữ cảnh cũ đã gọn {total_dropped_turns} lượt; khi xem lại /tmp/work/history.jsonl chỉ in đúng step và snippet ngắn, KHÔNG in raw line]"}
         result.insert(insert_at, marker)
         stats["dropped_messages"] = total_dropped_messages
         stats["dropped_turns"] = total_dropped_turns
@@ -427,16 +427,20 @@ async def filter_long_output_with_flash(
     text: str,
     *,
     goal: str = "",
-    min_len: int = 8000,
+    min_len: int = 20000,
     timeout_sec: float = 15.0,
+    swift_model: str = "",
 ) -> tuple[str, int, int, bool]:
     if not text or len(text) <= min_len:
+        return "", 0, 0, False
+    use_model = swift_model or model
+    if not use_model:
         return "", 0, 0, False
     if len(text) > 24000:
         text_for_flash = text[:12000] + "\n...[giữa đã lược khi lọc]...\n" + text[-12000:]
     else:
         text_for_flash = text
-    # Khi min_len < 8000 (output >4000 chars lỗi): dùng prompt súc nhất chỉ trích root error/status, file/line, 1-line check hint
+    # Khi min_len < 8000 (output >6000 chars lỗi): dùng prompt súc nhất chỉ trích root error/status, file/line, 1-line check hint
     if min_len < 8000:
         prompt = (
             "TRích xuất chính xác (không diễn giải, không tính toán, không suy đoán): "
@@ -450,8 +454,9 @@ async def filter_long_output_with_flash(
             "liên quan trực tiếp (quy tắc, ngoại lệ, số lượng, bảng tổng, ID, endpoint, lỗi/HTTP status, đường dẫn). "
             "TUYỆT ĐỐI không diễn giải lại số liệu, không tự tính toán, không thêm suy đoán."
         )
+    max_tokens = 1400 if min_len >= 8000 else 700
     user_text = f"[MỤC TIÊU]\n{goal.strip()[:400]}\n\n[ĐẦU RA {tool_name} — {len(text)} ký tự]\n{text_for_flash}"
-    return await _call_flash_extract(client, model, prompt, user_text, max_tokens=1400, timeout_sec=timeout_sec)
+    return await _call_flash_extract(client, use_model, prompt, user_text, max_tokens=max_tokens, timeout_sec=timeout_sec)
 
 
 def format_history_line(step: int, role: str, content: str) -> str:

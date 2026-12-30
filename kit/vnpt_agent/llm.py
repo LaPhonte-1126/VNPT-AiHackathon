@@ -6,14 +6,14 @@ import os
 import time
 import weakref
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from openai import APIError, APITimeoutError, RateLimitError
 
 
 TASK_TIMEOUT_SEC = max(120, int(os.environ.get("VNPT_TASK_TIMEOUT_SEC", "600")))
 TASK_SOFT_BUDGET_SEC = max(60, TASK_TIMEOUT_SEC - 60)
-MAX_STEPS = 75
+MAX_STEPS = 85
 _VALID_PRO_EFFORTS = {"low", "medium", "xhigh"}
 
 
@@ -31,13 +31,14 @@ def _safe_pro_effort(effort: str) -> str:
 class GatewayPacer:
     def __init__(self) -> None:
         self.window = 60.0
-        self.rpm = int(os.environ.get("VNPT_PACER_RPM", "19"))
+        self.rpm = int(os.environ.get("VNPT_PACER_RPM", "0"))
         self.tpm = int(os.environ.get("VNPT_PACER_TPM", "190000"))
-        self.model_tpm = {"flash": 76000, "swift": 63000, "pro": 50000}
+        self.model_tpm = {"flash": 80000, "swift": 66700, "pro": 53300}
         self.enabled = os.environ.get("VNPT_PACER", "1") != "0"
         self.pace_tpm = os.environ.get("VNPT_PACER_TPM_SLEEP", "0") == "1"
         self.events: list[dict] = []
         self.cooldown_until: dict[str, float] = {}
+        self.consec_429: dict[str, int] = {}
         self._locks: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
 
     def _lock(self) -> asyncio.Lock:
@@ -49,8 +50,16 @@ class GatewayPacer:
     def cooldown_left(self, model: str) -> float:
         return max(0.0, self.cooldown_until.get(model, 0.0) - time.monotonic())
 
-    def mark_429(self, model: str, wait_sec: float, *, match_pending: bool = True) -> None:
-        self.cooldown_until[model] = time.monotonic() + float(wait_sec)
+    def mark_429(self, model: str, wait_sec: float, *, match_pending: bool = True, err_text: str = "") -> None:
+        wait = float(wait_sec)
+        self.consec_429[model] = self.consec_429.get(model, 0) + 1
+        text = (err_text or "").lower()
+        daily = ("daily" in text) or ("quota" in text and "day" in text)
+        if daily:
+            wait = max(wait, 600.0)
+        elif self.consec_429[model] >= 3:
+            wait = max(wait, 45.0)
+        self.cooldown_until[model] = time.monotonic() + wait
         if not match_pending:
             return
         # HTTP 429 hit RPM but consumed 0 tokens; settle latest pending reservation in-place.
@@ -60,7 +69,12 @@ class GatewayPacer:
                 entry["recorded"] = True
                 return
 
+    def note_success(self, model: str) -> None:
+        self.consec_429[model] = 0
+
     def record_usage(self, model: str, total_tokens: int, *, role: str = "", match_pending: bool = True) -> None:
+        if total_tokens > 0:
+            self.consec_429[model] = 0
         if not self.enabled:
             return
         now = time.monotonic()
@@ -75,6 +89,7 @@ class GatewayPacer:
     def reset(self) -> None:
         self.events.clear()
         self.cooldown_until.clear()
+        self.consec_429.clear()
 
     def _wait_for_budget(self, current: int, est: int, limit: int, now: float, role: str = "") -> float:
         if current + est <= limit:
@@ -100,7 +115,7 @@ class GatewayPacer:
                 need = self.cooldown_left(model)
                 total_tokens = sum(e["tokens"] for e in self.events)
                 role_tokens = sum(e["tokens"] for e in self.events if e["role"] == role) if role else 0
-                if len(self.events) >= self.rpm:
+                if self.rpm > 0 and len(self.events) >= self.rpm:
                     oldest = min(e["ts"] for e in self.events)
                     need = max(need, oldest + self.window - now)
                 if self.pace_tpm:
@@ -181,37 +196,36 @@ class RouteState:
     repeated_action: bool = False
     exec_issue: str = ""
     cooldown_until: dict[str, float] | None = None
-    has_gui: bool = False
-
-
-def _effective_cooldown_left(model: str, cooldown_until: dict[str, float] | None) -> float:
-    now = time.monotonic()
-    local_cd = (cooldown_until.get(model, 0.0) - now) if cooldown_until else 0.0
-    shared_cd = pacer.cooldown_left(model)
-    return max(0.0, local_cd, shared_cd)
+    has_gui: bool = False  # kept for backward compat; routing uses actual turn work
+    after_length_trunc: bool = False
 
 
 def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, float] | None = None, *, remaining_sec: float = 300.0, allow_flash: bool = True) -> tuple[str, str]:
-    """Cross-pool alternate for 429 failover: pro<->swift<->flash, skipping cooling-down models."""
-    del remaining_sec
+    """Cross-pool alternate for 429 failover: pro<->swift (flash only when explicitly allowed)."""
     role = _model_role(selected, models)
     order = {"pro": ("swift", "flash"), "swift": ("pro", "flash"), "flash": ("swift", "pro")}.get(role, ())
+    now = time.monotonic()
     for alt_role in order:
         if alt_role == "flash" and not allow_flash:
             continue
         alt = models.get(alt_role, "")
-        if alt and alt != selected and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
+        if alt and alt != selected and (not cooldown_until or cooldown_until.get(alt, 0.0) <= now):
+            if alt_role == "flash" and not allow_flash:
+                continue
             return alt, "low" if alt_role == "pro" else ""
     return "", ""
 
 
 def is_critical_route(st: RouteState) -> bool:
+    """Rows 1-5 are pro-critical; row 6 (normal execution) is not."""
+    gui_active = st.last_tool == "gui_act"
     return bool(
-        st.verify_now
-        or st.step == 1
+        st.step == 1
         or st.after_pin
-        or st.has_gui
+        or st.verify_now
+        or st.last_tool == "finish"
         or st.has_image
+        or gui_active
         or st.recent_errors >= 1
         or st.repeated_action
         or st.exec_issue
@@ -221,8 +235,7 @@ def is_critical_route(st: RouteState) -> bool:
 
 
 def _allow_flash(models: dict[str, str], cooldown_until: dict[str, float] | None, remaining_sec: float = 300.0, *, critical: bool = False) -> bool:
-    # Main loop must never fail over to v-flash; v-flash stays auxiliary-only (OCR draft / context summary).
-    del models, cooldown_until, remaining_sec, critical
+    # Main loop must never fail over to v-flash; kept only for non-main-loop callers.
     return False
 
 
@@ -242,65 +255,99 @@ def _model_role(name: str, alt_models: dict[str, str] | None = None) -> str:
     return ""
 
 
+def _effective_cooldown_left(model: str, cooldown_until: dict[str, float] | None) -> float:
+    now = time.monotonic()
+    local_cd = (cooldown_until.get(model, 0.0) - now) if cooldown_until else 0.0
+    shared_cd = pacer.cooldown_left(model)
+    return max(0.0, local_cd, shared_cd)
+
+
 def should_hold_pro(st: RouteState) -> bool:
-    return bool(
-        st.verify_now
-        or st.repeated_action
-        or st.recent_errors >= 1
-        or (st.has_gui and st.has_image)
-    )
+    """Rows 1-4 wait for pro briefly (capped at hold_pro_cap), except row 1 when remaining < 100s."""
+    gui_active = st.last_tool == "gui_act"
+    row1 = st.step == 1 or st.after_pin
+    row2 = st.verify_now or st.last_tool == "finish"
+    row3 = st.has_image or gui_active
+    row4 = st.recent_errors >= 1 or st.repeated_action or bool(st.exec_issue)
+    if row1 and st.remaining_sec < 100.0:
+        return False
+    return bool(row1 or row2 or row3 or row4)
 
 
 def choose_model(
     st: RouteState,
     models: dict[str, str],
 ) -> tuple[str, str, str]:
-    """Choose a VNPT model and gateway-safe reasoning effort."""
+    """Choose model by the single decision table (top-down, first match wins)."""
+    if st.route_mode == "pro" and models.get("pro"):
+        pro_eff = "low" if (st.after_length_trunc or st.remaining_sec < 180.0) else ("xhigh" if st.step == 1 and st.remaining_sec >= 120.0 else "medium")
+        return models["pro"], pro_eff, "forced pro route"
     chosen = models["swift"]
     effort = ""
-    reason = "clean standard turn"
-    if st.route_mode == "pro":
+    reason = "row6 normal execution"
+    gui_active = st.last_tool == "gui_act"
+    row1 = st.step == 1 or st.after_pin
+    row2 = st.verify_now or st.last_tool == "finish"
+    row3 = st.has_image or gui_active
+    row4 = st.recent_errors >= 1 or st.repeated_action or bool(st.exec_issue)
+    row5 = st.last_tool == "extract_vision" or st.after_ocr
+
+    if row1:
         chosen = models["pro"]
-        effort = "xhigh" if st.step == 1 or st.after_pin else ("medium" if st.recent_errors >= 1 or st.has_image else "low")
-        reason = "forced pro route"
-    elif st.step == 1 or st.after_pin:
-        chosen = models["pro"]
-        effort = "low" if st.remaining_sec < 180.0 else ("xhigh" if st.step == 1 else "medium")
-        reason = "step 1 or after pin"
-    elif st.verify_now:
-        chosen = models["pro"]
-        effort = "low" if st.remaining_sec < 200.0 else "medium"
-        reason = "verification turn"
-    elif st.has_image or st.recent_errors >= 1 or st.repeated_action or st.exec_issue or st.has_gui:
-        chosen = models["pro"]
-        effort = "medium" if (st.recent_errors >= 1 or st.repeated_action or st.exec_issue) and st.remaining_sec >= 240.0 and st.step <= 6 else "low"
-        reason = (
-            "repeated identical action" if st.repeated_action
-            else ("image or error recovery" if st.has_image
-                  else (f"exec issue ({st.exec_issue})" if st.exec_issue
-                        else ("GUI turn" if st.has_gui else "error recovery")))
-        )
-    elif st.last_tool == "extract_vision" or st.after_ocr:
-        if st.pro_turns < st.pro_turn_cap:
-            chosen = models["pro"]
+        if st.after_length_trunc or st.remaining_sec < 120.0:
             effort = "low"
-            reason = "OCR or vision follow-up"
+        elif st.step == 1:
+            effort = "xhigh"
         else:
-            chosen = models["swift"]
-            effort = ""
-            reason = "vision pro-turn cap reached"
-    # Cross-pool 429 failover: skip a cooling-down chosen model.
-    allow_flash = _allow_flash(models, st.cooldown_until, st.remaining_sec, critical=is_critical_route(st))
+            effort = "medium"
+        reason = "row1 step1/after_pin"
+    elif row2:
+        chosen = models["pro"]
+        effort = "low" if (st.after_length_trunc or st.remaining_sec < 200.0) else "medium"
+        reason = "row2 verify/finish"
+    elif row3:
+        chosen = models["pro"]
+        effort = "low"
+        reason = "row3 image/gui turn"
+    elif row4:
+        chosen = models["pro"]
+        effort = "low" if (st.after_length_trunc or st.step > 4 or st.remaining_sec < 240.0) else "medium"
+        if st.exec_issue:
+            reason = f"exec issue ({st.exec_issue})"
+        elif st.repeated_action:
+            reason = "repeated identical action"
+        else:
+            reason = "error recovery"
+    elif row5:
+        chosen = models["pro"]
+        effort = "medium" if (st.step <= 4 and st.remaining_sec >= 240.0 and not st.after_length_trunc) else "low"
+        reason = "row5 after extract_vision"
+    else:
+        chosen = models["swift"]
+        effort = ""
+        reason = "row6 normal execution"
+
+    # 429 failover (main loop blocks flash completely).
     cd_left = _effective_cooldown_left(chosen, st.cooldown_until)
     if cd_left > 0.0:
-        if chosen == models.get("pro") and should_hold_pro(st):
-            cd_cap = 6.0
-            if cd_left <= cd_cap and st.remaining_sec - cd_left >= 60.0:
+        if chosen == models.get("pro"):
+            # Row 1 special: if remaining < 100s then fall to swift.
+            row1_fallback_swift = row1 and st.remaining_sec < 100.0
+            # Row 5: wait short or fall to swift if pro busy.
+            row5_fallback_swift = row5
+            hold_cap = 10.0 if row2 else 8.0
+            if (not row1_fallback_swift) and (not row5_fallback_swift) and should_hold_pro(st) and cd_left <= hold_cap and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
-        alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=allow_flash)
-        if alt and _effective_cooldown_left(alt, st.cooldown_until) <= 0.0:
-            chosen, effort = alt, alt_effort
-            reason += " (429 failover)"
+            alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
+            if alt:
+                return alt, alt_effort, reason + " (429 failover)"
+        else:
+            # Row 6: switch to v-pro if pro free, or wait swift through minute boundary.
+            alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
+            if alt and _model_role(alt, models) == "pro":
+                return alt, alt_effort, reason + " (429 failover)"
+            # swift busy and pro also not free -> keep swift (caller/agent will wait on cooldown)
+            return chosen, effort, reason + " (wait swift)"
     return chosen, effort, reason
 
 
@@ -324,7 +371,8 @@ async def call_llm(
     alt_models: dict[str, str] | None = None,
     allow_flash_on_failover: bool = True,
     hold_pro_on_429: bool = False,
-    hold_pro_cap: float = 6.0,
+    hold_pro_cap: float = 8.0,
+    env_get: Callable[[str, str], str] | None = None,
 ) -> tuple[Any, str, str, float, bool]:
     """Call the chat completions API with bounded retries and timeout fallback."""
     del route_reason
@@ -332,28 +380,39 @@ async def call_llm(
     actual_model = model
     actual_effort = effort
 
+    def _env(key: str, default: str = "") -> str:
+        if env_get is not None:
+            return env_get(key, default)
+        return os.environ.get(key, default)
+
+    # Single hold-pro cooldown wait path (counted in llm_sec). Never sleep outside call_llm.
+    if hold_pro_on_429 and cooldown_until is not None:
+        cd_left = _effective_cooldown_left(actual_model, cooldown_until)
+        if 0.0 < cd_left <= hold_pro_cap and (remaining_sec - cd_left) >= 60.0:
+            await asyncio.sleep(cd_left)
+
     def timeout_cap() -> float:
         base = (75.0 if actual_effort == "xhigh" else 48.0) if "pro" in actual_model.lower() else 50.0
         left = max(0.0, remaining_sec - (time.monotonic() - started))
-        return min(base, max(12.0, left - 20.0))
+        return min(base, max(12.0, left - 15.0))
 
     def sampling_kwargs(selected_model: str) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         role = _model_role(selected_model, alt_models)
         if role == "pro":
-            kwargs["temperature"] = float(os.environ.get("VNPT_PRO_TEMP", "0"))
+            kwargs["temperature"] = float(_env("VNPT_PRO_TEMP", "0"))
         elif role == "swift":
-            kwargs["temperature"] = float(os.environ.get("VNPT_SWIFT_TEMP", "0"))
+            kwargs["temperature"] = float(_env("VNPT_SWIFT_TEMP", "0"))
         else:
             kwargs["temperature"] = 0.0
-        top_p = os.environ.get("VNPT_TOP_P")
-        if top_p is not None and top_p.strip():
+        top_p = _env("VNPT_TOP_P", "")
+        if top_p and top_p.strip():
             kwargs["top_p"] = float(top_p)
 
         if role != "pro":
             thinking_env = "VNPT_FLASH_THINKING" if role == "flash" else "VNPT_SWIFT_THINKING"
             default_think = "0" if role == "flash" else "1"
-            if os.environ.get(thinking_env, default_think) != "1":
+            if _env(thinking_env, default_think) != "1":
                 kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
         elif actual_effort:
             safe_e = _safe_pro_effort(actual_effort)
@@ -372,9 +431,7 @@ async def call_llm(
             call_kwargs["tools"] = tools
         call_kwargs.update(sampling_kwargs(actual_model))
         if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
-            safe_e = _safe_pro_effort(actual_effort)
-            if safe_e:
-                call_kwargs["reasoning_effort"] = safe_e
+            call_kwargs["reasoning_effort"] = actual_effort
         if _model_role(actual_model, alt_models) == "flash":
             call_kwargs["max_tokens"] = min(max_tokens, 4096)
 
@@ -402,6 +459,7 @@ async def call_llm(
                 total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
             if total:
                 pacer.record_usage(actual_model, int(total), role=_model_role(actual_model, alt_models), match_pending=False)
+            pacer.note_success(actual_model)
             return response, actual_model, actual_effort, elapsed, False
         except (APITimeoutError, asyncio.TimeoutError, OSError):
             pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
@@ -445,69 +503,84 @@ async def call_llm(
                 if usage is not None:
                     total = getattr(usage, "total_tokens", None) or ((getattr(usage, "prompt_tokens", 0) or 0) + (getattr(usage, "completion_tokens", 0) or 0))
                 pacer.record_usage(actual_model, int(total or 0), role=_model_role(actual_model, alt_models), match_pending=False)
+                pacer.note_success(actual_model)
                 return response, actual_model, actual_effort, elapsed2, True
             except (RateLimitError, APIError) as exc:
                 if not (isinstance(exc, RateLimitError) or _status_code(exc) == 429):
                     pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                     raise
                 fb_wait = max(rate_limit_wait(exc, 1, max(0.0, remaining_sec - elapsed)), 5.0)
-                pacer.mark_429(fb_model, fb_wait, match_pending=False)
+                pacer.mark_429(fb_model, fb_wait, match_pending=False, err_text=str(exc))
                 if cooldown_until is not None:
-                    cooldown_until[fb_model] = time.monotonic() + fb_wait
+                    cooldown_until[fb_model] = pacer.cooldown_until.get(fb_model, time.monotonic() + fb_wait)
                 return _empty_timeout_response(), fb_model, fb_effort, time.monotonic() - started, True
             except (APITimeoutError, asyncio.TimeoutError, OSError):
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 return _empty_timeout_response(), actual_model, actual_effort, time.monotonic() - started, True
         except (RateLimitError, APIError) as exc:
             status_code = _status_code(exc)
+            err_low = str(exc).lower()
             is_429 = isinstance(exc, RateLimitError) or status_code == 429
             is_5xx = status_code in (500, 502, 503, 504)
-            if not is_429 and not is_5xx:
+            is_vk_expired = (status_code == 400 and "virtual key expired" in err_low)
+            if not is_429 and not is_5xx and not is_vk_expired:
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
             elapsed = time.monotonic() - started
             left = max(0.0, remaining_sec - elapsed)
-            if is_5xx:
+            if is_5xx or is_vk_expired:
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
-                pacer.mark_429(actual_model, 15.0, match_pending=False)
-                if cooldown_until is not None:
-                    cooldown_until[actual_model] = time.monotonic() + 15.0
+                if is_5xx:
+                    pacer.mark_429(actual_model, 15.0, match_pending=False, err_text=str(exc))
+                    if cooldown_until is not None:
+                        cooldown_until[actual_model] = time.monotonic() + 15.0
                 if attempt >= 3:
                     raise
-                backoff = min(2.0 * attempt, max(0.0, left - 25.0))
+                backoff = min((2.0 if is_vk_expired else 2.5) * attempt, max(0.0, left - 25.0))
                 if backoff > 0:
                     await asyncio.sleep(backoff)
                 if alt_models:
-                    alt, alt_effort = _alt_pool(
-                        actual_model, alt_models, cooldown_until=cooldown_until,
-                        allow_flash=(allow_flash_on_failover and _allow_flash(
-                            alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
+                    alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until, allow_flash=False)
                     if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                         actual_model = alt
                         actual_effort = alt_effort
                 continue
             wait = rate_limit_wait(exc, attempt, left)
-            pacer.mark_429(actual_model, max(wait, 5.0), match_pending=False)
+            pacer.mark_429(actual_model, max(wait, 5.0), match_pending=False, err_text=str(exc))
+            actual_cd = pacer.cooldown_until.get(actual_model, time.monotonic() + max(wait, 5.0))
             if cooldown_until is not None:
-                cooldown_until[actual_model] = time.monotonic() + max(wait, 5.0)
+                cooldown_until[actual_model] = actual_cd
             if attempt >= 3:
                 pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
                 raise
-            hold_pro = (hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
+            # If model is tripped (daily quota / multi-minute lockout), don't hold; fail over immediately.
+            tripped = actual_cd > time.monotonic() + 180.0
+            hold_pro = (not tripped and hold_pro_on_429 and _model_role(actual_model, alt_models) == "pro"
                         and wait <= hold_pro_cap and left - wait >= 60.0)
-            if (not hold_pro) and attempt < 3 and wait > 10.0 and alt_models:
+            if (not hold_pro) and attempt < 3 and (wait > 10.0 or tripped) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
+                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort
                     continue
-            if wait > 0:
+            if wait > 0 and not tripped:
                 await asyncio.sleep(wait if hold_pro else (min(wait, 15.0) if (attempt < 3 and wait > 10.0 and alt_models) else wait))
+            elif tripped:
+                # daily/quota trip: fail over immediately if possible, else stop retrying this model
+                if alt_models:
+                    alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
+                                                allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
+                    if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                        actual_model = alt
+                        actual_effort = alt_effort
+                        continue
+                pacer.record_usage(actual_model, 0, role=_model_role(actual_model, alt_models), match_pending=False)
+                raise
             if (not hold_pro) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
+                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
                     actual_model = alt
                     actual_effort = alt_effort
 

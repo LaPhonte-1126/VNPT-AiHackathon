@@ -5,6 +5,7 @@ import binascii
 import hashlib
 import io
 import json
+import math
 import shlex
 import unicodedata
 from dataclasses import dataclass, field
@@ -28,9 +29,88 @@ class GuiState:
     stuck: int = 0
     wait_stuck: int = 0
     low_diff_clicks: int = 0
+    revisit_streak: int = 0
     last_click_xy: tuple[int, int] | None = None
     blocked_keys: list[str] = field(default_factory=list)
     native_size: tuple[int, int] = (1280, 720)
+
+
+_GUI_API_KEY_ALIASES: dict[str, str] = {
+    "return": "enter", "kp_enter": "enter", "enter": "enter",
+    "escape": "esc", "esc": "esc",
+    "page_down": "pagedown", "pagedown": "pagedown", "pgdn": "pagedown", "next": "pagedown",
+    "page_up": "pageup", "pageup": "pageup", "pgup": "pageup", "prior": "pageup",
+    "home": "home", "end": "end", "up": "up", "down": "down", "left": "left", "right": "right",
+    "tab": "tab", "backspace": "backspace", "delete": "delete", "del": "delete", "space": "space",
+    "control": "ctrl", "control_l": "ctrl", "control_r": "ctrl", "ctrl_l": "ctrl", "ctrl_r": "ctrl",
+    "alt_l": "alt", "alt_r": "alt", "shift_l": "shift", "shift_r": "shift",
+    "minus": "-", "plus": "=", "equal": "=", "equals": "=",
+}
+
+_X11_KEY_ALIASES: dict[str, str] = {
+    "enter": "Return", "return": "Return", "kp_enter": "Return",
+    "esc": "Escape", "escape": "Escape",
+    "pagedown": "Page_Down", "page_down": "Page_Down", "pgdn": "Page_Down",
+    "pageup": "Page_Up", "page_up": "Page_Up", "pgup": "Page_Up",
+    "backspace": "BackSpace", "delete": "Delete", "del": "Delete",
+    "tab": "Tab", "space": "space", "control": "ctrl",
+}
+
+
+def _x11_unicode_fallback_cmd(raw_text: str, display: str) -> str:
+    """Type mixed ASCII/Vietnamese Unicode reliably with xdotool alone (preserves uppercase diacritics)."""
+    cmds: list[str] = []
+    ascii_buf: list[str] = []
+
+    def flush_ascii() -> None:
+        if ascii_buf:
+            chunk = "".join(ascii_buf)
+            ascii_buf.clear()
+            cmds.append(f"DISPLAY={display} xdotool type --clearmodifiers --delay 15 -- {shlex.quote(chunk)}")
+
+    for ch in raw_text:
+        code = ord(ch)
+        if 32 <= code <= 126:
+            ascii_buf.append(ch)
+        elif ch == "\n":
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Return")
+        elif ch == "\t":
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Tab")
+        else:
+            flush_ascii()
+            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers --delay 15 U{code:04X}")
+    flush_ascii()
+    return " && ".join(cmds) if cmds else "true"
+
+
+def _draw_grid(image: Image.Image, *, origin: tuple[int, int] = (0, 0), src_size: tuple[int, int] | None = None) -> None:
+    ox, oy = int(origin[0]), int(origin[1])
+    w, h = image.size
+    sw, sh = (int(src_size[0]), int(src_size[1])) if src_size else (w, h)
+    if sw <= 0 or sh <= 0 or w <= 0 or h <= 0:
+        return
+    draw = ImageDraw.Draw(image)
+    x0 = ((ox + 99) // 100) * 100
+    for gx in range(x0, ox + sw + 1, 100):
+        px = int(round((gx - ox) * w / sw))
+        if 0 <= px < w:
+            draw.line((px, 0, px, h), fill=(255, 215, 0), width=1)
+    y0 = ((oy + 99) // 100) * 100
+    for gy in range(y0, oy + sh + 1, 100):
+        py = int(round((gy - oy) * h / sh))
+        if 0 <= py < h:
+            draw.line((0, py, w, py), fill=(255, 215, 0), width=1)
+    font = ImageFont.load_default()
+    for gx in range(x0, ox + sw + 1, 100):
+        px = int(round((gx - ox) * w / sw))
+        if 0 <= px < w:
+            draw.text((px + 2, 2), str(gx), fill=(70, 130, 255), font=font)
+    for gy in range(y0, oy + sh + 1, 100):
+        py = int(round((gy - oy) * h / sh))
+        if 0 <= py < h:
+            draw.text((2, py + 2), str(gy), fill=(70, 130, 255), font=font)
 
 
 def read_image_data_url(
@@ -47,26 +127,11 @@ def read_image_data_url(
             image = source.convert("RGB")
             w, h = image.size
             x = y = 0
-            if crop is not None:
-                if isinstance(crop, str):
-                    try:
-                        crop = json.loads(crop)
-                    except (json.JSONDecodeError, TypeError, ValueError):
-                        return None, "crop JSON không hợp lệ", (0, 0)
-                elif isinstance(crop, (list, tuple)) and len(crop) == 4:
-                    crop = {"x": crop[0], "y": crop[1], "w": crop[2], "h": crop[3]}
-                if not isinstance(crop, dict):
-                    return None, "crop phải là object {x, y, w, h}", (0, 0)
+            if crop:
                 x = int(crop.get("x", 0))
                 y = int(crop.get("y", 0))
-                raw_w = crop.get("w", crop.get("width"))
-                if raw_w is None and crop.get("x2") is not None:
-                    raw_w = int(crop["x2"]) - x
-                raw_h = crop.get("h", crop.get("height"))
-                if raw_h is None and crop.get("y2") is not None:
-                    raw_h = int(crop["y2"]) - y
-                cw = int(raw_w if raw_w is not None else w - x)
-                ch = int(raw_h if raw_h is not None else h - y)
+                cw = int(crop.get("w", w - x))
+                ch = int(crop.get("h", h - y))
                 if x < 0 or y < 0 or x >= w or y >= h:
                     return None, "crop ngoài phạm vi ảnh: start tọa độ không hợp lệ", (0, 0)
                 right, bottom = min(w, x + max(0, cw)), min(h, y + max(0, ch))
@@ -79,15 +144,7 @@ def read_image_data_url(
 
             draw = ImageDraw.Draw(image)
             if grid:
-                for gx in range(0, w, 100):
-                    draw.line((gx, 0, gx, h), fill=(255, 215, 0), width=1)
-                for gy in range(0, h, 100):
-                    draw.line((0, gy, w, gy), fill=(255, 215, 0), width=1)
-                font = ImageFont.load_default()
-                for gx in range(0, w, 100):
-                    draw.text((gx + 2, 2), str(x + gx), fill=(70, 130, 255), font=font)
-                for gy in range(100, h, 100):
-                    draw.text((2, gy + 2), str(y + gy), fill=(70, 130, 255), font=font)
+                _draw_grid(image, origin=(x, y), src_size=(w, h))
             if click_xy:
                 cx, cy = click_xy[0] - x, click_xy[1] - y
                 if 0 <= cx < w and 0 <= cy < h:
@@ -148,96 +205,9 @@ def compute_thumb_diff(raw_a: bytes | None, raw_b: bytes | None) -> float | None
         return None
 
 
-_GUI_API_KEY_ALIASES: dict[str, str] = {
-    "return": "enter",
-    "kp_enter": "enter",
-    "enter": "enter",
-    "escape": "esc",
-    "esc": "esc",
-    "page_down": "pagedown",
-    "pagedown": "pagedown",
-    "pgdn": "pagedown",
-    "next": "pagedown",
-    "page_up": "pageup",
-    "pageup": "pageup",
-    "pgup": "pageup",
-    "prior": "pageup",
-    "home": "home",
-    "end": "end",
-    "up": "up",
-    "down": "down",
-    "left": "left",
-    "right": "right",
-    "tab": "tab",
-    "backspace": "backspace",
-    "delete": "delete",
-    "del": "delete",
-    "space": "space",
-    "control": "ctrl",
-    "control_l": "ctrl",
-    "control_r": "ctrl",
-    "ctrl_l": "ctrl",
-    "ctrl_r": "ctrl",
-    "alt_l": "alt",
-    "alt_r": "alt",
-    "shift_l": "shift",
-    "shift_r": "shift",
-    "minus": "-",
-    "plus": "=",
-    "equal": "=",
-    "equals": "=",
-}
-
-
-def _x11_unicode_fallback_cmd(raw_text: str, display: str) -> str:
-    """Type mixed ASCII/Vietnamese Unicode reliably with xdotool alone (preserves uppercase diacritics like 'À')."""
-    cmds: list[str] = []
-    ascii_buf: list[str] = []
-
-    def flush_ascii() -> None:
-        if ascii_buf:
-            chunk = "".join(ascii_buf)
-            ascii_buf.clear()
-            cmds.append(f"DISPLAY={display} xdotool type --clearmodifiers --delay 15 -- {shlex.quote(chunk)}")
-
-    for ch in raw_text:
-        code = ord(ch)
-        if 32 <= code <= 126:
-            ascii_buf.append(ch)
-        elif ch == "\n":
-            flush_ascii()
-            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Return")
-        elif ch == "\t":
-            flush_ascii()
-            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers Tab")
-        else:
-            flush_ascii()
-            cmds.append(f"DISPLAY={display} xdotool key --clearmodifiers --delay 15 U{code:04X}")
-    flush_ascii()
-    return " && ".join(cmds) if cmds else "true"
-
-_X11_KEY_ALIASES: dict[str, str] = {
-    "enter": "Return",
-    "return": "Return",
-    "kp_enter": "Return",
-    "esc": "Escape",
-    "escape": "Escape",
-    "pagedown": "Page_Down",
-    "page_down": "Page_Down",
-    "pgdn": "Page_Down",
-    "pageup": "Page_Up",
-    "page_up": "Page_Up",
-    "pgup": "Page_Up",
-    "backspace": "BackSpace",
-    "delete": "Delete",
-    "del": "Delete",
-    "tab": "Tab",
-    "space": "space",
-    "control": "ctrl",
-}
-
-
 def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
+    if not isinstance(args, dict):
+        return [], "gui_act args phải là object/dict"
     raw = args.get("actions")
     if isinstance(raw, list):
         items = raw
@@ -256,12 +226,13 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
     else:
         return [], "actions phải là list, JSON string hoặc object"
 
-    blocked = {str(k).strip().lower() for k in args.get("blocked_keys", []) if str(k).strip()}
+    raw_blocked = args.get("blocked_keys", [])
+    blocked = {str(k).strip().lower() for k in raw_blocked if str(k).strip()} if isinstance(raw_blocked, (list, tuple, set)) else set()
 
     def _int_coord(v):
         if v is None:
             return 0
-        if isinstance(v, (bool, list, dict)):
+        if isinstance(v, (bool, list, dict)) or (isinstance(v, float) and not math.isfinite(v)):
             return None
         try:
             return int(v)
@@ -276,21 +247,37 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
         kind = str(action.get("type") or action.get("action") or "screenshot").strip().lower()
         if kind == "left_click":
             kind = "click"
-        if kind not in ("screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "wait", "scroll_stitch"):
+        if kind not in ("screenshot", "click", "double_click", "triple_click", "move", "drag", "type", "key", "scroll", "wait", "scroll_stitch", "zoom"):
             return [], f"action không hỗ trợ: {kind}"
         action["type"] = kind
         action.pop("action", None)
         if kind == "scroll":
+            raw_dy = action.get("dy", 0)
+            raw_dx = action.get("dx", 0)
+            if isinstance(raw_dy, bool) or (isinstance(raw_dy, float) and not math.isfinite(raw_dy)):
+                return [], "scroll cần dy là số nguyên hữu hạn"
+            if raw_dx is None:
+                raw_dx = 0
+            if isinstance(raw_dx, bool) or (isinstance(raw_dx, float) and not math.isfinite(raw_dx)):
+                return [], "scroll cần dx là số nguyên hữu hạn"
             try:
-                dy = int(action.get("dy", 0))
+                dy = int(raw_dy)
+                dx = int(raw_dx)
             except (TypeError, ValueError):
-                return [], "scroll cần dy là số nguyên"
-            if dy == 0:
-                return [], "scroll bị từ chối: dy == 0"
-            action["dy"] = max(-10, min(10, dy))
-        if kind in ("click", "double_click", "triple_click", "move", "drag", "scroll"):
-            x = _int_coord(action.get("x", 0))
-            y = _int_coord(action.get("y", 0))
+                return [], "scroll cần dy/dx là số nguyên"
+            if dy == 0 and dx == 0:
+                return [], "scroll bị từ chối: dy == 0 và dx == 0"
+            action["dy"] = dy
+            action["dx"] = dx
+        if kind in ("click", "double_click", "triple_click", "move", "drag", "scroll", "zoom"):
+            x_raw = action.get("x", 0)
+            y_raw = action.get("y", None)
+            if isinstance(x_raw, (list, tuple)) and len(x_raw) == 2 and y_raw is None:
+                x_raw, y_raw = x_raw[0], x_raw[1]
+            if y_raw is None:
+                y_raw = 0
+            x = _int_coord(x_raw)
+            y = _int_coord(y_raw)
             if x is None or y is None:
                 return [], f"{'x' if x is None else 'y'} phải là số nguyên"
             action["x"], action["y"] = x, y
@@ -299,8 +286,18 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
                 action["to_y"] = _int_coord(action.get("to_y", action.get("end_y", y)))
                 if action["to_x"] is None or action["to_y"] is None:
                     return [], f"{'to_x' if action['to_x'] is None else 'to_y'} phải là số nguyên"
+            if kind == "zoom":
+                w = _int_coord(action.get("w"))
+                h = _int_coord(action.get("h"))
+                if w is None or h is None:
+                    return [], f"{'w' if w is None else 'h'} phải là số nguyên"
+                if w <= 0 or h <= 0:
+                    return [], "zoom cần w > 0 và h > 0"
+                action["w"], action["h"] = w, h
         if kind == "key":
             raw_keys = action.get("keys")
+            if raw_keys is not None and not isinstance(raw_keys, list):
+                return [], "key cần keys kiểu list (vd. ['ctrl', 's'])"
             keys = [str(k) for k in raw_keys if str(k).strip()] if isinstance(raw_keys, list) else []
             if not keys and action.get("key") is not None:
                 keys = [str(action["key"])]
@@ -309,7 +306,6 @@ def normalize_gui_actions(args: dict) -> tuple[list[dict], str | None]:
             for key in keys:
                 if key.strip().lower() in blocked:
                     return [], f"phím bị chặn: {key}"
-            action["keys"] = [_GUI_API_KEY_ALIASES.get(k.strip().lower(), k) for k in keys]
         result.append(action)
     return (result, None) if result else ([], "actions rỗng")
 
@@ -321,7 +317,7 @@ def _api_payload(action: dict) -> list[dict]:
                 {"type": "key", "keys": ["ctrl", "a"]}]
     if kind in ("click", "double_click", "move"):
         payload = {"type": kind, "x": int(action.get("x", 0)), "y": int(action.get("y", 0))}
-        if kind == "click":
+        if kind != "move":
             payload["button"] = str(action.get("button") or "left")
         return [payload]
     if kind == "drag":
@@ -363,25 +359,27 @@ def _api_payload(action: dict) -> list[dict]:
     return []
 
 
-def _api_script(payloads: list[dict], take_shot: bool) -> str:
+def _api_script(payloads: list[dict], take_shot: bool, act_idx: int = 0) -> str:
     script = (
         "import hashlib,json,os,sys,time,urllib.request,urllib.error\n"
         "if not os.path.exists('/app/.gui_token'): raise SystemExit(2)\n"
         "tok=open('/app/.gui_token').read().strip()\n"
         "hdr={'Authorization':'Bearer '+tok,'Content-Type':'application/json'}\n"
         f"items=json.loads({json.dumps(payloads)!r})\n"
+        f"act_idx={act_idx}\n"
         "for i,item in enumerate(items):\n"
+        " label=item.pop('__label__','ACT['+str(act_idx)+']' if len(items)==1 else 'ACT['+str(act_idx)+'.'+str(i)+']')\n"
         " if item.get('type')=='__local_wait__':\n"
         "  time.sleep(item.get('seconds',0.35))\n"
-        "  print('ACT['+str(i)+']: wait '+str(item.get('seconds',0.35)))\n"
+        "  print(label+': wait '+str(item.get('seconds',0.35)))\n"
         " else:\n"
-        "  if item.get('type')=='move': print('ACT['+str(i)+']: HTTP 400: gui_api không hỗ trợ type=move'); sys.exit(1)\n"
+        "  if item.get('type')=='move': print(label+': HTTP 400: gui_api không hỗ trợ type=move'); sys.exit(1)\n"
         "  req=urllib.request.Request('http://gui.local:8000/v1/action',data=json.dumps(item).encode(),headers=hdr,method='POST')\n"
         "  try:\n"
-        "   with urllib.request.urlopen(req,timeout=20) as r: print('ACT['+str(i)+']:',r.read().decode('utf-8','replace')[:300])\n"
+        "   with urllib.request.urlopen(req,timeout=20) as r: print(label+':',r.read().decode('utf-8','replace')[:300])\n"
         "  except urllib.error.HTTPError as e:\n"
         "   body=e.read().decode('utf-8','replace')[:400]\n"
-        "   print('ACT['+str(i)+']: HTTP '+str(e.code)+': '+body)\n"
+        "   print(label+': HTTP '+str(e.code)+': '+body)\n"
         "   sys.exit(1)\n"
         " time.sleep(0.08)\n"
         f"if {take_shot!r}:\n"
@@ -404,59 +402,55 @@ async def execute_gui(
     take_screenshot: bool = True,
 ) -> tuple[str, str | None, bool, bool]:
     args = dict(args)
-    extra_blocked = ["f12"] if backend == "gui_api" else []
     args["blocked_keys"] = list(dict.fromkeys(
         [str(k) for k in args.get("blocked_keys", []) if str(k).strip()]
         + [str(k) for k in state.blocked_keys if str(k).strip()]
-        + extra_blocked
     ))
     actions, error = normalize_gui_actions(args)
     if error:
         return error, None, False, False
     if backend not in ("gui_api", "x11"):
         return f"backend không hỗ trợ: {backend}", None, False, False
-
-    if backend == "gui_api":
-        nw_c, nh_c = state.native_size if (state.native_size[0] > 0 and state.native_size[1] > 0) else (1280, 720)
-        for action in actions:
-            if action["type"] in ("click", "double_click", "triple_click", "move", "drag", "scroll"):
-                if action.get("x") is not None:
-                    action["x"] = max(0, min(nw_c - 1, int(action["x"])))
-                if action.get("y") is not None:
-                    action["y"] = max(0, min(nh_c - 1, int(action["y"])))
-                if action["type"] == "drag":
-                    if action.get("to_x") is not None:
-                        action["to_x"] = max(0, min(nw_c - 1, int(action["to_x"])))
-                    if action.get("to_y") is not None:
-                        action["to_y"] = max(0, min(nh_c - 1, int(action["to_y"])))
+    if backend == "gui_api" and any(a["type"] == "scroll" and int(a.get("dy", 0)) == 0 and int(a.get("dx", 0)) != 0 for a in actions):
+        return "gui_api không hỗ trợ scroll ngang dx; hãy drag thanh cuộn hoặc dùng phím mũi tên", None, False, False
 
     mutating = any(a["type"] in ("click", "double_click", "triple_click", "drag", "type", "key") for a in actions)
     pure_screenshot = all(a["type"] == "screenshot" for a in actions)
-
-    def _wait_sec(a: dict) -> float:
-        if a.get("type") != "wait":
-            return 0.0
-        try:
-            return float(a["seconds"]) if a.get("seconds") is not None else float(a.get("ms", 0)) / 1000.0
-        except (TypeError, ValueError):
-            return 0.0
-
-    long_wait_only = (not mutating) and (not pure_screenshot) and any(_wait_sec(a) >= 3.0 for a in actions)
+    outside_zoom_warn = ""
+    _zoom = next((a for a in reversed(actions) if a["type"] == "zoom"), None)
+    if _zoom:
+        zx, zy, zw, zh = int(_zoom.get("x", 0)), int(_zoom.get("y", 0)), int(_zoom.get("w", 0)), int(_zoom.get("h", 0))
+        for _a in actions:
+            if _a["type"] in ("click", "double_click", "triple_click", "drag"):
+                pts = [(int(_a.get("x", 0)), int(_a.get("y", 0)))]
+                if _a["type"] == "drag":
+                    pts.append((int(_a.get("to_x", pts[0][0])), int(_a.get("to_y", pts[0][1]))))
+                for px, py in pts:
+                    if px < zx or px >= zx + zw or py < zy or py >= zy + zh:
+                        outside_zoom_warn = (
+                            f"[Lưu ý: ảnh crop zoom ({zx},{zy},{zw},{zh}) không bao gồm điểm thao tác ({px},{py}); "
+                            f"diff% vẫn tính trên toàn màn hình — chụp screenshot toàn khung nếu cần nhìn trực tiếp vùng đích]"
+                        )
+                        break
+            if outside_zoom_warn:
+                break
     outputs, frames = [], []
     ok = True
     capture_ok = False
     turn_click_xy: tuple[int, int] | None = None
 
-    has_stitch = any(a["type"] == "scroll_stitch" for a in actions)
-    if backend == "gui_api" and not has_stitch:
-        payloads: list[dict] = []
-        for action in actions:
-            if action["type"] == "screenshot":
-                continue
-            payloads.extend(_api_payload(action))
-        want_shot = take_screenshot or pure_screenshot
-        timeout = min(60, 35 + 3 * len(payloads))
-        rc, out, err = await exec_fn(_api_script(payloads, want_shot), timeout)
+    if backend == "gui_api" and all(a["type"] != "scroll_stitch" for a in actions):
+        batched_items = []
+        for idx, action in enumerate(actions):
+            sub = _api_payload(action)
+            for i, item in enumerate(sub):
+                labeled = dict(item)
+                if len(actions) > 1 and labeled.get("type") == "__local_wait__":
+                    labeled["seconds"] = min(float(labeled.get("seconds", 0.35)), 1.0)
+                labeled["__label__"] = f"ACT[{idx}]" if len(sub) == 1 else f"ACT[{idx}.{i}]"
+                batched_items.append(labeled)
+        want_shot = take_screenshot and any(a["type"] == "screenshot" or (not pure_screenshot) for a in actions)
+        rc, out, err = await exec_fn(_api_script(batched_items, want_shot), min(90, 30 + 5 * len(batched_items)))
         if want_shot:
             capture_ok = rc == 0
         if rc == 0:
@@ -503,8 +497,9 @@ async def execute_gui(
                 return "scroll_stitch lỗi: không chụp được khung hình.", None, False, False
 
             if backend == "gui_api":
-                want_shot = take_screenshot and (action["type"] == "screenshot" or not pure_screenshot)
-                rc, out, err = await exec_fn(_api_script(_api_payload(action), want_shot), 45)
+                is_last = idx == len(actions) - 1
+                want_shot = take_screenshot and (action["type"] == "screenshot" or (is_last and not pure_screenshot))
+                rc, out, err = await exec_fn(_api_script(_api_payload(action), want_shot, act_idx=idx), 45)
                 if want_shot:
                     capture_ok = rc == 0
             else:
@@ -547,10 +542,15 @@ async def execute_gui(
                     if keys:
                         cmd_items.append("xdotool key -- " + shlex.quote("+".join(keys)))
                 elif kind == "scroll":
-                    dy = int(action["dy"])
-                    btn = "4" if dy > 0 else "5"
+                    dy = int(action.get("dy", 0))
+                    dx = int(action.get("dx", 0))
                     cmd_items.append(f"xdotool mousemove {int(action.get('x', 0))} {int(action.get('y', 0))}")
-                    cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dy), 20))} {btn}")
+                    if dy != 0:
+                        btn = "4" if dy > 0 else "5"
+                        cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dy), 20))} {btn}")
+                    if dx != 0:
+                        btn_h = "7" if dx > 0 else "6"
+                        cmd_items.append(f"xdotool click --repeat {max(1, min(abs(dx), 20))} {btn_h}")
                 elif kind == "wait":
                     if action.get("seconds") is not None:
                         xsec = action.get("seconds")
@@ -597,19 +597,114 @@ async def execute_gui(
     image_url = None
     native_size = shown_size = (0, 0)
     img_info = ""
-    if raw:
+    zoom_actions = [a for a in actions if a["type"] == "zoom"]
+    zoom_action = zoom_actions[-1] if zoom_actions else None
+    zoom_boxes: list[tuple[int, int, int, int]] = []
+    zoom_error = ""
+    if zoom_actions and raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as source:
+                source.load()
+                image = source.convert("RGB")
+                iw, ih = image.size
+            rendered_crops: list[Image.Image] = []
+            for za in zoom_actions[:3]:
+                zx, zy = int(za["x"]), int(za["y"])
+                zw, zh = int(za["w"]), int(za["h"])
+                x0 = max(0, min(zx, iw))
+                y0 = max(0, min(zy, ih))
+                x1 = max(0, min(zx + zw, iw))
+                y1 = max(0, min(zy + zh, ih))
+                if x1 - x0 < 1 or y1 - y0 < 1:
+                    zoom_error = f"zoom ngoài phạm vi ảnh: ({zx},{zy},{zw},{zh}) trên native={iw}x{ih}"
+                    continue
+                cropped = image.crop((x0, y0, x1, y1))
+                cw0, ch0 = cropped.size
+                target = 1280
+                long_side = max(cw0, ch0)
+                scale = min(4.0, target / float(long_side)) if long_side < target else 1.0
+                cw = max(1, int(round(cw0 * scale)))
+                ch = max(1, int(round(ch0 * scale)))
+                if (cw, ch) != (cw0, ch0):
+                    cropped = cropped.resize((cw, ch), Image.Resampling.LANCZOS)
+                _draw_grid(cropped, origin=(x0, y0), src_size=(x1 - x0, y1 - y0))
+                rendered_crops.append(cropped)
+                zoom_boxes.append((x0, y0, x1 - x0, y1 - y0))
+            if rendered_crops:
+                if len(rendered_crops) == 1:
+                    final_img = rendered_crops[0]
+                else:
+                    sep = 8
+                    max_w = max(im.width for im in rendered_crops)
+                    total_h = sum(im.height for im in rendered_crops) + sep * (len(rendered_crops) - 1)
+                    final_img = Image.new("RGB", (max_w, total_h), (40, 40, 40))
+                    y_off = 0
+                    for im in rendered_crops:
+                        final_img.paste(im, (0, y_off))
+                        y_off += im.height + sep
+                output = io.BytesIO()
+                final_img.save(output, format="PNG")
+                image_url = "data:image/png;base64," + base64.b64encode(output.getvalue()).decode("ascii")
+                img_info = "ok"
+                native_size = (iw, ih)
+                shown_size = final_img.size
+        except (OSError, ValueError, binascii.Error, UnidentifiedImageError) as exc:
+            image_url = None
+            zoom_error = f"không đọc được ảnh: {exc}"
+    elif raw:
         try:
             with Image.open(io.BytesIO(raw)) as source:
                 native_size = source.size
         except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
             native_size = (0, 0)
         image_url, img_info, shown_size = read_image_data_url(raw, grid=True, click_xy=turn_click_xy)
-    valid_raw = raw if image_url is not None else None
-    read_error = bool(raw and image_url is None)
+
+    if zoom_action and not mutating:
+        text = "\n".join(part for part in outputs if part).strip()
+        if image_url and shown_size and native_size and zoom_boxes:
+            box_str = ";".join(f"({bx},{by},{bw},{bh})" for bx, by, bw, bh in zoom_boxes)
+            text += f"\nzoom={box_str} native={native_size[0]}x{native_size[1]} shown={shown_size[0]}x{shown_size[1]}"
+        if zoom_error:
+            text += f"\n[ảnh lỗi: {zoom_error}]"
+        if take_screenshot and not raw:
+            text += "\n(không chụp được ảnh mới)"
+        if outside_zoom_warn:
+            text += "\n" + outside_zoom_warn
+        if zoom_error:
+            ok = False
+        return text or ("ok" if ok else "lỗi"), image_url, False, ok
+
+    # For mixed zoom+mutating turns, validate full raw for sha/stuck tracking.
+    if raw and zoom_action:
+        try:
+            with Image.open(io.BytesIO(raw)) as src:
+                src.load()
+                native_size = src.size
+            valid_raw = raw
+            read_error = False
+        except (OSError, ValueError, binascii.Error, UnidentifiedImageError):
+            valid_raw = None
+            read_error = True
+    elif raw:
+        valid_raw = raw if image_url is not None else None
+        read_error = bool(image_url is None)
+    else:
+        valid_raw = None
+        read_error = False
 
     sha = hashlib.sha256(valid_raw).hexdigest() if valid_raw else ""
     previous_sha, previous_thumb = state.last_sha, state.last_thumb
     changed, status = False, ""
+
+    def _wait_sec(a: dict) -> float:
+        if a.get("type") != "wait":
+            return 0.0
+        try:
+            return float(a["seconds"]) if a.get("seconds") is not None else float(a.get("ms", 0)) / 1000.0
+        except (TypeError, ValueError):
+            return 0.0
+
+    long_wait_only = (not mutating) and (not pure_screenshot) and any(_wait_sec(a) >= 3.0 for a in actions)
     if sha:
         if native_size[0] > 0 and native_size[1] > 0:
             state.native_size = native_size
@@ -622,24 +717,33 @@ async def execute_gui(
             if mutating and not pure_screenshot:
                 state.stuck += 1
                 state.wait_stuck = 0
-                status += " (ảnh giữ nguyên như lượt trước — không lặp lại thao tác cũ)"
+                state.revisit_streak += 1
+                if turn_click_xy is not None:
+                    status += f" (ảnh giữ nguyên như lượt trước; click ({turn_click_xy[0]},{turn_click_xy[1]}) có thể đã miss - không lặp lại thao tác cũ)"
+                else:
+                    status += " (ảnh giữ nguyên như lượt trước - không lặp lại thao tác cũ)"
+                if state.stuck >= 2 and not zoom_action:
+                    image_url = None
             elif long_wait_only:
                 state.wait_stuck += 1
                 if state.wait_stuck >= 2:
                     state.stuck += 1
                     status += " (màn hình đứng yên dù đã chờ lâu — thử bấm F5/Ctrl+R tải lại hoặc thao tác khác thay vì tăng wait)"
-            if any(a["type"] == "scroll" for a in actions):
-                status += "\n(scroll không đổi: thử đảo dấu dy, bấm PageDown/End, hoặc kéo thanh cuộn bằng drag)"
         elif previous_sha and was_seen:
             status = f"quay lại S{sid}"
-            changed, state.stuck = True, 0 if mutating else state.stuck
+            changed = True
             state.wait_stuck = 0
+            if mutating and not pure_screenshot:
+                state.revisit_streak += 1
+            if mutating or pure_screenshot:
+                state.stuck = 0
         else:
             status = f"MÀN HÌNH: S{sid}"
             changed = True
             state.wait_stuck = 0
-            if mutating:
+            if mutating or pure_screenshot:
                 state.stuck = 0
+                state.revisit_streak = 0
         state.last_sha, state.last_thumb = sha, valid_raw
 
     state.last_click_xy = turn_click_xy
@@ -658,26 +762,36 @@ async def execute_gui(
         text = (text + "\n" if text else "") + status
     if state.stuck:
         text += f"\nstuck={state.stuck}"
-    if state.stuck >= 2:
-        text += (
-            f"\n[CẢNH BÁO GUI KẸT stuck={state.stuck}]: Màn hình không đổi — "
-            "đọc lại lưới 100px + tâm đỏ, đổi sang Ctrl+F / Tab / Enter / scroll thay vì lặp tọa độ cũ."
-        )
     if state.low_diff_clicks >= 2 and state.stuck < 2:
         text += (
             "\n[LƯU Ý CLICK TRƯỢT: diff < 0.25% liên tiếp — "
-            "dùng view_image(crop=...) phóng to vùng nút/ô hoặc đổi sang Tab/Enter thay vì bấm lại gần tọa độ cũ.]"
+            "dùng gui_act(zoom) phóng to vùng nút/ô hoặc đổi sang Tab/Enter thay vì bấm lại gần tọa độ cũ.]"
+        )
+    if state.revisit_streak >= 4:
+        text += (
+            f"\n[Cảnh báo lặp màn hình: đã quay lại màn hình cũ {state.revisit_streak} lượt liên tiếp không có tiến triển mới — "
+            "dùng phím mũi tên Down/Up duyệt từng dòng và pin_fact ngay sau khi đọc; nếu đã đủ dữ kiện hãy chốt kế hoạch và bấm duyệt/từ chối hoặc ghi output ngay]"
         )
     if diff is not None:
         text += f"\ndiff={diff:.2f}%"
-    nw, nh = native_size
-    sw, sh = shown_size
-    if nw and nh:
-        text += f"\nnative={nw}x{nh}"
-        if sw and sh and (sw, sh) != (nw, nh):
-            text += f" shown={sw}x{sh}"
-    if read_error:
+    if zoom_action and image_url and shown_size and native_size and zoom_boxes:
+        box_str = ";".join(f"({bx},{by},{bw},{bh})" for bx, by, bw, bh in zoom_boxes)
+        text += f"\nzoom={box_str} native={native_size[0]}x{native_size[1]} shown={shown_size[0]}x{shown_size[1]}"
+    else:
+        nw, nh = native_size
+        sw, sh = shown_size
+        if nw and nh:
+            text += f"\nnative={nw}x{nh}"
+            if sw and sh and (sw, sh) != (nw, nh):
+                text += f" shown={sw}x{sh}"
+    if zoom_error:
+        text += f"\n[ảnh lỗi: {zoom_error}]"
+    elif read_error:
         text += f"\n[ảnh lỗi: {img_info}]"
     if take_screenshot and not raw:
         text += "\n(không chụp được ảnh mới)"
+    if outside_zoom_warn:
+        text += "\n" + outside_zoom_warn
+    if zoom_error or read_error:
+        ok = False
     return text or ("ok" if ok else "lỗi"), image_url, changed, ok
