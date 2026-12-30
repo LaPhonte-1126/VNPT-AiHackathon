@@ -71,7 +71,7 @@ class VNPTBuilderAgent(BaseAgent):
 
     @staticmethod
     def version() -> str:
-        return "5.0.0"
+        return "5.1.0"
 
     def _agent_env(self, key: str, default: str = "") -> str:
         """Read config env var honoring Harbor `--ae` (`extra_env`) before host `os.environ`."""
@@ -249,9 +249,9 @@ class VNPTBuilderAgent(BaseAgent):
             task_timeout_sec = llm.TASK_TIMEOUT_SEC
         task_soft_budget_sec = max(60, task_timeout_sec - 60)
         try:
-            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "16")))
+            pro_turn_cap = max(8, int(self._agent_env("VNPT_PRO_TURN_CAP", "24")))
         except ValueError:
-            pro_turn_cap = 16
+            pro_turn_cap = 24
         logs_dir = self.logs_dir
         trajectory = TrajectoryWriter(logs_dir, self.name(), self.version(), models["swift"])
         trace_full = logs_dir / "trace_full.jsonl" if self._agent_env("VNPT_FULL_TRACE", "").strip().lower() in ("1", "true", "yes") else None
@@ -319,7 +319,7 @@ class VNPTBuilderAgent(BaseAgent):
         output_audit_turns = 0
         cooldown_until = llm.pacer.cooldown_until if self._agent_env("VNPT_SHARED_COOLDOWN", "0") == "1" else {}
         wrapup_warned = False
-        mid_gui_warned = False
+        mid_progress_warned = False
         response_id = None
         message = None
         prev_side: dict[str, list[int]] = {}
@@ -415,17 +415,38 @@ class VNPTBuilderAgent(BaseAgent):
                                                          keep_recent_turns=6, tools=tool_schemas)
                 state_card = {"role": "user", "content": state_card_text}
                 view_messages.append(state_card)
-                if gui_backend and not wrapup_now and not mid_gui_warned and ctx.remaining_sec <= 240 and state.writes_2xx == 0:
-                    mid_gui_warned = True
-                    view_messages.append({
-                        "role": "user",
-                        "content": (
-                            f"[NHẮC TIẾN ĐỘ] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
-                            f"writes_2xx=0 | gui_actions={state.gui_actions}. "
-                            "Nếu đề bài có thao tác cập nhật/duyệt/từ chối trên web/UI, hãy chốt kế hoạch "
-                            "và thực hiện ngay từng mục đã đủ dữ kiện thay vì chỉ tra cứu."
-                        ),
-                    })
+                if not wrapup_now and not mid_progress_warned:
+                    if gui_backend and ctx.remaining_sec <= 240 and state.writes_2xx == 0 and not state.output_files:
+                        mid_progress_warned = True
+                        view_messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[NHẮC TIẾN ĐỘ] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
+                                f"writes_2xx=0 | gui_actions={state.gui_actions}. "
+                                "Nếu đề bài có thao tác cập nhật/duyệt/từ chối trên web/UI, hãy chốt kế hoạch "
+                                "và thực hiện ngay từng mục đã đủ dữ kiện thay vì chỉ tra cứu."
+                            ),
+                        })
+                    elif has_web and not gui_backend and ctx.remaining_sec <= 220 and state.writes_2xx == 0 and not state.output_files:
+                        mid_progress_warned = True
+                        view_messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[NHẮC TIẾN ĐỘ] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | "
+                                "writes_2xx=0 | output_files=0. "
+                                "Dừng khảo sát lẻ từng trang/mục: gom các truy vấn còn lại vào 1 lệnh exec_python duy nhất, "
+                                "chốt pin_fact(key='plan') và bắt đầu thực hiện các thao tác ghi/duyệt cùng tạo /app/output/* ngay."
+                            ),
+                        })
+                    elif (not has_web) and (not gui_backend) and not state.output_files and (ctx.remaining_sec <= 200 or step >= 25):
+                        mid_progress_warned = True
+                        view_messages.append({
+                            "role": "user",
+                            "content": (
+                                f"[NHẮC TIẾN ĐỘ] step={step}/{llm.MAX_STEPS} | còn ~{int(ctx.remaining_sec)}s | output_files=0. "
+                                "Gom phần phân tích còn lại vào 1 lệnh exec_python gọn, tạo tệp /app/output/* và đọc lại xác minh sớm."
+                            ),
+                        })
                 if wrapup_now:
                     outputs = ", ".join(state.output_files) if state.output_files else "(chưa có tệp nào)"
                     missing_expected = find_missing_outputs(ctx.expected_outputs, state.output_files)
@@ -433,7 +454,8 @@ class VNPTBuilderAgent(BaseAgent):
                         f" | THIẾU output bắt buộc: {', '.join(missing_expected)}"
                         if missing_expected else ""
                     )
-                    plan_txt = state.pinned.get("plan", "")
+                    prog_txt = state.pinned.get("progress", "")
+                    plan_txt = prog_txt if (prog_txt and ("[ ]" in prog_txt or "[x]" in prog_txt.lower())) else state.pinned.get("plan", "")
                     has_unchecked = "[ ]" in plan_txt
                     needs_write = has_unchecked or bool(missing_expected) or (has_web and not gui_backend and state.writes_2xx == 0)
                     extra_urgent = (
@@ -515,23 +537,28 @@ class VNPTBuilderAgent(BaseAgent):
                         cooldown_until=cooldown_until, alt_models=models,
                         allow_flash_on_failover=False,
                         hold_pro_on_429=bool(model == models.get("pro") and llm.should_hold_pro(route)),
-                        hold_pro_cap=6.0 if route.verify_now else 4.0,
+                        hold_pro_cap=8.0 if (route.step == 1 or route.after_pin or route.verify_now or route.last_tool == "finish") else 5.0,
                         env_get=self._agent_env)
                     if actual_model != model:
                         reason = f"{reason} (runtime fallback -> {actual_model.split('/')[-1]})"
                 except (APIError, APITimeoutError, RateLimitError, asyncio.TimeoutError, OSError) as exc:
-                    recent_errors += 1
                     consec_llm_fails += 1
                     llm_sec = time.monotonic() - llm_started
                     err_name = f"{type(exc).__name__}: {exc}"
+                    err_low = err_name.lower()
+                    exc_sc = getattr(exc, "status_code", None)
+                    is_429_exc = isinstance(exc, RateLimitError) or exc_sc == 429
+                    is_vk_expired = "virtual key expired" in err_low
+                    is_transient_gw = is_429_exc or is_vk_expired or (exc_sc in (500, 502, 503, 504)) or isinstance(exc, (APITimeoutError, asyncio.TimeoutError, OSError)) or ("connection" in err_low)
+                    if not is_transient_gw:
+                        recent_errors += 1
                     history.append(format_history_line(step, "tool", err_name))
                     history_dirty = True
-                    if isinstance(exc, RateLimitError) or getattr(exc, "status_code", None) == 429:
+                    if is_429_exc:
                         if model == models.get("flash"):
                             ctx.flash_cooldown_until = max(ctx.flash_cooldown_until, time.monotonic() + 60.0)
                     # Record lightweight step so agent/ is never silently blank.
                     _record_step(f"[ERROR] {err_name}")
-                    is_vk_expired = "virtual key expired" in err_name.lower()
                     if _circuit_broken() or (not is_vk_expired and consec_llm_fails >= 6 and tool_progress == 0):
                         await sync_history()
                         break
@@ -653,7 +680,7 @@ class VNPTBuilderAgent(BaseAgent):
                         await sync_history()
                         filtered, f_pt, f_ct, saw_429 = await filter_long_output_with_flash(
                             client, models.get("flash", ""), fn, result.text,
-                            goal=instruction[:400], timeout_sec=10.0, min_len=min_len,
+                            goal=instruction[:400], timeout_sec=15.0, min_len=min_len,
                             swift_model=models.get("swift", ""))
                         if saw_429:
                             if models.get("swift") and filter_model == models.get("swift"):
@@ -777,6 +804,8 @@ class VNPTBuilderAgent(BaseAgent):
                         _record_step(str(getattr(message, "content", "") or "finished"))
                         await sync_history()
                         return
+                if raw_calls and clean_step and getattr(gui_state, "stuck", 0) < 2:
+                    recent_errors = 0
                 ctx.repeated_action = step_repeated
                 after_ocr = step_after_ocr
                 after_pin = step_after_pin

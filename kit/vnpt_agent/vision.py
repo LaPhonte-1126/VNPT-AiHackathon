@@ -416,6 +416,9 @@ async def extract_vision_batch(
                         cu[1] += ct_inc
                     break
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                    err_low = str(exc).lower()
+                    exc_sc = getattr(exc, "status_code", None)
+                    is_vk_or_5xx = (exc_sc == 400 and "virtual key expired" in err_low) or (exc_sc in (500, 502, 503, 504))
                     if isinstance(exc, RateLimitError) or _is_429(exc):
                         prev_batch_429 = batch_saw_429[0]
                         batch_saw_429[0] = True
@@ -423,7 +426,7 @@ async def extract_vision_batch(
                         chunk_rate_limited = True
                         chunk_had_429 = True
                         delay = rate_limit_delay_sec(exc, 0, rem())
-                        pacer.mark_429(chunk_model, max(delay, 5.0))
+                        pacer.mark_429(chunk_model, max(delay, 5.0), err_text=str(exc))
                         if attempt == 0:
                             alt = None
                             if high_precision and pro and chunk_model == pro:
@@ -443,6 +446,11 @@ async def extract_vision_batch(
                                 await asyncio.sleep(sleep_d)
                                 attempt += 1
                                 continue
+                    elif is_vk_or_5xx and attempt == 0 and rem() >= 20:
+                        pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
+                        await asyncio.sleep(2.5)
+                        attempt += 1
+                        continue
                     else:
                         pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
                     break
@@ -481,7 +489,7 @@ async def extract_vision_batch(
                     except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                         if isinstance(exc, RateLimitError) or _is_429(exc):
                             saw_429_local = True
-                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
+                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0), err_text=str(exc))
                             single_429_indices.add(i)
                         else:
                             pacer.record_usage(pro, 0, role=_model_role(pro, models))
@@ -518,7 +526,7 @@ async def extract_vision_batch(
                 except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                     if isinstance(exc, RateLimitError) or _is_429(exc):
                         saw_429_local = True
-                        pacer.mark_429(chunk_model, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
+                        pacer.mark_429(chunk_model, max(rate_limit_delay_sec(exc, 0, rem()), 5.0), err_text=str(exc))
                         single_429_indices.add(i)
                     else:
                         pacer.record_usage(chunk_model, 0, role=_model_role(chunk_model, models))
@@ -596,7 +604,7 @@ async def extract_vision_batch(
                     except (RateLimitError, APITimeoutError, APIError, asyncio.TimeoutError, OSError, ValueError) as exc:
                         if isinstance(exc, RateLimitError) or _is_429(exc):
                             saw_429_local = True
-                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0))
+                            pacer.mark_429(pro, max(rate_limit_delay_sec(exc, 0, rem()), 5.0), err_text=str(exc))
                         else:
                             pacer.record_usage(pro, 0, role=_model_role(pro, models))
                 texts.append(text)

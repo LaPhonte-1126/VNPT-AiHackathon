@@ -209,7 +209,7 @@ def _alt_pool(selected: str, models: dict[str, str], cooldown_until: dict[str, f
         if alt_role == "flash" and not allow_flash:
             continue
         alt = models.get(alt_role, "")
-        if alt and alt != selected and (not cooldown_until or cooldown_until.get(alt, 0.0) <= now):
+        if alt and alt != selected and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
             if alt_role == "flash" and not allow_flash:
                 continue
             return alt, "low" if alt_role == "pro" else ""
@@ -345,18 +345,20 @@ def choose_model(
             row1_fallback_swift = row1 and st.remaining_sec < 100.0
             # Row 5: wait short or fall to swift if pro busy.
             row5_fallback_swift = row5
-            hold_cap = 6.0 if row2 else 4.0
+            hold_cap = 8.0 if (row1 or row2) else 5.0
             if (not row1_fallback_swift) and (not row5_fallback_swift) and should_hold_pro(st) and cd_left <= hold_cap and st.remaining_sec - cd_left >= 60.0:
                 return chosen, effort, reason + " (hold pro)"
             alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
             if alt:
                 return alt, alt_effort, reason + " (429 failover)"
         else:
-            # Row 6: switch to v-pro if pro free, or wait swift through minute boundary.
-            alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
-            if alt and _model_role(alt, models) == "pro":
-                return alt, alt_effort, reason + " (429 failover)"
-            # swift busy and pro also not free -> keep swift (caller/agent will wait on cooldown)
+            # Row 6: avoid burning v-pro RPM/quota on brief swift cooldowns (<=12s);
+            # only fail over to v-pro when swift has a long/daily cooldown (>12s) and pro budget remains.
+            if cd_left > 12.0 and st.pro_turns < st.pro_turn_cap:
+                alt, alt_effort = _alt_pool(chosen, models, cooldown_until=st.cooldown_until, allow_flash=False)
+                if alt and _model_role(alt, models) == "pro":
+                    return alt, alt_effort, reason + " (429 failover)"
+            # Brief swift cooldown (or pro unavailable) -> keep swift; call_llm sleeps briefly through cooldown.
             return chosen, effort, reason + " (wait swift)"
     return chosen, effort, reason
 
@@ -395,14 +397,16 @@ async def call_llm(
             return env_get(key, default)
         return os.environ.get(key, default)
 
-    # Single hold-pro cooldown wait path (counted in llm_sec). Never sleep outside call_llm.
-    if hold_pro_on_429 and cooldown_until is not None:
+    # Single cooldown wait path (counted in llm_sec): hold pro on critical rows, or wait briefly for swift on short 429 cooldowns.
+    if cooldown_until is not None:
         cd_left = _effective_cooldown_left(actual_model, cooldown_until)
-        if 0.0 < cd_left <= hold_pro_cap and (remaining_sec - cd_left) >= 60.0:
+        if hold_pro_on_429 and 0.0 < cd_left <= hold_pro_cap and (remaining_sec - cd_left) >= 60.0:
+            await asyncio.sleep(cd_left)
+        elif (not hold_pro_on_429) and _model_role(actual_model, alt_models) == "swift" and 0.0 < cd_left <= 12.0 and (remaining_sec - cd_left) >= 60.0:
             await asyncio.sleep(cd_left)
 
     def timeout_cap() -> float:
-        base = (75.0 if actual_effort == "xhigh" else 48.0) if "pro" in actual_model.lower() else 50.0
+        base = (75.0 if actual_effort == "xhigh" else 52.0) if "pro" in actual_model.lower() else 50.0
         left = max(0.0, remaining_sec - (time.monotonic() - started))
         return min(base, max(12.0, left - 15.0))
 
@@ -441,7 +445,9 @@ async def call_llm(
             call_kwargs["tools"] = tools
         call_kwargs.update(sampling_kwargs(actual_model))
         if "reasoning_effort" not in call_kwargs and actual_effort and _model_role(actual_model, alt_models) == "pro":
-            call_kwargs["reasoning_effort"] = actual_effort
+            safe_e = _safe_pro_effort(actual_effort)
+            if safe_e:
+                call_kwargs["reasoning_effort"] = safe_e
         if _model_role(actual_model, alt_models) == "flash":
             call_kwargs["max_tokens"] = min(max_tokens, 4096)
 
@@ -581,7 +587,7 @@ async def call_llm(
                 if alt_models:
                     alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                                 allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                    if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                    if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                         actual_model = alt
                         actual_effort = alt_effort
                         continue
@@ -590,7 +596,7 @@ async def call_llm(
             if (not hold_pro) and alt_models:
                 alt, alt_effort = _alt_pool(actual_model, alt_models, cooldown_until=cooldown_until,
                                             allow_flash=(allow_flash_on_failover and _allow_flash(alt_models, cooldown_until, left, critical=not allow_flash_on_failover)))
-                if alt and (cooldown_until or {}).get(alt, 0.0) <= time.monotonic():
+                if alt and _effective_cooldown_left(alt, cooldown_until) <= 0.0:
                     actual_model = alt
                     actual_effort = alt_effort
 
